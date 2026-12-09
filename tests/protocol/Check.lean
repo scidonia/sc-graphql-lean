@@ -1,4 +1,5 @@
 import GraphQL.Protocol.Http
+import GraphQL.Language.Parser
 import Lean
 
 /-!
@@ -648,6 +649,175 @@ private def checkMissingResponseMediaTypeAt200 : Except String Unit :=
   let noType := responseWith 200 #[] legacyRequestBody
   requireHttpFailure "200 without Content-Type" noType 200 none
 
+/-! ## Request round-trip -/
+
+/-- The round-trip request: the inline named query, no operation name, and both optional JSON
+members, so each body member binds to the request field it came from. -/
+private def roundTripRequest : GraphQL.Protocol.Http.Request :=
+  { document := postDocument
+    operationName := none
+    variables := some (Json.mkObj [("id", Json.str "rt-42")])
+    extensions := some (Json.mkObj [("trace", Json.str "request-roundtrip")]) }
+
+/-- Require the body to carry no member of the given name. -/
+private def expectAbsentMember (body : Json) (name : String) : Except String Unit :=
+  match body.getObjVal? name with
+  | .error _ => .ok ()
+  | .ok value => .error s!"the request body carries {name} = {value.compress}"
+
+/-- Require the body's `query` text to parse back to the given document. -/
+private def expectQueryDocument (body : Json) (expected : GraphQL.Language.Document) :
+    Except String Unit := do
+  let text ←
+    match body.getObjVal? "query" with
+    | .error _ => throw "the request body has no query member"
+    | .ok value =>
+      match value.getStr? with
+      | .error _ => throw s!"the query member is not a string: {value.compress}"
+      | .ok text => pure text
+  match GraphQL.Language.parse text with
+  | .error error => throw s!"the query member does not parse: {repr error}"
+  | .ok document =>
+    if document == expected then pure ()
+    else throw "the parsed query does not equal the supplied document"
+
+/-- Require an optional request member to be present and equal to its input value. -/
+private def expectInputMember (body : Json) (name : String) (member : Option Json) :
+    Except String Unit :=
+  match member with
+  | none => .error s!"the input request carries no {name}"
+  | some value => expectMember body name value
+
+/-- Actor: a GraphQL HTTP client-adapter consumer mapping a request through
+`GraphQL.Protocol.Http.postRequest` and reading the result back. Boundary: the returned public
+`Http.Request` and its body. Outcome: the body's parsed `query` reparses to the supplied document,
+`operationName` is absent, and `variables` and `extensions` equal their input JSON values, over the
+POST method, the supplied endpoint, and the fixed headers. -/
+private def checkRequestRoundTrip : Except String Unit := do
+  let sent := GraphQL.Protocol.Http.postRequest postEndpoint roundTripRequest
+  let body ← parseBody sent.body
+  combineAssertions
+    [ if sent.method == .post then .ok ()
+      else .error s!"method was {sent.method.toString}, expected POST"
+    , if sent.url == postEndpoint then .ok ()
+      else .error s!"url was {sent.url.render}, expected {postEndpoint.render}"
+    , expectHeader sent.headers "Content-Type" "application/json"
+    , expectHeader sent.headers "Accept"
+        "application/graphql-response+json, application/json;q=0.9"
+    , expectQueryDocument body roundTripRequest.document
+    , expectAbsentMember body "operationName"
+    , expectInputMember body "variables" roundTripRequest.variables
+    , expectInputMember body "extensions" roundTripRequest.extensions ]
+
+/-! ## Response round-trip -/
+
+/-- The round-trip `Accept` field: exactly the modern GraphQL response media type. -/
+private def responseRoundTripAccept : String :=
+  "application/graphql-response+json"
+
+/-- The round-trip envelope: partial data, one located and pathed error, and top-level
+extensions. -/
+private def responseRoundTripEnvelope : GraphQL.Response.Response Json :=
+  { data := .value (Json.mkObj [("hero", Json.str "Aria")])
+    errors :=
+      #[ { message := "partial response"
+           path := #[.field "hero"]
+           locations := #[{ line := 1, column := 2 }] } ]
+    extensions := some (Json.mkObj [("trace", Json.str "response-roundtrip")]) }
+
+/-- Render a data member for a diagnostic: its JSON value, or its absent/null state. -/
+private def describeData : GraphQL.Response.Data Json → String
+  | .absent => "absent"
+  | .null => "null"
+  | .value value => value.compress
+
+/-- Render an optional JSON member for a diagnostic. -/
+private def describeJsonOption : Option Json → String
+  | none => "absent"
+  | some value => value.compress
+
+/-- Require a GraphQL result's envelope `data` to equal the given input data value. -/
+private def envelopeDataEqual (label : String)
+    (classification : GraphQL.Protocol.Http.ResponseClassification)
+    (expected : GraphQL.Response.Data Json) : Except String Unit :=
+  match classification with
+  | .graphql _ _ envelope =>
+    if envelope.data == expected then .ok ()
+    else
+      .error s!"{label}: data was {describeData envelope.data}, expected {describeData expected}"
+  | _ => .error s!"{label}: the classification is not a GraphQL result"
+
+/-- Require a GraphQL result's error paths, in order, to equal the input paths. -/
+private def envelopeErrorPaths (label : String)
+    (classification : GraphQL.Protocol.Http.ResponseClassification)
+    (expected : Array GraphQL.Response.Path) : Except String Unit :=
+  match classification with
+  | .graphql _ _ envelope =>
+    let paths := envelope.errors.map fun error => error.path
+    if paths == expected then .ok ()
+    else .error s!"{label}: error paths were {repr paths}, expected {repr expected}"
+  | _ => .error s!"{label}: the classification is not a GraphQL result"
+
+/-- Require a GraphQL result's error locations, in order, to equal the input locations. -/
+private def envelopeErrorLocations (label : String)
+    (classification : GraphQL.Protocol.Http.ResponseClassification)
+    (expected : Array (Array GraphQL.Response.Location)) : Except String Unit :=
+  match classification with
+  | .graphql _ _ envelope =>
+    let locations := envelope.errors.map fun error => error.locations
+    if locations == expected then .ok ()
+    else .error s!"{label}: error locations were {repr locations}, expected {repr expected}"
+  | _ => .error s!"{label}: the classification is not a GraphQL result"
+
+/-- Require a GraphQL result's top-level `extensions` to equal the input extensions. -/
+private def envelopeExtensions (label : String)
+    (classification : GraphQL.Protocol.Http.ResponseClassification)
+    (expected : Option Json) : Except String Unit :=
+  match classification with
+  | .graphql _ _ envelope =>
+    if envelope.extensions == expected then .ok ()
+    else
+      .error s!"{label}: extensions were {describeJsonOption envelope.extensions}, \
+        expected {describeJsonOption expected}"
+  | _ => .error s!"{label}: the classification is not a GraphQL result"
+
+/-- Actor: a GraphQL server/client-adapter consumer mapping a response through
+`GraphQL.Protocol.Http.responseFor` and classifying the resulting public `Http.Response`.
+Boundary: the returned `Http.Response`, its public `responseMediaType?`, and
+`classifyResponse`. Outcome: the status, exact modern response media type, and parsed envelope
+`data`, ordered error message/path/locations, and extensions all equal the supplied inputs. -/
+private def checkResponseRoundTrip : Except String Unit := do
+  let sent ←
+    match GraphQL.Protocol.Http.responseFor responseRoundTripAccept { code := 422 }
+        responseRoundTripEnvelope with
+    | .error error => throw s!"responseFor refused the Accept field ({repr error})"
+    | .ok sent => pure sent
+  let classification := GraphQL.Protocol.Http.classifyResponse sent
+  combineAssertions
+    [ if sent.status.code == 422 then .ok ()
+      else .error s!"status was {sent.status.code}, expected 422"
+    , match responseContentType? sent with
+      | none => .error "the response carries no Content-Type"
+      | some value =>
+        if value == "application/graphql-response+json" then .ok ()
+        else
+          .error s!"Content-Type was {value}, expected application/graphql-response+json"
+    , match GraphQL.Protocol.Http.responseMediaType? sent with
+      | some .graphqlResponse => .ok ()
+      | actual => .error s!"responseMediaType? was {repr actual}, expected some .graphqlResponse"
+    , classificationVariant "response round-trip" classification
+    , classificationStatus "response round-trip" classification 422
+    , classificationMediaType "response round-trip" classification .graphqlResponse
+    , envelopeDataEqual "response round-trip" classification responseRoundTripEnvelope.data
+    , envelopeErrors "response round-trip" classification
+        (responseRoundTripEnvelope.errors.toList.map fun error => error.message)
+    , envelopeErrorPaths "response round-trip" classification
+        (responseRoundTripEnvelope.errors.map fun error => error.path)
+    , envelopeErrorLocations "response round-trip" classification
+        (responseRoundTripEnvelope.errors.map fun error => error.locations)
+    , envelopeExtensions "response round-trip" classification
+        responseRoundTripEnvelope.extensions ]
+
 /-! ## Proof-facing public interface -/
 
 /-- The public response-media-type helper at its exact total type. -/
@@ -706,6 +876,8 @@ unsafe def main : IO Unit := do
   let non2xxJsonResult := checkNon2xxJson
   let non2xxWithoutTypeResult := checkNon2xxWithoutGraphqlMediaType
   let missingTypeResult := checkMissingResponseMediaTypeAt200
+  let requestRoundTripResult := checkRequestRoundTrip
+  let responseRoundTripResult := checkResponseRoundTrip
   let proofFacingResult := checkProofFacingPublicInterface
   let postOk ← report "PostRequestEncoding" postResult
   let closureOk ← report "ProtocolImportClosure" closureResult
@@ -719,10 +891,13 @@ unsafe def main : IO Unit := do
   let non2xxWithoutTypeOk ←
     report "Non2xxWithoutGraphqlMediaType" non2xxWithoutTypeResult
   let missingTypeOk ← report "MissingResponseMediaTypeAt200" missingTypeResult
+  let requestRoundTripOk ← report "RequestRoundTrip" requestRoundTripResult
+  let responseRoundTripOk ← report "ResponseRoundTrip" responseRoundTripResult
   let proofFacingOk ← report "ProofFacingPublicInterface" proofFacingResult
   if postOk && closureOk && getEncodingOk && mutationRefusalOk && acceptNegotiationOk
       && status294Ok && graphql4xxOk && legacyJsonOk && non2xxJsonOk
-      && non2xxWithoutTypeOk && missingTypeOk && proofFacingOk then
+      && non2xxWithoutTypeOk && missingTypeOk && requestRoundTripOk && responseRoundTripOk
+      && proofFacingOk then
     IO.println "all protocol checks passed"
   else
     IO.println "protocol checks failed"
