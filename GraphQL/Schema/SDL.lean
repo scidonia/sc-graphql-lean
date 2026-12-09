@@ -34,7 +34,23 @@ the built-in directive definitions. It does not synthesize definitions for the b
 names either; a reference to one is the ordinary named type reference the source wrote, and a
 built-in directive application is the ordinary parsed application.
 
-Type-system extensions are not parsed yet, so a document that writes `extend` is refused.
+The parser accepts the type-system extensions of the September 2026 edition: schema, scalar,
+object, interface, union, enum, and input-object extensions, and directive-definition
+extensions. An extension is folded into exactly one matching base definition of the same kind;
+no separate extension value is kept and no base is synthesized. A type or directive definition
+takes the first source position of its base definition or any extension, and every merged
+member and directive-application list keeps source order across the base and all extensions, so
+an extension written before its base still contributes where it was written. A missing or
+wrong-kind base, a duplicate base, a repeated explicit schema root-operation slot, and a
+repeated structural member — field, implemented interface, union member, enum value, or input
+field — are refused. A schema extension without an explicit schema definition starts from
+`Schema.defaultRootOperationTypes` over the collected base types, so an explicitly written
+extension root replaces the inferred root for that operation.
+
+Directive applications are preserved exactly as written, in source order. The parser checks
+only what merging requires: it does not validate directive existence, repeatability, locations,
+or arguments, nor interface field compatibility, union-member kinds, or `@oneOf`. Those are
+well-formedness or validation questions rather than parsing ones.
 
 The parser is pure and total. It carries an explicit step budget derived from the token count,
 so totality does not depend on termination proofs.
@@ -59,15 +75,46 @@ private structure SchemaDefinition where
   subscriptionRoot : Option String := none
 deriving Repr, BEq
 
-/-- The definitions a document wrote, accumulated in source order for the type and directive
-lists. -/
+/-- A schema extension: the directive applications attached to it and the root operation type
+names it writes. An extension production carries no description. -/
+private structure SchemaExtension where
+  /-- Directive applications attached to the extension, in declared order. -/
+  directives : List Directive := []
+  /-- The query root operation type's name, when the extension wrote one. -/
+  queryRoot : Option String := none
+  /-- The mutation root operation type's name, when the extension wrote one. -/
+  mutationRoot : Option String := none
+  /-- The subscription root operation type's name, when the extension wrote one. -/
+  subscriptionRoot : Option String := none
+deriving Repr, BEq
+
+/-- A directive-definition extension: the directive it extends and the applications it adds. -/
+private structure DirectiveExtension where
+  /-- The extended directive's name, without the `@`. -/
+  name : String
+  /-- Directive applications attached to the extension, in declared order. -/
+  directives : List Directive := []
+deriving Repr, BEq
+
+/-- One source entry of a document: a definition or an extension, in source order. -/
+private inductive Entry where
+  /-- A schema definition and the position of its `schema` keyword. -/
+  | schemaDefinition (position : SourcePosition) (definition : SchemaDefinition)
+  /-- A schema extension and the position of its `extend` keyword. -/
+  | schemaExtension (position : SourcePosition) (extension : SchemaExtension)
+  /-- A type definition and the position of its kind keyword. -/
+  | typeDefinition (position : SourcePosition) (definition : TypeDefinition)
+  /-- A type extension and the position of its `extend` keyword. -/
+  | typeExtension (position : SourcePosition) (extension : TypeDefinition)
+  /-- A directive definition and the position of its `directive` keyword. -/
+  | directiveDefinition (position : SourcePosition) (definition : DirectiveDefinition)
+  /-- A directive-definition extension and the position of its `extend` keyword. -/
+  | directiveExtension (position : SourcePosition) (extension : DirectiveExtension)
+
+/-- The entries a document wrote, accumulated in reverse source order while parsing. -/
 private structure ParsedDocument where
-  /-- The schema definition, when the document wrote one. -/
-  schemaDefinition : Option SchemaDefinition := none
-  /-- The type definitions, in reverse source order while parsing. -/
-  types : List TypeDefinition := []
-  /-- The directive definitions, in reverse source order while parsing. -/
-  directiveDefinitions : List DirectiveDefinition := []
+  /-- The document's definitions and extensions, in reverse source order while parsing. -/
+  entries : List Entry := []
 
 /-- Consume a name token, describing what was expected when it is not one. -/
 private def parseName (tokens : List Token) (expected : String) :
@@ -671,6 +718,205 @@ private def parseSchemaDefinition :
               | [] => .error ⟨"expected '{' after 'schema'", SourcePosition.start⟩
           | _ => .error (unexpectedToken token "'schema'")
 
+/-- Parse a schema extension after its `extend schema` head. The grammar requires at least one
+root operation type or at least one directive. -/
+private def parseSchemaExtension :
+    Nat → List Token → Except ParseError (SchemaExtension × List Token)
+  | 0, tokens => .error (parserBudgetError tokens)
+  | n + 1, tokens => do
+      let (directives, rest) ← parseDirectives n true tokens
+      match rest with
+      | brace :: rest' =>
+          if brace.isPunctuator '{' then do
+            let (definition, rest'') ←
+              parseRootOperationTypesAfterOpen n rest'
+                ({ directives := directives } : SchemaDefinition)
+            .ok
+              ({ directives := definition.directives
+                 queryRoot := definition.queryRoot
+                 mutationRoot := definition.mutationRoot
+                 subscriptionRoot := definition.subscriptionRoot },
+                rest'')
+          else
+            if directives.isEmpty then
+              .error
+                ⟨"a schema extension must add a root operation type or a directive",
+                  brace.position⟩
+            else .ok ({ directives := directives }, rest)
+      | [] =>
+          if directives.isEmpty then
+            .error
+              ⟨"a schema extension must add a root operation type or a directive",
+                SourcePosition.start⟩
+          else .ok ({ directives := directives }, [])
+
+/-- Parse a scalar extension after its `extend scalar` head. The grammar requires at least one
+directive. -/
+private def parseScalarTypeExtension :
+    Nat → SourcePosition → List Token → Except ParseError (TypeDefinition × List Token)
+  | 0, _, tokens => .error (parserBudgetError tokens)
+  | n + 1, position, tokens => do
+      let (name, rest₁) ← parseName tokens "a scalar type name"
+      let (directives, rest₂) ← parseDirectives n true rest₁
+      if directives.isEmpty then
+        .error ⟨"a scalar type extension must add at least one directive", position⟩
+      else .ok (.scalar { name := name, directives := directives }, rest₂)
+
+/-- Parse an object type extension after its `extend type` head. The grammar requires at least
+one field, at least one directive, or at least one interface. -/
+private def parseObjectTypeExtension :
+    Nat → SourcePosition → List Token → Except ParseError (TypeDefinition × List Token)
+  | 0, _, tokens => .error (parserBudgetError tokens)
+  | n + 1, position, tokens => do
+      let (name, rest₁) ← parseName tokens "an object type name"
+      let (interfaces, rest₂) ← parseImplementsInterfaces n rest₁
+      let (directives, rest₃) ← parseDirectives n true rest₂
+      let (fields, rest₄) ← parseFieldsDefinition n rest₃
+      if interfaces.isEmpty && directives.isEmpty && fields.isEmpty then
+        .error
+          ⟨"an object type extension must add an interface, a directive, or a field", position⟩
+      else
+        .ok
+          (.object
+            { name := name
+              interfaces := interfaces
+              fields := fields
+              directives := directives },
+            rest₄)
+
+/-- Parse an interface type extension after its `extend interface` head. The grammar requires
+at least one field, at least one directive, or at least one interface. -/
+private def parseInterfaceTypeExtension :
+    Nat → SourcePosition → List Token → Except ParseError (TypeDefinition × List Token)
+  | 0, _, tokens => .error (parserBudgetError tokens)
+  | n + 1, position, tokens => do
+      let (name, rest₁) ← parseName tokens "an interface type name"
+      let (interfaces, rest₂) ← parseImplementsInterfaces n rest₁
+      let (directives, rest₃) ← parseDirectives n true rest₂
+      let (fields, rest₄) ← parseFieldsDefinition n rest₃
+      if interfaces.isEmpty && directives.isEmpty && fields.isEmpty then
+        .error
+          ⟨"an interface type extension must add an interface, a directive, or a field",
+            position⟩
+      else
+        .ok
+          (.interface
+            { name := name
+              interfaces := interfaces
+              fields := fields
+              directives := directives },
+            rest₄)
+
+/-- Parse a union type extension after its `extend union` head. The grammar requires at least
+one member type or at least one directive. -/
+private def parseUnionTypeExtension :
+    Nat → SourcePosition → List Token → Except ParseError (TypeDefinition × List Token)
+  | 0, _, tokens => .error (parserBudgetError tokens)
+  | n + 1, position, tokens => do
+      let (name, rest₁) ← parseName tokens "a union type name"
+      let (directives, rest₂) ← parseDirectives n true rest₁
+      let (members, rest₃) ← parseUnionMemberTypes n rest₂
+      if directives.isEmpty && members.isEmpty then
+        .error ⟨"a union type extension must add a member type or a directive", position⟩
+      else .ok (.union { name := name, members := members, directives := directives }, rest₃)
+
+/-- Parse an enum type extension after its `extend enum` head. The grammar requires at least
+one enum value or at least one directive. -/
+private def parseEnumTypeExtension :
+    Nat → SourcePosition → List Token → Except ParseError (TypeDefinition × List Token)
+  | 0, _, tokens => .error (parserBudgetError tokens)
+  | n + 1, position, tokens => do
+      let (name, rest₁) ← parseName tokens "an enum type name"
+      let (directives, rest₂) ← parseDirectives n true rest₁
+      let (values, rest₃) ← parseEnumValuesDefinition n rest₂
+      if directives.isEmpty && values.isEmpty then
+        .error ⟨"an enum type extension must add an enum value or a directive", position⟩
+      else .ok (.enum { name := name, values := values, directives := directives }, rest₃)
+
+/-- Parse an input-object type extension after its `extend input` head. The grammar requires
+at least one input field or at least one directive. -/
+private def parseInputObjectTypeExtension :
+    Nat → SourcePosition → List Token → Except ParseError (TypeDefinition × List Token)
+  | 0, _, tokens => .error (parserBudgetError tokens)
+  | n + 1, position, tokens => do
+      let (name, rest₁) ← parseName tokens "an input object type name"
+      let (directives, rest₂) ← parseDirectives n true rest₁
+      let (inputFields, rest₃) ← parseInputFieldsDefinition n rest₂
+      if directives.isEmpty && inputFields.isEmpty then
+        .error ⟨"an input object type extension must add an input field or a directive", position⟩
+      else
+        .ok
+          (.inputObject
+            { name := name
+              inputFields := inputFields
+              directives := directives },
+            rest₃)
+
+/-- Parse a directive-definition extension after its `extend directive` head. The grammar
+requires at least one directive application. -/
+private def parseDirectiveExtension :
+    Nat → SourcePosition → List Token → Except ParseError (DirectiveExtension × List Token)
+  | 0, _, tokens => .error (parserBudgetError tokens)
+  | n + 1, position, tokens =>
+      match tokens with
+      | atToken :: rest =>
+          if atToken.isPunctuator '@' then do
+            let (name, rest₁) ← parseName rest "a directive name"
+            let (directives, rest₂) ← parseDirectives n true rest₁
+            if directives.isEmpty then
+              .error
+                ⟨"a directive extension must add at least one directive application", position⟩
+            else .ok ({ name := name, directives := directives }, rest₂)
+          else .error (unexpectedToken atToken "'@'")
+      | [] => .error ⟨"expected '@' after 'extend directive'", SourcePosition.start⟩
+
+/-- Parse a type-system extension. `tokens` begins with the `extend` keyword. An extension
+production carries no description, so the caller refuses one. -/
+private def parseExtension :
+    Nat → List Token → Except ParseError (Entry × List Token)
+  | 0, tokens => .error (parserBudgetError tokens)
+  | n + 1, tokens =>
+      match tokens with
+      | [] => .error ⟨"expected 'extend'", SourcePosition.start⟩
+      | token :: rest =>
+          match token.kind with
+          | .name "extend" =>
+              let position := token.position
+              match rest with
+              | [] => .error ⟨"expected an extension kind after 'extend'", SourcePosition.start⟩
+              | kindToken :: rest' =>
+                  match kindToken.kind with
+                  | .name "schema" => do
+                      let (extension, rest'') ← parseSchemaExtension n rest'
+                      .ok (.schemaExtension position extension, rest'')
+                  | .name "scalar" => do
+                      let (extension, rest'') ← parseScalarTypeExtension n position rest'
+                      .ok (.typeExtension position extension, rest'')
+                  | .name "type" => do
+                      let (extension, rest'') ← parseObjectTypeExtension n position rest'
+                      .ok (.typeExtension position extension, rest'')
+                  | .name "interface" => do
+                      let (extension, rest'') ← parseInterfaceTypeExtension n position rest'
+                      .ok (.typeExtension position extension, rest'')
+                  | .name "union" => do
+                      let (extension, rest'') ← parseUnionTypeExtension n position rest'
+                      .ok (.typeExtension position extension, rest'')
+                  | .name "enum" => do
+                      let (extension, rest'') ← parseEnumTypeExtension n position rest'
+                      .ok (.typeExtension position extension, rest'')
+                  | .name "input" => do
+                      let (extension, rest'') ← parseInputObjectTypeExtension n position rest'
+                      .ok (.typeExtension position extension, rest'')
+                  | .name "directive" => do
+                      let (extension, rest'') ← parseDirectiveExtension n position rest'
+                      .ok (.directiveExtension position extension, rest'')
+                  | _ =>
+                      .error
+                        (unexpectedToken kindToken
+                          "'schema', 'scalar', 'type', 'interface', 'union', 'enum', 'input', \
+                            or 'directive'")
+          | _ => .error (unexpectedToken token "'extend'")
+
 /-- Parse one type-system definition and add it to the document being assembled. -/
 private def parseDefinition :
     Nat → List Token → ParsedDocument → Except ParseError (ParsedDocument × List Token)
@@ -678,43 +924,81 @@ private def parseDefinition :
   | n + 1, tokens, document =>
       let (description, rest) := parseOptionalDescription tokens
       match rest with
-      | [] => .error ⟨"expected a type-system definition", SourcePosition.start⟩
+      | [] => .error ⟨"expected a type-system definition or extension", SourcePosition.start⟩
       | token :: _ =>
           match token.kind with
           | .name "schema" => do
               let (definition, rest₁) ← parseSchemaDefinition n description rest
-              match document.schemaDefinition with
-              | some _ =>
-                  .error ⟨"a document may declare only one schema definition", token.position⟩
-              | none =>
-                  .ok ({ document with schemaDefinition := some definition }, rest₁)
+              if document.entries.any (fun entry =>
+                  match entry with
+                  | .schemaDefinition _ _ => true
+                  | _ => false) then
+                .error ⟨"a document may declare only one schema definition", token.position⟩
+              else
+                .ok
+                  ({ document with
+                     entries :=
+                       .schemaDefinition token.position definition :: document.entries },
+                    rest₁)
           | .name "scalar" => do
               let (definition, rest₁) ← parseScalarTypeDefinition n description rest
-              .ok ({ document with types := .scalar definition :: document.types }, rest₁)
+              .ok
+                ({ document with
+                   entries :=
+                     .typeDefinition token.position (.scalar definition) :: document.entries },
+                  rest₁)
           | .name "type" => do
               let (definition, rest₁) ← parseObjectTypeDefinition n description rest
-              .ok ({ document with types := .object definition :: document.types }, rest₁)
+              .ok
+                ({ document with
+                   entries :=
+                     .typeDefinition token.position (.object definition) :: document.entries },
+                  rest₁)
           | .name "interface" => do
               let (definition, rest₁) ← parseInterfaceTypeDefinition n description rest
-              .ok ({ document with types := .interface definition :: document.types }, rest₁)
+              .ok
+                ({ document with
+                   entries :=
+                     .typeDefinition token.position (.interface definition) :: document.entries },
+                  rest₁)
           | .name "union" => do
               let (definition, rest₁) ← parseUnionTypeDefinition n description rest
-              .ok ({ document with types := .union definition :: document.types }, rest₁)
+              .ok
+                ({ document with
+                   entries :=
+                     .typeDefinition token.position (.union definition) :: document.entries },
+                  rest₁)
           | .name "enum" => do
               let (definition, rest₁) ← parseEnumTypeDefinition n description rest
-              .ok ({ document with types := .enum definition :: document.types }, rest₁)
+              .ok
+                ({ document with
+                   entries :=
+                     .typeDefinition token.position (.enum definition) :: document.entries },
+                  rest₁)
           | .name "input" => do
               let (definition, rest₁) ← parseInputObjectTypeDefinition n description rest
-              .ok ({ document with types := .inputObject definition :: document.types }, rest₁)
+              .ok
+                ({ document with
+                   entries :=
+                     .typeDefinition token.position (.inputObject definition) ::
+                       document.entries },
+                  rest₁)
           | .name "directive" => do
               let (definition, rest₁) ← parseDirectiveDefinition n description rest
               .ok
                 ({ document with
-                   directiveDefinitions := definition :: document.directiveDefinitions },
+                   entries :=
+                     .directiveDefinition token.position definition :: document.entries },
                   rest₁)
           | .name "extend" =>
-              .error ⟨"type-system extensions are not supported", token.position⟩
-          | _ => .error (unexpectedToken token "a type-system definition")
+              match description with
+              | some _ =>
+                  .error
+                    ⟨"a description cannot precede a type-system extension", token.position⟩
+              | none => do
+                  let (entry, rest₁) ← parseExtension n rest
+                  .ok ({ document with entries := entry :: document.entries }, rest₁)
+          | _ => .error (unexpectedToken token "a type-system definition or extension")
 
 /-- Parse the document's definitions up to the end-of-input token. -/
 private def parseDocument :
@@ -729,30 +1013,434 @@ private def parseDocument :
             let (document', rest) ← parseDefinition n tokens document
             parseDocument n rest document'
 
-/-- Build the model schema from the document's definitions. The type and directive-definition
-lists are restored to source order. A schema definition supplies the roots directly; without
-one, the model's default root operation types are resolved over the assembled types. -/
-private def assemble (document : ParsedDocument) : Schema :=
-  let types := document.types.reverse
-  let directiveDefinitions := document.directiveDefinitions.reverse
-  match document.schemaDefinition with
+/-- Whether two type definitions are the same kind. -/
+private def sameTypeKind : TypeDefinition → TypeDefinition → Bool
+  | .scalar _, .scalar _ => true
+  | .object _, .object _ => true
+  | .interface _, .interface _ => true
+  | .union _, .union _ => true
+  | .enum _, .enum _ => true
+  | .inputObject _, .inputObject _ => true
+  | _, _ => false
+
+/-- The source-word name of a type definition's kind, for an error message. -/
+private def typeKindName : TypeDefinition → String
+  | .scalar _ => "scalar"
+  | .object _ => "object"
+  | .interface _ => "interface"
+  | .union _ => "union"
+  | .enum _ => "enum"
+  | .inputObject _ => "input object"
+
+/-- One type-definition or type-extension contribution to a type, in source order. -/
+private structure TypeContribution where
+  /-- The position of the contribution's keyword. -/
+  position : SourcePosition
+  /-- Whether the contribution is a definition rather than an extension. -/
+  isDefinition : Bool
+  /-- The definition or extension payload. -/
+  definition : TypeDefinition
+
+/-- One directive-definition or directive-extension contribution, in source order. -/
+private structure DirectiveContribution where
+  /-- The position of the contribution's keyword. -/
+  position : SourcePosition
+  /-- Whether the contribution is a definition rather than an extension. -/
+  isDefinition : Bool
+  /-- The definition or extension payload. -/
+  definition : DirectiveDefinition
+
+/-- One schema-definition or schema-extension contribution, in source order. -/
+private structure SchemaContribution where
+  /-- The position of the contribution's keyword. -/
+  position : SourcePosition
+  /-- Whether the contribution is a definition rather than an extension. -/
+  isDefinition : Bool
+  /-- The description the contribution wrote; only a definition can supply one. -/
+  description : Option String
+  /-- Directive applications attached to the contribution, in declared order. -/
+  directives : List Directive
+  /-- The query root operation type name the contribution wrote, if any. -/
+  queryRoot : Option String
+  /-- The mutation root operation type name the contribution wrote, if any. -/
+  mutationRoot : Option String
+  /-- The subscription root operation type name the contribution wrote, if any. -/
+  subscriptionRoot : Option String
+
+/-- Find the first repeated projected name among positioned items. -/
+private def findDuplicateFrom {α : Type} (project : α → String) (seen : List String)
+    (items : List (SourcePosition × α)) : Option (String × SourcePosition) :=
+  match items with
+  | [] => none
+  | (position, item) :: rest =>
+      let key := project item
+      if seen.contains key then some (key, position)
+      else findDuplicateFrom project (key :: seen) rest
+
+/-- Find the first repeated projected name among positioned items. -/
+private def findDuplicate {α : Type} (project : α → String)
+    (items : List (SourcePosition × α)) : Option (String × SourcePosition) :=
+  findDuplicateFrom project [] items
+
+/-- Refuse a repeated projected name, describing the conflict on failure. -/
+private def ensureUnique {α : Type} (describe : String → String) (project : α → String)
+    (items : List (SourcePosition × α)) : Except ParseError Unit :=
+  match findDuplicate project items with
+  | some (key, position) => .error ⟨describe key, position⟩
+  | none => .ok ()
+
+/-- The name a type entry contributes, when the entry contributes a type. -/
+private def entryTypeName? : Entry → Option String
+  | .typeDefinition _ definition => some definition.name
+  | .typeExtension _ extension => some extension.name
+  | _ => none
+
+/-- The name a directive entry contributes, when the entry contributes a directive. -/
+private def entryDirectiveName? : Entry → Option String
+  | .directiveDefinition _ definition => some definition.name
+  | .directiveExtension _ extension => some extension.name
+  | _ => none
+
+/-- The first-occurrence order of the optional names entries contribute. -/
+private def firstNamesFrom (project : Entry → Option String) (seen names : List String)
+    (entries : List Entry) : List String :=
+  match entries with
+  | [] => names.reverse
+  | entry :: rest =>
+      match project entry with
+      | some name =>
+          if seen.contains name then firstNamesFrom project seen names rest
+          else firstNamesFrom project (name :: seen) (name :: names) rest
+      | none => firstNamesFrom project seen names rest
+
+/-- The first-occurrence order of the optional names entries contribute. -/
+private def firstNames (project : Entry → Option String) (entries : List Entry) : List String :=
+  firstNamesFrom project [] [] entries
+
+/-- The type contributions to `name`, in source order. -/
+private def typeContributions (entries : List Entry) (name : String) :
+    List TypeContribution :=
+  entries.filterMap fun entry =>
+    match entry with
+    | .typeDefinition position definition =>
+        if definition.name = name then
+          some { position := position, isDefinition := true, definition := definition }
+        else none
+    | .typeExtension position extension =>
+        if extension.name = name then
+          some { position := position, isDefinition := false, definition := extension }
+        else none
+    | _ => none
+
+/-- The directive-definition contributions to `name`, in source order. -/
+private def directiveContributions (entries : List Entry) (name : String) :
+    List DirectiveContribution :=
+  entries.filterMap fun entry =>
+    match entry with
+    | .directiveDefinition position definition =>
+        if definition.name = name then
+          some { position := position, isDefinition := true, definition := definition }
+        else none
+    | .directiveExtension position extension =>
+        if extension.name = name then
+          some
+            { position := position
+              isDefinition := false
+              definition :=
+                { name := extension.name, directives := extension.directives } }
+        else none
+    | _ => none
+
+/-- The schema-definition and schema-extension contributions, in source order. -/
+private def schemaContributions (entries : List Entry) : List SchemaContribution :=
+  entries.filterMap fun entry =>
+    match entry with
+    | .schemaDefinition position definition =>
+        some
+          { position := position
+            isDefinition := true
+            description := definition.description
+            directives := definition.directives
+            queryRoot := definition.queryRoot
+            mutationRoot := definition.mutationRoot
+            subscriptionRoot := definition.subscriptionRoot }
+    | .schemaExtension position extension =>
+        some
+          { position := position
+            isDefinition := false
+            description := none
+            directives := extension.directives
+            queryRoot := extension.queryRoot
+            mutationRoot := extension.mutationRoot
+            subscriptionRoot := extension.subscriptionRoot }
+    | _ => none
+
+/-- Refuse a repeated type or directive-definition name in the document. -/
+private def ensureUniqueDefinitions (entries : List Entry) : Except ParseError Unit := do
+  ensureUnique
+    (fun name => s!"the type '{name}' is defined more than once")
+    (fun name => name)
+    (entries.filterMap fun entry =>
+      match entry with
+      | .typeDefinition position definition => some (position, definition.name)
+      | _ => none)
+  ensureUnique
+    (fun name => s!"the directive definition '@{name}' is defined more than once")
+    (fun name => name)
+    (entries.filterMap fun entry =>
+      match entry with
+      | .directiveDefinition position definition => some (position, definition.name)
+      | _ => none)
+
+/-- Refuse a contribution whose type kind differs from the base definition's kind. -/
+private def ensureSameKind (name : String) (base : TypeDefinition)
+    (contributions : List TypeContribution) : Except ParseError Unit :=
+  match contributions.find? (fun contribution => !sameTypeKind base contribution.definition) with
+  | some contribution =>
+      .error
+        ⟨s!"the type '{name}' is extended as a {typeKindName contribution.definition} but \
+            defined as a {typeKindName base}",
+          contribution.position⟩
+  | none => .ok ()
+
+/-- Merge the contributions to one type, refusing duplicate structural members. The source order
+of the base and every extension is preserved in each merged list. -/
+private def assembleType (entries : List Entry) (name : String) :
+    Except ParseError TypeDefinition := do
+  let contributions := typeContributions entries name
+  let base ←
+    match contributions.find? (fun contribution => contribution.isDefinition) with
+    | some contribution => .ok contribution
+    | none =>
+        match contributions.head? with
+        | some contribution =>
+            .error ⟨s!"the type '{name}' is extended but never defined", contribution.position⟩
+        | none => .error ⟨s!"the type '{name}' is missing", SourcePosition.start⟩
+  ensureSameKind name base.definition contributions
+  match base.definition with
+  | .scalar baseDefinition =>
+      let parts : List (SourcePosition × ScalarTypeDefinition) :=
+        contributions.filterMap fun contribution =>
+          match contribution.definition with
+          | .scalar definition => some (contribution.position, definition)
+          | _ => none
+      .ok
+        (.scalar
+          { name := baseDefinition.name
+            description := baseDefinition.description
+            directives := parts.flatMap (fun (_, definition) => definition.directives) })
+  | .object baseDefinition =>
+      let parts : List (SourcePosition × ObjectTypeDefinition) :=
+        contributions.filterMap fun contribution =>
+          match contribution.definition with
+          | .object definition => some (contribution.position, definition)
+          | _ => none
+      ensureUnique
+        (fun field => s!"the field '{field}' is declared more than once on type '{name}'")
+        FieldDefinition.name
+        (parts.flatMap fun (position, definition) =>
+          definition.fields.map fun field => (position, field))
+      ensureUnique
+        (fun interfaceName =>
+          s!"the interface '{interfaceName}' is implemented more than once by '{name}'")
+        (fun interfaceName => interfaceName)
+        (parts.flatMap fun (position, definition) =>
+          definition.interfaces.map fun interfaceName => (position, interfaceName))
+      .ok
+        (.object
+          { name := baseDefinition.name
+            description := baseDefinition.description
+            interfaces := parts.flatMap (fun (_, definition) => definition.interfaces)
+            fields := parts.flatMap (fun (_, definition) => definition.fields)
+            directives := parts.flatMap (fun (_, definition) => definition.directives) })
+  | .interface baseDefinition =>
+      let parts : List (SourcePosition × InterfaceTypeDefinition) :=
+        contributions.filterMap fun contribution =>
+          match contribution.definition with
+          | .interface definition => some (contribution.position, definition)
+          | _ => none
+      ensureUnique
+        (fun field => s!"the field '{field}' is declared more than once on type '{name}'")
+        FieldDefinition.name
+        (parts.flatMap fun (position, definition) =>
+          definition.fields.map fun field => (position, field))
+      ensureUnique
+        (fun interfaceName =>
+          s!"the interface '{interfaceName}' is implemented more than once by '{name}'")
+        (fun interfaceName => interfaceName)
+        (parts.flatMap fun (position, definition) =>
+          definition.interfaces.map fun interfaceName => (position, interfaceName))
+      .ok
+        (.interface
+          { name := baseDefinition.name
+            description := baseDefinition.description
+            interfaces := parts.flatMap (fun (_, definition) => definition.interfaces)
+            fields := parts.flatMap (fun (_, definition) => definition.fields)
+            directives := parts.flatMap (fun (_, definition) => definition.directives) })
+  | .union baseDefinition =>
+      let parts : List (SourcePosition × UnionTypeDefinition) :=
+        contributions.filterMap fun contribution =>
+          match contribution.definition with
+          | .union definition => some (contribution.position, definition)
+          | _ => none
+      ensureUnique
+        (fun member => s!"the union member '{member}' is declared more than once on '{name}'")
+        (fun member => member)
+        (parts.flatMap fun (position, definition) =>
+          definition.members.map fun member => (position, member))
+      .ok
+        (.union
+          { name := baseDefinition.name
+            description := baseDefinition.description
+            members := parts.flatMap (fun (_, definition) => definition.members)
+            directives := parts.flatMap (fun (_, definition) => definition.directives) })
+  | .enum baseDefinition =>
+      let parts : List (SourcePosition × EnumTypeDefinition) :=
+        contributions.filterMap fun contribution =>
+          match contribution.definition with
+          | .enum definition => some (contribution.position, definition)
+          | _ => none
+      ensureUnique
+        (fun value => s!"the enum value '{value}' is declared more than once on type '{name}'")
+        EnumValueDefinition.name
+        (parts.flatMap fun (position, definition) =>
+          definition.values.map fun value => (position, value))
+      .ok
+        (.enum
+          { name := baseDefinition.name
+            description := baseDefinition.description
+            values := parts.flatMap (fun (_, definition) => definition.values)
+            directives := parts.flatMap (fun (_, definition) => definition.directives) })
+  | .inputObject baseDefinition =>
+      let parts : List (SourcePosition × InputObjectTypeDefinition) :=
+        contributions.filterMap fun contribution =>
+          match contribution.definition with
+          | .inputObject definition => some (contribution.position, definition)
+          | _ => none
+      ensureUnique
+        (fun field => s!"the input field '{field}' is declared more than once on type '{name}'")
+        InputValueDefinition.name
+        (parts.flatMap fun (position, definition) =>
+          definition.inputFields.map fun field => (position, field))
+      .ok
+        (.inputObject
+          { name := baseDefinition.name
+            description := baseDefinition.description
+            inputFields := parts.flatMap (fun (_, definition) => definition.inputFields)
+            directives := parts.flatMap (fun (_, definition) => definition.directives) })
+
+/-- Merge the contributions to one directive definition, preserving application order. -/
+private def assembleDirectiveDefinition (entries : List Entry) (name : String) :
+    Except ParseError DirectiveDefinition := do
+  let contributions := directiveContributions entries name
+  let definition ←
+    match contributions.find? (fun contribution => contribution.isDefinition) with
+    | some contribution => .ok contribution.definition
+    | none =>
+        match contributions.head? with
+        | some contribution =>
+            .error
+              ⟨s!"the directive '@{name}' is extended but never defined", contribution.position⟩
+        | none =>
+            .error ⟨s!"the directive definition '@{name}' is missing", SourcePosition.start⟩
+  .ok
+    { definition with
+      directives := contributions.flatMap fun contribution => contribution.definition.directives }
+
+/-- Add one explicitly written root operation type name, refusing a second write. -/
+private def mergeRootSlot (slot : String) (current written : Option String)
+    (position : SourcePosition) : Except ParseError (Option String) :=
+  match written with
+  | none => .ok current
+  | some value =>
+      match current with
+      | some _ =>
+          .error ⟨s!"the '{slot}' root operation type is defined more than once", position⟩
+      | none => .ok (some value)
+
+/-- The explicitly written value of one schema root across the definition and extensions. -/
+private def explicitRootFrom (slot : String) (project : SchemaContribution → Option String)
+    (current : Option String) (contributions : List SchemaContribution) :
+    Except ParseError (Option String) :=
+  match contributions with
+  | [] => .ok current
+  | contribution :: rest => do
+      let next ← mergeRootSlot slot current (project contribution) contribution.position
+      explicitRootFrom slot project next rest
+
+/-- The explicitly written value of one schema root across the definition and extensions. -/
+private def explicitRoot (slot : String) (project : SchemaContribution → Option String)
+    (contributions : List SchemaContribution) : Except ParseError (Option String) :=
+  explicitRootFrom slot project none contributions
+
+/-- The value an explicit source wrote, falling back to an inferred value when it wrote none. -/
+private def preferExplicit (explicit fallback : Option String) : Option String :=
+  match explicit with
+  | some _ => explicit
+  | none => fallback
+
+/-- Build the schema from its definition and extensions. Without an explicit schema definition,
+the default root operation types are inferred from the merged types; a schema extension then
+writes over the inferred roots it names. -/
+private def assembleSchema (entries : List Entry) (types : List TypeDefinition)
+    (directiveDefinitions : List DirectiveDefinition) : Except ParseError Schema := do
+  let contributions := schemaContributions entries
+  let definition := contributions.find? (fun contribution => contribution.isDefinition)
+  let directives := contributions.flatMap fun contribution => contribution.directives
+  let queryRoot ← explicitRoot "query" (fun contribution => contribution.queryRoot) contributions
+  let mutationRoot ←
+    explicitRoot "mutation" (fun contribution => contribution.mutationRoot) contributions
+  let subscriptionRoot ←
+    explicitRoot "subscription" (fun contribution => contribution.subscriptionRoot)
+      contributions
+  match definition with
   | some definition =>
-      { description := definition.description
-        queryRoot := definition.queryRoot
-        mutationRoot := definition.mutationRoot
-        subscriptionRoot := definition.subscriptionRoot
-        directives := definition.directives
-        types := types
-        directiveDefinitions := directiveDefinitions }
+      .ok
+        { description := definition.description
+          queryRoot := queryRoot
+          mutationRoot := mutationRoot
+          subscriptionRoot := subscriptionRoot
+          directives := directives
+          types := types
+          directiveDefinitions := directiveDefinitions }
   | none =>
       let schema : Schema := { types := types, directiveDefinitions := directiveDefinitions }
-      match Schema.defaultRootOperationTypes schema with
-      | some roots =>
-          { schema with
-            queryRoot := some roots.query
-            mutationRoot := roots.mutation
-            subscriptionRoot := roots.subscription }
-      | none => schema
+      if contributions.isEmpty then
+        match Schema.defaultRootOperationTypes schema with
+        | some roots =>
+            .ok
+              { schema with
+                queryRoot := some roots.query
+                mutationRoot := roots.mutation
+                subscriptionRoot := roots.subscription }
+        | none => .ok schema
+      else
+        match Schema.defaultRootOperationTypes schema with
+        | some roots =>
+            .ok
+              { schema with
+                directives := directives
+                queryRoot := preferExplicit queryRoot (some roots.query)
+                mutationRoot := preferExplicit mutationRoot roots.mutation
+                subscriptionRoot := preferExplicit subscriptionRoot roots.subscription }
+        | none =>
+            match contributions.head? with
+            | some contribution =>
+                .error
+                  ⟨"a schema extension requires an explicit or implicit schema definition",
+                    contribution.position⟩
+            | none =>
+                .error ⟨"a schema extension requires a schema definition", SourcePosition.start⟩
+
+/-- Build the model schema from the document's entries. The type and directive-definition lists
+keep each final entry at the first source occurrence of its base definition or any extension. -/
+private def assemble (document : ParsedDocument) : Except ParseError Schema := do
+  let entries := document.entries.reverse
+  ensureUniqueDefinitions entries
+  let types ← (firstNames entryTypeName? entries).mapM (assembleType entries)
+  let directiveDefinitions ←
+    (firstNames entryDirectiveName? entries).mapM (assembleDirectiveDefinition entries)
+  assembleSchema entries types directiveDefinitions
 
 /-- Parse an SDL document into a schema. The result is the schema model, or a `ParseError`
 carrying the one-based line and column at which parsing stopped. -/
@@ -769,7 +1457,7 @@ def parse (source : String) : Except ParseError Schema := do
         match rest with
         | [] => .error ⟨"the token stream has no end-of-input token", SourcePosition.start⟩
         | token :: _ =>
-            if token.kind = .eof then .ok (assemble document)
+            if token.kind = .eof then assemble document
             else .error (unexpectedToken token "the end of the document")
 
 end GraphQL.Schema.SDL

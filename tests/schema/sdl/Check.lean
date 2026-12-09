@@ -434,6 +434,368 @@ private def checkNoSyntheticDirectiveDefinitions : Except String Unit := do
   expectDirectiveDefinitionAbsent schema "specifiedBy"
   expectDirectiveDefinitionAbsent schema "oneOf"
 
+/-! ## Extensions -/
+
+/-- Assert that the public parser refuses the source, without pinning the refusal's message. -/
+private def expectParseError (what source : String) : Except String Unit :=
+  match SDL.parse source with
+  | .error _ => .ok ()
+  | .ok schema =>
+      .error s!"{what}: SDL.parse returned a model, expected a ParseError; observed {repr schema}"
+
+/-- The consumer parses a scalar extension and observes the folded application. -/
+private def checkScalarExtension : Except String Unit := do
+  let schema ← parseSource "a scalar extension" "scalar Stamp extend scalar Stamp @tag"
+  expectEq "the declared type count" schema.types.length 1
+  let definition ← requireType schema "Stamp"
+  match definition with
+  | .scalar stamp => do
+      expectEq "the scalar's name" stamp.name "Stamp"
+      expectBEq "the scalar's applications" stamp.directives
+        [{ name := "tag", arguments := [] }]
+  | other => .error s!"Stamp is {repr other}, expected a scalar type definition"
+
+/-- The consumer parses an object extension and observes one object with the merged fields. -/
+private def checkObjectExtension : Except String Unit := do
+  let schema ← parseSource "an object extension"
+    "type Item { first: Int } extend type Item { second: String }"
+  expectEq "the declared type count" schema.types.length 1
+  let definition ← requireType schema "Item"
+  match definition with
+  | .object item => do
+      expectEq "the implemented interface names" item.interfaces []
+      expectEq "the ordered field list" (item.fields.map fun field => (field.name, field.typeRef))
+        [("first", .named "Int"), ("second", .named "String")]
+  | other => .error s!"Item is {repr other}, expected an object type definition"
+
+/-- The consumer parses an interface extension and observes the merged fields. -/
+private def checkInterfaceExtension : Except String Unit := do
+  let schema ← parseSource "an interface extension"
+    "interface Node { id: ID } extend interface Node { label: String }"
+  expectEq "the declared type count" schema.types.length 1
+  let definition ← requireType schema "Node"
+  match definition with
+  | .interface node => do
+      expectEq "the implemented interface names" node.interfaces []
+      expectEq "the ordered field list" (node.fields.map fun field => (field.name, field.typeRef))
+        [("id", .named "ID"), ("label", .named "String")]
+  | other => .error s!"Node is {repr other}, expected an interface type definition"
+
+/-- The consumer parses a union extension and observes the merged members. -/
+private def checkUnionExtension : Except String Unit := do
+  let schema ← parseSource "a union extension"
+    "union Result = First extend union Result = Second"
+  expectEq "the declared type count" schema.types.length 1
+  let definition ← requireType schema "Result"
+  match definition with
+  | .union result => expectEq "the union's member names" result.members ["First", "Second"]
+  | other => .error s!"Result is {repr other}, expected a union type definition"
+
+/-- The consumer parses an enum extension and observes the merged values. -/
+private def checkEnumExtension : Except String Unit := do
+  let schema ← parseSource "an enum extension" "enum Mode { FIRST } extend enum Mode { SECOND }"
+  expectEq "the declared type count" schema.types.length 1
+  let definition ← requireType schema "Mode"
+  match definition with
+  | .enum mode =>
+      expectEq "the enum's value names" (mode.values.map fun value => value.name)
+        ["FIRST", "SECOND"]
+  | other => .error s!"Mode is {repr other}, expected an enum type definition"
+
+/-- The consumer parses an input-object extension and observes the merged input fields. -/
+private def checkInputExtension : Except String Unit := do
+  let schema ← parseSource "an input-object extension"
+    "input Filter { first: Int } extend input Filter { second: String }"
+  expectEq "the declared type count" schema.types.length 1
+  let definition ← requireType schema "Filter"
+  match definition with
+  | .inputObject filter =>
+      expectEq "the ordered input-field list"
+        (filter.inputFields.map fun field => (field.name, field.typeRef))
+        [("first", .named "Int"), ("second", .named "String")]
+  | other => .error s!"Filter is {repr other}, expected an input-object type definition"
+
+/-- The consumer parses a schema extension before its base and observes the written roots. -/
+private def checkExplicitSchemaExtension : Except String Unit := do
+  let schema ← parseSource "a schema extension before its base"
+    "extend schema { mutation: Mutation } schema { query: Query }"
+  expectEq "the parsed root operation type names"
+    (schema.queryRoot, schema.mutationRoot, schema.subscriptionRoot)
+    (some "Query", some "Mutation", none)
+
+/-- The consumer parses a directive-definition extension before its base and observes the
+merged applications and the base's locations. -/
+private def checkDirectiveExtension : Except String Unit := do
+  let schema ← parseSource "a directive-definition extension before its base"
+    "extend directive @mark @tag(code: \"extension\") \
+     directive @mark @tag(code: \"base\") on FIELD_DEFINITION"
+  expectEq "the declared directive-definition count" schema.directiveDefinitions.length 1
+  let mark ← requireDirectiveDefinition schema "mark"
+  expectEq "the directive's name" mark.name "mark"
+  expectEq "the directive's locations" mark.locations [.fieldDefinition]
+  expectEq "the directive's repeatability" mark.repeatable false
+  expectBEq "the directive definition's applications" mark.directives
+    [ { name := "tag", arguments := [{ name := "code", value := .string "extension" }] }
+    , { name := "tag", arguments := [{ name := "code", value := .string "base" }] } ]
+
+/-- The consumer parses several non-conflicting extensions and observes one merged type. -/
+private def checkMultipleExtensions : Except String Unit := do
+  let schema ← parseSource "several non-conflicting extensions"
+    "type Item { first: Int } extend type Item { second: String } \
+     extend type Item { third: Boolean }"
+  expectEq "the declared type count" schema.types.length 1
+  let definition ← requireType schema "Item"
+  match definition with
+  | .object item =>
+      expectEq "the ordered field list" (item.fields.map fun field => (field.name, field.typeRef))
+        [("first", .named "Int"), ("second", .named "String"), ("third", .named "Boolean")]
+  | other => .error s!"Item is {repr other}, expected an object type definition"
+
+/-- The consumer parses extension-before-base contributions and observes the first source
+position of each name and the source order of every merged list. -/
+private def checkFirstSourceOrder : Except String Unit := do
+  let schema ← parseSource "extension-before-base contributions"
+    "extend type Item implements Node { first: Int } type Item implements Base { second: String } \
+     extend type Item { third: Boolean } \
+     extend interface Node implements Entity { first: ID } \
+     interface Node implements Other { second: ID } \
+     extend union Result = First union Result = Second \
+     extend enum Mode { FIRST } enum Mode { SECOND } \
+     extend input Filter { first: Int } input Filter { second: String } \
+     extend directive @mark @tag(code: \"before\") \
+     directive @mark @tag(code: \"base\") on FIELD_DEFINITION \
+     extend directive @mark @tag(code: \"after\") directive @other on OBJECT"
+  expectEq "the type order" (schema.types.map fun definition => definition.name)
+    ["Item", "Node", "Result", "Mode", "Filter"]
+  let itemDefinition ← requireType schema "Item"
+  match itemDefinition with
+  | .object item => do
+      expectEq "the Item interface order" item.interfaces ["Node", "Base"]
+      expectEq "the Item field order" (item.fields.map fun field => (field.name, field.typeRef))
+        [("first", .named "Int"), ("second", .named "String"), ("third", .named "Boolean")]
+  | other => .error s!"Item is {repr other}, expected an object type definition"
+  let nodeDefinition ← requireType schema "Node"
+  match nodeDefinition with
+  | .interface node => do
+      expectEq "the Node interface order" node.interfaces ["Entity", "Other"]
+      expectEq "the Node field order" (node.fields.map fun field => (field.name, field.typeRef))
+        [("first", .named "ID"), ("second", .named "ID")]
+  | other => .error s!"Node is {repr other}, expected an interface type definition"
+  let resultDefinition ← requireType schema "Result"
+  match resultDefinition with
+  | .union result => expectEq "the union member order" result.members ["First", "Second"]
+  | other => .error s!"Result is {repr other}, expected a union type definition"
+  let modeDefinition ← requireType schema "Mode"
+  match modeDefinition with
+  | .enum mode =>
+      expectEq "the enum value order" (mode.values.map fun value => value.name)
+        ["FIRST", "SECOND"]
+  | other => .error s!"Mode is {repr other}, expected an enum type definition"
+  let filterDefinition ← requireType schema "Filter"
+  match filterDefinition with
+  | .inputObject filter =>
+      expectEq "the input-field order"
+        (filter.inputFields.map fun field => (field.name, field.typeRef))
+        [("first", .named "Int"), ("second", .named "String")]
+  | other => .error s!"Filter is {repr other}, expected an input-object type definition"
+  expectEq "the directive-definition order"
+    (schema.directiveDefinitions.map fun definition => definition.name) ["mark", "other"]
+  let mark ← requireDirectiveDefinition schema "mark"
+  expectBEq "the mark directive definition's application order" mark.directives
+    [ { name := "tag", arguments := [{ name := "code", value := .string "before" }] }
+    , { name := "tag", arguments := [{ name := "code", value := .string "base" }] }
+    , { name := "tag", arguments := [{ name := "code", value := .string "after" }] } ]
+
+/-- The consumer parses a scalar extension before an unrelated scalar and its later base and
+observes the extension's first source position and the applications in source order. -/
+private def checkScalarFirstSourceOrderAndDirectives : Except String Unit := do
+  let schema ← parseSource "a scalar extension before an unrelated scalar and its base"
+    "extend scalar Stamp @tag(code: \"extension\") scalar Later scalar Stamp @tag(code: \"base\")"
+  expectEq "the declared type order" (schema.types.map fun definition => definition.name)
+    ["Stamp", "Later"]
+  let definition ← requireType schema "Stamp"
+  match definition with
+  | .scalar stamp =>
+      expectBEq "the scalar's applications" stamp.directives
+        [ { name := "tag", arguments := [{ name := "code", value := .string "extension" }] }
+        , { name := "tag", arguments := [{ name := "code", value := .string "base" }] } ]
+  | other => .error s!"Stamp is {repr other}, expected a scalar type definition"
+
+/-! ## Required bases and structural conflicts -/
+
+/-- The consumer parses a type extension without a base definition and observes a refusal. -/
+private def checkMissingTypeBase : Except String Unit :=
+  expectParseError "a type extension without a base definition"
+    "extend type Orphan { id: ID }"
+
+/-- The consumer parses a directive extension without a base definition and observes a
+refusal; no built-in directive definition supplies the base. -/
+private def checkMissingDirectiveBase : Except String Unit :=
+  expectParseError "a directive extension without a base definition"
+    "extend directive @deprecated @tag"
+
+/-- The consumer parses a type extension of a different kind from its base and observes a
+refusal. -/
+private def checkWrongKindBase : Except String Unit :=
+  expectParseError "a type extension of a different kind"
+    "interface Entity { id: ID } extend type Entity { label: String }"
+
+/-- The consumer parses two base definitions of one type name and observes a refusal. -/
+private def checkDuplicateTypeBases : Except String Unit :=
+  expectParseError "two base definitions of one type name"
+    "type Item { first: Int } type Item { second: String }"
+
+/-- The consumer parses two base definitions of one name under different kinds and observes a
+refusal. -/
+private def checkDuplicateCrossKindBases : Except String Unit :=
+  expectParseError "two base definitions of one name under different kinds"
+    "scalar Same type Same { id: ID }"
+
+/-- The consumer parses two base definitions of one directive name and observes a refusal. -/
+private def checkDuplicateDirectiveBases : Except String Unit :=
+  expectParseError "two base definitions of one directive name"
+    "directive @mark on OBJECT directive @mark on FIELD_DEFINITION"
+
+/-- The consumer parses two schema definitions with distinct root slots and observes a
+refusal. -/
+private def checkDuplicateSchemaBases : Except String Unit :=
+  expectParseError "two schema definitions with distinct root slots"
+    "schema { query: Query } extend schema { mutation: Mutation } \
+     schema { subscription: Subscription }"
+
+/-- The consumer parses the same explicit root slot twice and observes a refusal. -/
+private def checkRepeatedRootSlot : Except String Unit :=
+  expectParseError "one explicit root slot written twice"
+    "schema { query: Query } extend schema { query: Query }"
+
+/-- The consumer parses duplicate object fields across contributions and within one extension
+and observes a refusal. -/
+private def checkDuplicateObjectFields : Except String Unit :=
+  expectParseError "duplicate object fields across contributions"
+    "type Item { value: Int } extend type Item { value: String other: Int other: Int }"
+
+/-- The consumer parses duplicate implemented interfaces across contributions and within one
+extension and observes a refusal. -/
+private def checkDuplicateObjectInterfaces : Except String Unit :=
+  expectParseError "duplicate implemented interfaces on an object"
+    "type Item implements Node { id: ID } \
+     extend type Item implements Node & Node { extra: Int }"
+
+/-- The consumer parses duplicate interface fields across contributions and within one
+extension and observes a refusal. -/
+private def checkDuplicateInterfaceFields : Except String Unit :=
+  expectParseError "duplicate interface fields across contributions"
+    "interface Node { id: ID } extend interface Node { id: ID extra: Int extra: Int }"
+
+/-- The consumer parses duplicate implemented interfaces on an interface across contributions
+and within one extension and observes a refusal. -/
+private def checkDuplicateInterfaceInterfaces : Except String Unit :=
+  expectParseError "duplicate implemented interfaces on an interface"
+    "interface Node implements Entity { id: ID } \
+     extend interface Node implements Entity & Entity { extra: Int }"
+
+/-- The consumer parses duplicate union members across contributions and within one extension
+and observes a refusal. -/
+private def checkDuplicateUnionMembers : Except String Unit :=
+  expectParseError "duplicate union members across contributions"
+    "union Result = First extend union Result = First | Second | Second"
+
+/-- The consumer parses duplicate enum values across contributions and within one extension and
+observes a refusal. -/
+private def checkDuplicateEnumValues : Except String Unit :=
+  expectParseError "duplicate enum values across contributions"
+    "enum Mode { FIRST } extend enum Mode { FIRST SECOND SECOND }"
+
+/-- The consumer parses duplicate input fields across contributions and within one extension
+and observes a refusal. -/
+private def checkDuplicateInputFields : Except String Unit :=
+  expectParseError "duplicate input fields across contributions"
+    "input Filter { first: Int } extend input Filter { first: Int second: Int second: Int }"
+
+/-! ## Directive preservation -/
+
+/-- The consumer parses applications at every site and observes them preserved exactly, with
+no directive-semantic validation. -/
+private def checkDirectivePreservation : Except String Unit := do
+  let schema ← parseSource "applications preserved without semantic validation"
+    "schema @merge(detail: \"base\") { query: Query } extend schema @merge(detail: \"ext\") \
+     type Query { ping: String } \
+     type Item @base @once { field: String @once(code: \"first\", extra: 1) \
+       @once(code: \"second\") } \
+     extend type Item @ext { added: Int @ghost } \
+     enum Mode @enumBase { FIRST @once } extend enum Mode @enumExt { SECOND @ghost } \
+     directive @once on ENUM_VALUE directive @merge(detail: String) on SCHEMA \
+     directive @base on OBJECT directive @ext on OBJECT \
+     directive @enumBase on ENUM directive @enumExt on ENUM \
+     directive @mark @tag(code: \"base\") on FIELD_DEFINITION \
+     extend directive @mark @tag(code: \"ext\")"
+  expectBEq "the schema's applications" schema.directives
+    [ { name := "merge", arguments := [{ name := "detail", value := .string "base" }] }
+    , { name := "merge", arguments := [{ name := "detail", value := .string "ext" }] } ]
+  let itemDefinition ← requireType schema "Item"
+  match itemDefinition with
+  | .object item => do
+      expectBEq "the Item type's applications" item.directives
+        [ { name := "base", arguments := [] }
+        , { name := "once", arguments := [] }
+        , { name := "ext", arguments := [] } ]
+      let field ← findField item.fields "field"
+      expectBEq "the field's applications" field.directives
+        [ { name := "once"
+            arguments :=
+              [ { name := "code", value := .string "first" }
+              , { name := "extra", value := .int "1" } ] }
+        , { name := "once", arguments := [{ name := "code", value := .string "second" }] } ]
+      let added ← findField item.fields "added"
+      expectBEq "the extension field's undefined application" added.directives
+        [{ name := "ghost", arguments := [] }]
+  | other => .error s!"Item is {repr other}, expected an object type definition"
+  let modeDefinition ← requireType schema "Mode"
+  match modeDefinition with
+  | .enum mode => do
+      expectBEq "the Mode type's applications" mode.directives
+        [{ name := "enumBase", arguments := [] }, { name := "enumExt", arguments := [] }]
+      let first ← findEnumValue mode.values "FIRST"
+      expectBEq "the first enum value's application" first.directives
+        [{ name := "once", arguments := [] }]
+      let second ← findEnumValue mode.values "SECOND"
+      expectBEq "the extension enum value's undefined application" second.directives
+        [{ name := "ghost", arguments := [] }]
+  | other => .error s!"Mode is {repr other}, expected an enum type definition"
+  let mark ← requireDirectiveDefinition schema "mark"
+  expectEq "the mark directive's locations" mark.locations [.fieldDefinition]
+  expectBEq "the mark directive definition's applications" mark.directives
+    [ { name := "tag", arguments := [{ name := "code", value := .string "base" }] }
+    , { name := "tag", arguments := [{ name := "code", value := .string "ext" }] } ]
+
+/-! ## Implicit schema roots -/
+
+/-- The consumer parses a schema extension without root clauses over the default-named object
+definitions and observes the inferred roots. -/
+private def checkImplicitSchemaDefaults : Except String Unit := do
+  let schema ← parseSource "a schema extension over implicit default roots"
+    "extend schema @tag type Query { a: String } type Mutation { b: String } \
+     type Subscription { c: String }"
+  expectEq "the roots inferred for the implicit schema"
+    (schema.queryRoot, schema.mutationRoot, schema.subscriptionRoot)
+    (some "Query", some "Mutation", some "Subscription")
+
+/-- The consumer parses a written extension root over an implicit schema and observes the
+written root replacing its inferred value while the other inferred roots remain. -/
+private def checkImplicitSchemaOverride : Except String Unit := do
+  let schema ← parseSource "a written extension root over implicit default roots"
+    "type Query { a: String } type Mutation { b: String } type Subscription { c: String } \
+     type CustomMutation { d: String } extend schema { mutation: CustomMutation }"
+  expectEq "the written mutation root over the inferred roots"
+    (schema.queryRoot, schema.mutationRoot, schema.subscriptionRoot)
+    (some "Query", some "CustomMutation", some "Subscription")
+
+/-- The consumer parses a schema extension over a non-object default root name and observes a
+refusal. -/
+private def checkNoImplicitSchema : Except String Unit :=
+  expectParseError "a schema extension without an implicit schema"
+    "scalar Query extend schema @tag"
+
 def main : IO Unit := do
   let checks : List (String × Except String Unit) :=
     [ ("An explicit schema definition binds every declared root operation type name",
@@ -463,6 +825,44 @@ def main : IO Unit := do
     , ("A built-in directive application is preserved on its field", checkApplication)
     , ("Omitted built-in directive definitions stay absent",
         checkNoSyntheticDirectiveDefinitions)
+    , ("A scalar extension folds into its base definition", checkScalarExtension)
+    , ("An object extension folds into its base definition", checkObjectExtension)
+    , ("An interface extension folds into its base definition", checkInterfaceExtension)
+    , ("A union extension folds into its base definition", checkUnionExtension)
+    , ("An enum extension folds into its base definition", checkEnumExtension)
+    , ("An input-object extension folds into its base definition", checkInputExtension)
+    , ("A schema extension contributes its written root operation type",
+        checkExplicitSchemaExtension)
+    , ("A directive-definition extension appends its applications to the base",
+        checkDirectiveExtension)
+    , ("Several non-conflicting extensions merge into one type", checkMultipleExtensions)
+    , ("Extensions reserve the first source position and preserve source order",
+        checkFirstSourceOrder)
+    , ("A scalar extension before an unrelated scalar keeps its first position and application
+        order", checkScalarFirstSourceOrderAndDirectives)
+    , ("A type extension without a base definition is refused", checkMissingTypeBase)
+    , ("A directive extension without a base definition is refused", checkMissingDirectiveBase)
+    , ("A type extension of a different kind is refused", checkWrongKindBase)
+    , ("Duplicate type base definitions are refused", checkDuplicateTypeBases)
+    , ("Duplicate type bases of different kinds are refused", checkDuplicateCrossKindBases)
+    , ("Duplicate directive base definitions are refused", checkDuplicateDirectiveBases)
+    , ("Duplicate schema base definitions are refused", checkDuplicateSchemaBases)
+    , ("A repeated explicit root operation slot is refused", checkRepeatedRootSlot)
+    , ("Duplicate object fields across contributions are refused", checkDuplicateObjectFields)
+    , ("Duplicate implemented interfaces are refused", checkDuplicateObjectInterfaces)
+    , ("Duplicate interface fields across contributions are refused",
+        checkDuplicateInterfaceFields)
+    , ("Duplicate interface implementations are refused", checkDuplicateInterfaceInterfaces)
+    , ("Duplicate union members across contributions are refused", checkDuplicateUnionMembers)
+    , ("Duplicate enum values across contributions are refused", checkDuplicateEnumValues)
+    , ("Duplicate input fields across contributions are refused", checkDuplicateInputFields)
+    , ("Directive applications are preserved without semantic validation",
+        checkDirectivePreservation)
+    , ("An extension over an implicit default schema keeps the inferred roots",
+        checkImplicitSchemaDefaults)
+    , ("A written extension root replaces the inferred root", checkImplicitSchemaOverride)
+    , ("An extension cannot form an implicit schema without object defaults",
+        checkNoImplicitSchema)
     ]
   let mut failures := 0
   for (label, result) in checks do
