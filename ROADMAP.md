@@ -773,21 +773,53 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       ]
     },
     {
-      "id": "SCHEMA",
-      "name": "schema model and SDL",
-      "owner": "L2",
+      "id": "SCHEMA-TYPES",
+      "name": "schema type model and well-formedness",
+      "owner": "L2a",
+      "surface": [
+        "GraphQL/Schema/Type.lean",
+        "GraphQL/Schema/WellFormed.lean"
+      ]
+    },
+    {
+      "id": "SCHEMA-SDL",
+      "name": "SDL parser and schema entry",
+      "owner": "L2b",
       "surface": [
         "GraphQL/Schema.lean",
-        "GraphQL/Schema/"
+        "GraphQL/Schema/SDL.lean"
+      ]
+    },
+    {
+      "id": "VALID-FIELDS",
+      "name": "field and argument validation",
+      "owner": "L3a",
+      "surface": [
+        "GraphQL/Validation/Fields.lean"
+      ]
+    },
+    {
+      "id": "VALID-VARS",
+      "name": "variable validation",
+      "owner": "L3b",
+      "surface": [
+        "GraphQL/Validation/Variables.lean"
+      ]
+    },
+    {
+      "id": "VALID-FRAGS",
+      "name": "fragment and field-merge validation",
+      "owner": "L3c",
+      "surface": [
+        "GraphQL/Validation/Fragments.lean"
       ]
     },
     {
       "id": "VALID",
-      "name": "operation validation",
-      "owner": "L3",
+      "name": "composed operation validator",
+      "owner": "L3d",
       "surface": [
-        "GraphQL/Validation.lean",
-        "GraphQL/Validation/"
+        "GraphQL/Validation.lean"
       ]
     },
     {
@@ -867,9 +899,9 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "commit": "response: add the envelope, errors, and decoder helpers"
     },
     {
-      "id": "L2",
-      "title": "Schema",
-      "outcome": "A pinned SDL snapshot parses to a schema model; well-formedness checks every type reference and interface implementation; types, fields, arguments, directives, and extensions are queryable.",
+      "id": "L2a",
+      "title": "Schema type model",
+      "outcome": "The schema type model represents scalars, objects, interfaces, unions, enums, input objects, fields, arguments, directives, and default values; well-formedness checks every type reference.",
       "dependsOn": [
         "L1"
       ],
@@ -877,19 +909,46 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
         "LANG"
       ],
       "ownedPaths": [
-        "GraphQL/Schema.lean",
-        "GraphQL/Schema/",
-        "tests/schema/",
-        "fixtures/schema/"
+        "GraphQL/Schema/Type.lean",
+        "GraphQL/Schema/WellFormed.lean",
+        "tests/schema/type/",
+        "fixtures/schema/type/"
       ],
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "SDL parse and well-formedness checks",
-        "a service-neutral schema fixture covering objects, interfaces, unions, enums, input objects, directives, and extensions",
+        "type-model construction and lookup checks",
+        "well-formedness checks for type references, input cycles, and interface compatibility",
         "invalid-schema refusals"
       ],
-      "commit": "schema: add the SDL parser and type model"
+      "commit": "schema: add the type model and well-formedness"
+    },
+    {
+      "id": "L2b",
+      "title": "SDL parser",
+      "outcome": "An SDL document parses to the type model, including extensions, descriptions, and directive definitions; a pinned snapshot is the schema input.",
+      "dependsOn": [
+        "L1",
+        "L2a"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES"
+      ],
+      "ownedPaths": [
+        "GraphQL/Schema/SDL.lean",
+        "GraphQL/Schema.lean",
+        "tests/schema/sdl/",
+        "fixtures/schema/sdl/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "SDL parse checks for objects, interfaces, unions, enums, input objects, directives, extensions, and descriptions",
+        "a service-neutral SDL fixture",
+        "parse-error positions"
+      ],
+      "commit": "schema: add the SDL parser"
     },
     {
       "id": "L5",
@@ -942,43 +1001,119 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "commit": "pagination: add connection helpers"
     },
     {
-      "id": "L3",
-      "title": "Validation",
-      "outcome": "An operation is validated against a schema, and each rejection names the rule, the field or fragment, and the source position.",
+      "id": "L3a",
+      "title": "Field and argument validation",
+      "outcome": "Field and argument validation checks field existence, argument names and types, selection shape, and field merging; a rejection names the rule, field, and source position.",
       "dependsOn": [
         "L1",
-        "L2"
+        "L2a"
       ],
       "consumes": [
         "LANG",
-        "SCHEMA"
+        "SCHEMA-TYPES"
       ],
       "ownedPaths": [
-        "GraphQL/Validation.lean",
-        "GraphQL/Validation/",
-        "tests/validation/"
+        "GraphQL/Validation/Fields.lean",
+        "tests/validation/fields/"
       ],
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "valid and invalid operation fixtures per rule",
-        "fragment cycle and field-merge checks",
-        "variable-use and directive checks"
+        "valid and invalid field and argument fixtures per rule",
+        "field-merge checks across fragments and abstract types",
+        "rejection positions"
       ],
-      "commit": "validation: validate operations against the schema"
+      "commit": "validation: add field and argument checks"
+    },
+    {
+      "id": "L3b",
+      "title": "Variable validation",
+      "outcome": "Variable validation checks declarations, usage, compatibility with argument types, and defaults; a rejection names the rule, variable, and source position.",
+      "dependsOn": [
+        "L1",
+        "L2a"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES"
+      ],
+      "ownedPaths": [
+        "GraphQL/Validation/Variables.lean",
+        "tests/validation/variables/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "valid and invalid variable fixtures, including nullable and default cases",
+        "undefined and unused variable refusals",
+        "rejection positions"
+      ],
+      "commit": "validation: add variable checks"
+    },
+    {
+      "id": "L3c",
+      "title": "Fragment validation",
+      "outcome": "Fragment validation checks type conditions, applicability, cycles, spreads, and fragment-driven field merging; a rejection names the rule, fragment, and source position.",
+      "dependsOn": [
+        "L1",
+        "L2a"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES"
+      ],
+      "ownedPaths": [
+        "GraphQL/Validation/Fragments.lean",
+        "tests/validation/fragments/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "fragment applicability and cycle fixtures",
+        "spread and inline-fragment refusals",
+        "rejection positions"
+      ],
+      "commit": "validation: add fragment and merge checks"
+    },
+    {
+      "id": "L3d",
+      "title": "Composed validator",
+      "outcome": "A single validate composes the field, variable, and fragment checks and reports the first rejection with its rule, location, and field or fragment.",
+      "dependsOn": [
+        "L3a",
+        "L3b",
+        "L3c"
+      ],
+      "consumes": [
+        "VALID-FIELDS",
+        "VALID-VARS",
+        "VALID-FRAGS"
+      ],
+      "ownedPaths": [
+        "GraphQL/Validation.lean",
+        "tests/validation/composition/"
+      ],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "evidence": [
+        "composition checks: each sub-check's rejection surfacing with its rule and position",
+        "an accepted operation from all three checks"
+      ],
+      "commit": "validation: compose the operation validator"
     },
     {
       "id": "L6",
       "title": "Code generation",
       "outcome": "A Lake executable reads a pinned SDL and an operation, validates it, and writes checked-in Lean types, decoders, and a variables encoder; regeneration is deterministic.",
       "dependsOn": [
-        "L2",
-        "L3",
+        "L2b",
+        "L3d",
         "L4"
       ],
       "consumes": [
         "LANG",
-        "SCHEMA",
+        "SCHEMA-TYPES",
+        "SCHEMA-SDL",
         "VALID",
         "RESP"
       ],
@@ -1021,9 +1156,9 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "commit": "proofs: prove the canonical printer invariants"
     },
     {
-      "id": "V4",
-      "title": "Response invariants",
-      "outcome": "A successful decode is sound for the JSON it accepted, and a failed field decode reports a path ending at the failing key.",
+      "id": "V4a",
+      "title": "Response decode soundness",
+      "outcome": "A successful decode is sound for the JSON it accepted.",
       "dependsOn": [
         "L4"
       ],
@@ -1031,7 +1166,7 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
         "RESP"
       ],
       "ownedPaths": [
-        "GraphQL/Proofs/Response.lean"
+        "GraphQL/Proofs/ResponseDecode.lean"
       ],
       "profile": "Assurance",
       "workflow": "lean-proof",
@@ -1041,21 +1176,20 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
         "an axiom report within the allowed set",
         "an omp-proof receipt for the delivered module"
       ],
-      "commit": "proofs: prove the response decoder invariants"
+      "commit": "proofs: prove response decode soundness"
     },
     {
-      "id": "V2",
-      "title": "Schema invariants",
-      "outcome": "A well-formed schema resolves every field and argument type reference, and every declared interface implementation is compatible.",
+      "id": "V4b",
+      "title": "Response path tracking",
+      "outcome": "A failed field decode reports a path ending at the failing key.",
       "dependsOn": [
-        "L2"
+        "L4"
       ],
       "consumes": [
-        "LANG",
-        "SCHEMA"
+        "RESP"
       ],
       "ownedPaths": [
-        "GraphQL/Proofs/Schema.lean"
+        "GraphQL/Proofs/ResponsePath.lean"
       ],
       "profile": "Assurance",
       "workflow": "lean-proof",
@@ -1065,12 +1199,58 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
         "an axiom report within the allowed set",
         "an omp-proof receipt for the delivered module"
       ],
-      "commit": "proofs: prove the schema well-formedness invariants"
+      "commit": "proofs: prove response path tracking"
     },
     {
-      "id": "V5",
-      "title": "HTTP invariants",
-      "outcome": "A mutation is never encoded as a GET request, and a GraphQL media type with a 4xx status classifies as a GraphQL result rather than an HTTP failure.",
+      "id": "V2a",
+      "title": "Schema type-reference invariants",
+      "outcome": "A well-formed schema resolves every field and argument type reference.",
+      "dependsOn": [
+        "L2a"
+      ],
+      "consumes": [
+        "SCHEMA-TYPES"
+      ],
+      "ownedPaths": [
+        "GraphQL/Proofs/SchemaTypeRefs.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "a formalization contract with the exact statement and a non-triviality witness",
+        "a kernel-checked, sorry-free proof in the declared module",
+        "an axiom report within the allowed set",
+        "an omp-proof receipt for the delivered module"
+      ],
+      "commit": "proofs: prove schema type-reference resolution"
+    },
+    {
+      "id": "V2b",
+      "title": "Interface implementation invariants",
+      "outcome": "A well-formed schema's declared interface implementations are compatible.",
+      "dependsOn": [
+        "L2a"
+      ],
+      "consumes": [
+        "SCHEMA-TYPES"
+      ],
+      "ownedPaths": [
+        "GraphQL/Proofs/SchemaInterfaces.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "a formalization contract with the exact statement and a non-triviality witness",
+        "a kernel-checked, sorry-free proof in the declared module",
+        "an axiom report within the allowed set",
+        "an omp-proof receipt for the delivered module"
+      ],
+      "commit": "proofs: prove interface implementation compatibility"
+    },
+    {
+      "id": "V5a",
+      "title": "No mutation over GET",
+      "outcome": "A mutation is never encoded as a GET request.",
       "dependsOn": [
         "L5"
       ],
@@ -1079,7 +1259,7 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
         "HTTP"
       ],
       "ownedPaths": [
-        "GraphQL/Proofs/Http.lean"
+        "GraphQL/Proofs/HttpGet.lean"
       ],
       "profile": "Assurance",
       "workflow": "lean-proof",
@@ -1089,22 +1269,21 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
         "an axiom report within the allowed set",
         "an omp-proof receipt for the delivered module"
       ],
-      "commit": "proofs: prove the HTTP mapping invariants"
+      "commit": "proofs: prove the no-GET-mutation invariant"
     },
     {
-      "id": "V3",
-      "title": "Validation invariants",
-      "outcome": "A validated operation selects only fields declared on its parent type, uses only variables it declares, and has an acyclic fragment graph.",
+      "id": "V5b",
+      "title": "HTTP response classification",
+      "outcome": "A GraphQL media type with a 4xx status classifies as a GraphQL result rather than an HTTP failure.",
       "dependsOn": [
-        "L3"
+        "L5"
       ],
       "consumes": [
         "LANG",
-        "SCHEMA",
-        "VALID"
+        "HTTP"
       ],
       "ownedPaths": [
-        "GraphQL/Proofs/Validation.lean"
+        "GraphQL/Proofs/HttpClassify.lean"
       ],
       "profile": "Assurance",
       "workflow": "lean-proof",
@@ -1114,7 +1293,105 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
         "an axiom report within the allowed set",
         "an omp-proof receipt for the delivered module"
       ],
-      "commit": "proofs: prove the validation invariants"
+      "commit": "proofs: prove HTTP response classification"
+    },
+    {
+      "id": "V3a",
+      "title": "Field-existence invariant",
+      "outcome": "A validated operation selects only fields declared on its parent type.",
+      "dependsOn": [
+        "L3a"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES",
+        "VALID-FIELDS"
+      ],
+      "ownedPaths": [
+        "GraphQL/Proofs/ValidationFields.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "a formalization contract with the exact statement and a non-triviality witness",
+        "a kernel-checked, sorry-free proof in the declared module",
+        "an axiom report within the allowed set",
+        "an omp-proof receipt for the delivered module"
+      ],
+      "commit": "proofs: prove field-existence soundness"
+    },
+    {
+      "id": "V3b",
+      "title": "Variable-declaration invariant",
+      "outcome": "A validated operation uses only variables it declares.",
+      "dependsOn": [
+        "L3b"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES",
+        "VALID-VARS"
+      ],
+      "ownedPaths": [
+        "GraphQL/Proofs/ValidationVariables.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "a formalization contract with the exact statement and a non-triviality witness",
+        "a kernel-checked, sorry-free proof in the declared module",
+        "an axiom report within the allowed set",
+        "an omp-proof receipt for the delivered module"
+      ],
+      "commit": "proofs: prove variable-declaration soundness"
+    },
+    {
+      "id": "V3c",
+      "title": "Fragment-acyclicity invariant",
+      "outcome": "A validated operation's fragment graph is acyclic.",
+      "dependsOn": [
+        "L3c"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES",
+        "VALID-FRAGS"
+      ],
+      "ownedPaths": [
+        "GraphQL/Proofs/ValidationFragments.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "a formalization contract with the exact statement and a non-triviality witness",
+        "a kernel-checked, sorry-free proof in the declared module",
+        "an axiom report within the allowed set",
+        "an omp-proof receipt for the delivered module"
+      ],
+      "commit": "proofs: prove fragment acyclicity"
+    },
+    {
+      "id": "V3d",
+      "title": "Validator composition invariant",
+      "outcome": "The composed validate succeeds only when the field, variable, and fragment checks all succeed, and a rejection names the failing check.",
+      "dependsOn": [
+        "L3d"
+      ],
+      "consumes": [
+        "VALID"
+      ],
+      "ownedPaths": [
+        "GraphQL/Proofs/ValidationComposition.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "a formalization contract with the exact statement and a non-triviality witness",
+        "a kernel-checked, sorry-free proof in the declared module",
+        "an axiom report within the allowed set",
+        "an omp-proof receipt for the delivered module"
+      ],
+      "commit": "proofs: prove validator composition"
     },
     {
       "id": "S1",
