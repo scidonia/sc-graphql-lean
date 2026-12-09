@@ -24,6 +24,11 @@ variable reference anywhere, including inside list elements and object fields. A
 directive's arguments are executable values rather than schema defaults, so they are not
 checked here.
 
+An object or interface definition must name each of its final fields only once. Because an
+assembled definition carries no extension provenance, a duplicate name in the final field list
+is refused whether the model's caller declared the fields directly or obtained them from
+extensions. Argument names, input-object field names, and enum-value names are not checked here.
+
 A circular input-object reference is refused only when every edge of the cycle is a required
 singular reference: an input field whose type is outer non-null, contains no list wrapper
 anywhere, and has no default value. A nullable reference, a list-wrapped reference even when its
@@ -73,6 +78,9 @@ inductive SchemaError where
   | unknownType (name : String)
   /-- A type reference names a declared type whose kind its position does not accept. -/
   | typeInWrongPosition (position : ReferencePosition) (name : String)
+  /-- An object or interface definition declares the same field name more than once in its
+  final field list. -/
+  | duplicateField (typeName : String) (fieldName : String)
   /-- An input value's default references a variable, but a schema default must be
   constant. -/
   | nonConstantDefault (name : String)
@@ -238,6 +246,42 @@ position accepts, or to a built-in scalar in a position that accepts a scalar. -
 def Schema.typeReferencesWellFormed (schema : Schema) : Bool :=
   schema.typeReferenceErrors.isEmpty
 
+/-- The duplicate-name errors of one final field list: one error per field name that a later
+field repeats, in order of the name's first appearance. -/
+private def duplicateFieldErrors (typeName : String) (fields : List FieldDefinition) :
+    List SchemaError :=
+  go [] fields
+where
+  /-- Walk the field list, reporting a name once when the remaining fields repeat it. -/
+  go : List String → List FieldDefinition → List SchemaError
+    | _, [] => []
+    | seen, field :: rest =>
+      if seen.contains field.name then
+        go seen rest
+      else if rest.any (fun other => other.name == field.name) then
+        SchemaError.duplicateField typeName field.name :: go (field.name :: seen) rest
+      else
+        go (field.name :: seen) rest
+
+/-- The duplicate-field errors of one type definition: an object's or interface's final field
+list is checked, because an assembled definition carries no extension provenance. Other
+definition kinds have no field list, and argument, input-field, and enum-value names are not
+checked. -/
+private def typeDefinitionDuplicateErrors : TypeDefinition → List SchemaError
+  | .object definition => duplicateFieldErrors definition.name definition.fields
+  | .interface definition => duplicateFieldErrors definition.name definition.fields
+  | _ => []
+
+/-- The duplicate-field errors of a schema, in declaration order: each object or interface
+definition whose final field list repeats a field name contributes one error per duplicated
+name, in order of the name's first appearance. -/
+def Schema.duplicateFieldErrors (schema : Schema) : List SchemaError :=
+  schema.types.flatMap typeDefinitionDuplicateErrors
+
+/-- Whether every object and interface definition names each of its final fields only once. -/
+def Schema.duplicateFieldsWellFormed (schema : Schema) : Bool :=
+  schema.duplicateFieldErrors.isEmpty
+
 /-- Whether a value references a variable anywhere, including inside list elements and object
 fields. -/
 private def containsVariable : Value → Bool
@@ -367,13 +411,14 @@ def Schema.inputCyclesWellFormed (schema : Schema) : Bool :=
   schema.inputCycleErrors.isEmpty
 
 /-- Every error of a schema, in a deterministic order: the operation-root errors, then the
-type-reference errors, then the constant-default errors, then the input-cycle error. -/
+type-reference errors, then the duplicate-field errors, then the constant-default errors, then
+the input-cycle error. -/
 def Schema.errors (schema : Schema) : List SchemaError :=
-  schema.rootErrors ++ schema.typeReferenceErrors ++ schema.defaultValueErrors ++
-    schema.inputCycleErrors
+  schema.rootErrors ++ schema.typeReferenceErrors ++ schema.duplicateFieldErrors ++
+    schema.defaultValueErrors ++ schema.inputCycleErrors
 
-/-- Whether the schema's operation roots, type references, constant defaults, and input cycles
-are well formed. -/
+/-- Whether the schema's operation roots, type references, duplicate field names, constant
+defaults, and input cycles are well formed. -/
 def Schema.wellFormed (schema : Schema) : Bool :=
   schema.errors.isEmpty
 

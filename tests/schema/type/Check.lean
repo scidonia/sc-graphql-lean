@@ -10,7 +10,8 @@ Actor: a downstream Lean consumer that imports `GraphQL.Schema.Type` and
 Boundary: the public schema values and helpers — `Schema`, its type and directive definitions,
 `Schema.findType`, `Schema.findDirectiveDefinition`, `Schema.defaultRootOperationTypes`, and
 `Schema.rootErrors`/`Schema.rootsWellFormed`, together with
-`Schema.typeReferenceErrors`/`Schema.typeReferencesWellFormed` and the combined
+`Schema.typeReferenceErrors`/`Schema.typeReferencesWellFormed`,
+`Schema.duplicateFieldErrors`/`Schema.duplicateFieldsWellFormed`, and the combined
 `Schema.errors`/`Schema.wellFormed`.
 
 The check constructs one schema covering every schema category and observes that each definition
@@ -31,7 +32,10 @@ remain absent from type lookup, and are refused in interface, union, and root po
 observes that a schema default must be constant: a variable is refused at the top level and
 inside list and object values in object and interface field arguments, input-object fields, and
 directive-definition arguments, while constant defaults are accepted and an applied directive's
-arguments are not treated as schema defaults. Finally, it observes that an input-object cycle is
+arguments are not treated as schema defaults. It observes that an object or interface definition
+whose final field list repeats a name is refused, because the assembled model carries no
+extension provenance, while unique field names are accepted, including the same name in different
+definitions. Finally, it observes that an input-object cycle is
 refused only when every edge is a required singular reference — outer non-null, free of list
 wrappers, and without a default value — while a nullable, list-wrapped, or defaulted recursive
 edge is accepted. It is pure and deterministic; no clock or network is involved.
@@ -1120,6 +1124,111 @@ private def checkInputCycles : List (String × Except String Unit) :=
       paddedCyclePreservesUnknownErrors)
   ]
 
+private def uniqueFieldNamesSchema : Schema :=
+  { queryRoot := some "Query"
+    types :=
+      [ .object
+          { name := "Query"
+            fields :=
+              [ { name := "user", typeRef := .named "User" }
+              , { name := "node", typeRef := .named "Node" } ] }
+      , .object
+          { name := "User"
+            fields :=
+              [ { name := "id", typeRef := .named "ID" }
+              , { name := "name", typeRef := .named "String" } ] }
+      , .interface
+          { name := "Node"
+            fields :=
+              [ { name := "id", typeRef := .named "ID" }
+              , { name := "label", typeRef := .named "String" } ] } ] }
+
+private def duplicateObjectFieldSchema : Schema :=
+  { queryRoot := some "Query"
+    types :=
+      [ .object { name := "Query" }
+      , .object
+          { name := "User"
+            fields :=
+              [ { name := "id", typeRef := .named "ID" }
+              , { name := "name", typeRef := .named "String" }
+              , { name := "id", typeRef := .named "ID" } ] } ] }
+
+private def duplicateInterfaceFieldSchema : Schema :=
+  { queryRoot := some "Query"
+    types :=
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields :=
+              [ { name := "id", typeRef := .named "ID" }
+              , { name := "id", typeRef := .named "ID" } ] } ] }
+
+private def tripleDuplicateObjectFieldSchema : Schema :=
+  { queryRoot := some "Query"
+    types :=
+      [ .object { name := "Query" }
+      , .object
+          { name := "User"
+            fields :=
+              [ { name := "id", typeRef := .named "ID" }
+              , { name := "id", typeRef := .named "ID" }
+              , { name := "id", typeRef := .named "ID" } ] } ] }
+
+private def duplicateWithReferenceErrorSchema : Schema :=
+  { queryRoot := some "Query"
+    types :=
+      [ .object { name := "Query" }
+      , .object
+          { name := "User"
+            fields :=
+              [ { name := "id", typeRef := .named "Missing" }
+              , { name := "id", typeRef := .named "ID" } ] } ] }
+
+private def duplicateObjectFieldsRejected : Except String Unit :=
+  let schema := duplicateObjectFieldSchema
+  if schema.errors == [.duplicateField "User" "id"] && !schema.duplicateFieldsWellFormed then
+    .ok ()
+  else
+    .error s!"the schema reports errors {repr schema.errors} and duplicate-field \
+      well-formedness {repr schema.duplicateFieldsWellFormed}, expected only a duplicate \
+      `User.id`"
+
+private def duplicateInterfaceFieldsRejected : Except String Unit :=
+  let schema := duplicateInterfaceFieldSchema
+  if schema.errors == [.duplicateField "Node" "id"] && !schema.duplicateFieldsWellFormed then
+    .ok ()
+  else
+    .error s!"the schema reports errors {repr schema.errors} and duplicate-field \
+      well-formedness {repr schema.duplicateFieldsWellFormed}, expected only a duplicate \
+      `Node.id`"
+
+private def uniqueFieldNamesAccepted : Except String Unit :=
+  if uniqueFieldNamesSchema.duplicateFieldErrors.isEmpty && uniqueFieldNamesSchema.wellFormed then
+    .ok ()
+  else
+    .error s!"the schema reports duplicate-field errors \
+      {repr uniqueFieldNamesSchema.duplicateFieldErrors} and errors \
+      {repr uniqueFieldNamesSchema.errors}, expected none"
+
+private def tripleDuplicateReportedOnce : Except String Unit :=
+  expectErrors tripleDuplicateObjectFieldSchema [.duplicateField "User" "id"]
+
+private def referencesBeforeDuplicateFields : Except String Unit :=
+  expectErrors duplicateWithReferenceErrorSchema
+    [.unknownType "Missing", .duplicateField "User" "id"]
+
+private def checkDuplicateFields : List (String × Except String Unit) :=
+  [ ("a duplicate field name in an object definition is refused", duplicateObjectFieldsRejected)
+  , ("a duplicate field name in an interface definition is refused",
+      duplicateInterfaceFieldsRejected)
+  , ("unique field names are accepted, including the same name in different definitions",
+      uniqueFieldNamesAccepted)
+  , ("three occurrences of one field name are reported once", tripleDuplicateReportedOnce)
+  , ("the combined errors report a reference error before a duplicate field",
+      referencesBeforeDuplicateFields)
+  ]
+
 def main : IO Unit := do
   let checks : List (String × List (String × Except String Unit)) :=
     [ ("A schema retrieves each declared type definition intact", checkLookup)
@@ -1130,6 +1239,8 @@ def main : IO Unit := do
     , ("Well-formedness resolves every type reference and enforces its position",
         checkTypeReferences)
     , ("Well-formedness refuses a variable anywhere in a schema default", checkConstantDefaults)
+    , ("Well-formedness refuses a repeated final object or interface field name",
+        checkDuplicateFields)
     , ("Well-formedness refuses only a required singular input-object cycle", checkInputCycles)
     ]
   let mut failures := 0
