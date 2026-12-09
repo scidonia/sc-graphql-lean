@@ -1,0 +1,21 @@
+# sc-graphql-lean
+
+A pure GraphQL library for Lean 4: the language, schema, validation, response decoding, and
+GraphQL-over-HTTP mapping, with transport seams separate from the core.
+
+The core has no runtime dependency. It models executable documents and the schema, validates an
+operation, decodes a response envelope, and maps a request and response over HTTP. Transport
+adapters and code generation sit above it; a client for a particular service belongs in its own
+repository.
+
+Status: early. The layer order and the open decisions are in [ROADMAP.md](ROADMAP.md).
+
+## Build
+
+```sh
+nix develop "path:$PWD" -c lake build
+```
+
+## License
+
+Apache License 2.0. Copyright 2026 Scidonia Limited. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

@@ -1,0 +1,36 @@
+# Repository test decisions
+
+## Toolchain
+
+- Run every command that needs the toolchain through the flake:
+  `nix develop "path:$PWD" -c lake build`.
+- The shell provides the official Lean release named by `lean-toolchain` (4.35.0).
+- `lake build` compiles the `GraphQL` library, which is the default target. Modules under
+  `tests/` are outside that target and are run explicitly.
+
+## Structure
+
+- `GraphQL` is the pure core: language, schema, validation, response, and protocol mappings. It
+  imports no runtime adapter and invokes no `IO` action in its pure modules.
+- A transport adapter or a code generator is its own package. The core does not depend on either.
+- `ROADMAP.md` records the layer order and the work items.
+
+## Checks
+
+- A check lives under `tests/<area>/` and is run with
+  `nix develop "path:$PWD" -c lake env lean --run tests/<area>/Check.lean`.
+- A check names the actor, the boundary, and the observable outcome. It exits nonzero on a
+  mismatch and prints one result per case.
+- A public route is proved by an executed check over its public entry point. A build or a type
+  check is not behavior evidence.
+- No check depends on a public network service. A transport check uses a loopback peer the check
+  starts, and any fixture it reads is tracked.
+- Pure parser, schema, validation, response, and protocol checks are deterministic. A check that
+  needs a clock or a timeout states it and bounds it.
+- If a proof is added, the allowed axioms are `propext`, `Quot.sound`, and `Classical.choice`. No
+  other axiom, including `sorryAx`, is admitted without a stated reason.
+
+## Commits
+
+- The repository's configured identity is used unchanged. No agent, role, or model appears in a
+  commit message, trailer, branch, or pull request.

@@ -1,0 +1,679 @@
+# A GraphQL client for Lean — feasibility, layering, and where the loops live
+
+Status: investigation. No code yet. This note records what the library has to contain, what it
+can borrow, what it must not own, and the order in which the risky parts should be proved.
+
+Revisions this note was measured against:
+
+- `sc-http-lean` `v0.13.0` (`c108a87`), Lean `v4.35.0`. The checkout has newer work on
+  `dag/*` and `wi/*` branches, so the release tag is the boundary used here.
+- `transport-leanin` pins LeanIn `v0.9.1` and `sc-tls-lean` `v0.6.0`. LeanIn has `v0.9.2`
+  tagged and 0.10 work in worktrees, again not assumed here.
+- GraphQL specification, September 2026 edition; GraphQL over HTTP, September 2026 edition
+  (the first edition of that specification).
+
+## 1. Verdict
+
+Writing the library is very doable. The GraphQL *language* is small and fully specified; the
+parser, printer, document model, HTTP mapping, and response envelope are ordinary work. The
+centre of gravity is elsewhere: a schema model, a validator, and schema-driven typed response
+decoding (code generation). That is a compiler-ish project, not a theory project.
+
+Nothing in the library needs an executor loop at its core. Exactly two things are intrinsically
+loopy — subscriptions and incremental delivery — and many services expose neither. The rest of
+the loop-shaped work (retry, pagination, rate-limit pacing) belongs to the caller or to a thin
+client layer, with the library supplying decisions and a seam, never a scheduler.
+
+The existing `sc-http-lean` shape is the right template: a pure core that describes an exchange,
+and transports that perform it. This library should add a second seam above it — one GraphQL
+operation in, one GraphQL result out — and leave the HTTP semantics to `sc-http-lean`.
+
+## 2. What a client actually needs
+
+### 2.1 The language is the small part
+
+A client builds and prints executable documents; it does not execute them. The surface is:
+
+- lexer: punctuators, names, int/float literals, strings (including block strings and every
+  escape), comments, and line/column positions;
+- document model: operations (query, mutation, subscription), variable definitions, selection
+  sets, fields with aliases and arguments, fragment spreads, inline fragments, directives,
+  values, and type references;
+- printer: canonical, stable output (stable text is what a persisted-document hash or a
+  cache key needs);
+- optional parser for source text: needed for authored operations, SDL, and tooling.
+
+The SDL grammar is larger than the executable grammar because it carries type-system
+definitions, extensions, descriptions, and directive definitions. Services such as GitHub
+publish their public schema as SDL, so an SDL parser is the natural schema input: a checked-in
+snapshot makes code generation reproducible without a token and without a live introspection
+call.
+
+Two parser details that bite:
+
+- GraphQL strings are Unicode scalar values. `\uXXXX` surrogate pairs must be combined, lone
+  surrogates rejected, and line/column counts must be over code points, not UTF-8 bytes.
+  `sc-http-lean` already records the "`String.length` is never a byte count" lesson; the same
+  discipline applies here.
+- Block strings have their own dedent and escape rules. A printer that re-emits a parsed block
+  string must round-trip or normalise deliberately, not accidentally.
+
+### 2.2 The schema is the large part
+
+A useful client is schema-aware. That means:
+
+- a type-system model: scalars, objects, interfaces, unions, enums, input objects, field
+  arguments, default values, deprecation, directives, and schema extensions;
+- well-formedness checks;
+- validation of an operation against the schema: field existence, argument validity, variable
+  usage and compatibility, fragment applicability and cycles, selection shape, directive
+  placement, and field merging;
+- a mapping from schema types to Lean types, and from an operation's selection shape to a
+  response decoder.
+
+The September 2026 edition changes that matter here are modest: directives on directive
+definitions, empty selection sets, `@oneOf` input-object validation, and clarified fragment
+semantics. None of them changes the client architecture. Incremental delivery (`@defer` /
+`@stream`) is still an RFC draft, not part of the released edition, so the client can model it
+as an optional extension rather than a baseline.
+
+### 2.3 What we do not need
+
+- A GraphQL server, resolver model, or spec executor. A client never executes a document.
+- A schema-indexed type-level query language. Encoding a large service schema at the type level
+  would make inference and mutation-input ergonomics worse than generated code, for no runtime
+  gain.
+- Transport-level JSON-array batching. It is not part of the September 2026 GraphQL-over-HTTP
+  edition (the specification's own editor notes list variable batching as future work), and
+  many services document neither array batching nor multi-operation requests. Aliases in one
+  document are the supported way to batch fields.
+- Automatic Persisted Queries (APQ). It is an Apollo convention, not a GraphQL-over-HTTP
+  feature, and many services do not document support. Persisted documents are a hoped-for
+  future edition of the HTTP specification, not something to build against.
+
+## 3. Provenance and scope
+
+Every line of this package is written from the two specifications named above and is
+Apache-2.0. No third-party GraphQL implementation's code is vendored, copied, or adapted.
+
+The cost is that every layer below is new work. The benefit is that the licence of each file
+is unambiguous and there is no upstream API to track or re-sync.
+
+Scope is client-side: build, print, validate, send, and decode GraphQL documents. A server,
+resolver model, or spec executor is out of scope, and so is any transport-level batching the
+HTTP specification does not define.
+
+## 4. Proposed layering
+
+```mermaid
+flowchart TB
+  subgraph pure["Pure core — no IO, no runtime"]
+    L[Language: lexer, AST, printer]
+    S[Schema: SDL, type system, well-formedness]
+    V[Validation: operation against schema]
+    R[Response: envelope, errors, paths, scalars]
+    I[Incremental: pure merge of defer/stream payloads]
+    P[Protocol: GraphQL-over-HTTP request/response mapping]
+  end
+  subgraph gen["Code generation — a Lake executable"]
+    G[Schema + operations -> Lean types and decoders]
+  end
+  subgraph edge["Transport seams — caller supplies the effects"]
+    T1["send : Operation -> IO (Except Error Result)"]
+    T2["stream : Operation -> StreamHandle"]
+  end
+  subgraph adapters["Adapters — outside the core"]
+    A1[sc-http-lean session / pool]
+    A2[WebSocket: graphql-transport-ws]
+    A3[LeanIn carrier, when a loop is caller-owned]
+  end
+  L --> V
+  S --> V
+  V --> G
+  P --> T1
+  R --> T1
+  I --> T2
+  T1 --> A1
+  T2 --> A2
+  A1 --> A3
+  A2 --> A3
+```
+
+The split is the same one `sc-http-lean` uses: the library defines values and decisions; the
+adapter owns sockets, clocks, executors, and failure classes.
+
+### 4.1 Pure core
+
+- `GraphQL.Language`: AST, lexer, parser, printer, normalisation.
+- `GraphQL.Schema`: SDL parser and printer, type-system model, `__typename` and introspection
+  meta-types, well-formedness.
+- `GraphQL.Validation`: the spec rules a client can check. Start with the rules that catch
+  authoring mistakes; a full conformance validator can follow.
+- `GraphQL.Execution.Response` (name it for the response, not for a server executor): the
+  `{ data, errors, extensions }` envelope, error paths (`string | int` segments), locations,
+  custom scalar decoding, and the distinction between a *request error* (no data) and a *field
+  error* (partial data with a propagated null).
+- `GraphQL.Protocol.Http`: request JSON, `Accept` and `Content-Type` selection, status
+  classification, and the legacy-`application/json` fallback.
+- `GraphQL.Incremental`: the pure merge for `@defer` / `@stream` payloads. Optional, useful
+  later, and independent of any particular transport.
+
+The response decoder must preserve partial data. A client that turns any `errors` array into a
+thrown failure loses the value GraphQL deliberately returns. The result type must also keep the
+three states of `data` apart — absent (a request error), explicit `null` (execution produced a
+null root), and a value — because `Option α` collapses the first two. Model it as
+`data : Data α` with `absent | null | value α`, alongside `errors` and `extensions`, and leave
+the "when are errors fatal" policy to the caller.
+
+### 4.2 Schema and validation
+
+The schema is loaded from a pinned SDL snapshot. Validation is a pure function
+`Schema -> Document -> Array Error`. Two consumers: the code generator (fails the build on an
+invalid operation) and the runtime entry point for dynamically composed documents.
+
+### 4.3 Typed operations and code generation
+
+Two viable designs:
+
+1. **Generate from the operation text** (recommended). Author the operation as GraphQL text;
+   a Lake executable parses it, validates it against the pinned schema, resolves the response
+   shape including aliases, fragments, and `@skip`/`@include`, and emits a Lean type plus a
+   decoder per operation. This is the "typed document node" approach.
+2. **Generate from schema types alone.** Cheaper, but it cannot model runtime-conditional
+   fields. A field under `@skip(if: $x)` is absent from the response, so a decoder built only
+   from the schema type is wrong. It also cannot see aliases.
+
+The generator must therefore see the *document*, not just the schema. That is the single most
+important design decision in this layer.
+
+Output shape per operation:
+
+```lean
+structure GetRepository where
+  repository : Option Repository
+
+structure Repository where
+  id : String
+  name : String
+  issues : IssueConnection
+```
+
+with a generated `decodeGetRepository : Json -> Except DecodeError GetRepository`. Aliases are
+the field name; nullability comes from the schema plus the operation's own directive structure;
+interfaces and unions decode by `__typename`; custom scalars go through a caller-supplied
+decoder table.
+
+Generated code is checked in, alongside the schema snapshot, so the build does not require
+network access and a schema change is a reviewable diff. That mirrors the way `sc-http-lean`
+treats pinned fixtures.
+
+The generator itself can be a Lake executable that imports the library's own parser and
+validator. That dogfoods the core and avoids a second implementation in another language. A
+`graphql%` macro could come later if the two-step workflow is annoying; it would couple schema
+loading to elaboration and is not the right first move.
+
+### 4.4 Protocol
+
+`GraphQL.Protocol.Http` is four pure mappings over a minimal view — method, headers, raw query
+component, and body bytes in; status, headers, and body bytes out — not over `Http.Request`,
+`Http.Server.Request`, a session, or a handler. Each adapter converts.
+
+A POST request:
+
+```text
+POST /graphql
+Content-Type: application/json
+Accept: application/graphql-response+json, application/json;q=0.9
+{ "query": "...", "operationName": "...", "variables": { ... }, "extensions": { ... } }
+```
+
+GET is optional and carries the same parameters form-encoded in the raw query component. The raw
+component is preserved so the adapter, not this mapping, owns routing. A GET is refused for a
+mutation based on the *selected operation*, before execution; the server answers 405.
+
+Response classification is by media type together with status, not status alone:
+
+- a GraphQL media type is a GraphQL result even at 4xx, so a request-error envelope is not
+  discarded for its status;
+- `294 Partial Success` is a status-table case, not the definition of partial data; the envelope
+  decides that;
+- a legacy `application/json` response may use 200 for a request error, so its body must still be
+  inspected, but arbitrary non-200 JSON is not treated as a GraphQL response;
+- a response without a GraphQL media type and with a non-2xx status is an HTTP or intermediary
+  failure.
+
+### 4.5 Protocol-specific clients are out of scope
+
+A client for a particular service — GitHub or any other — belongs in its own repository, above
+this package. This package supplies the language, schema, validation, response, protocol, and
+transport seams; it does not ship service policy such as authentication, a pinned service
+schema, generated operations, or a rate-limit governor.
+
+A downstream client is then a thin layer: its own schema snapshot and generated operations, a
+classifier for its errors and limits, and a transport configuration. That keeps this package
+pure GraphQL and lets each service's policy live where its users are. The examples in this note
+use a service client only to motivate a generic layer.
+
+## 5. Executor loops: what is intrinsic, what is caller-owned
+
+The question is best answered by naming who owns each loop.
+
+| work | is it a loop? | where it belongs | what the library exposes |
+| --- | --- | --- | --- |
+| Send one operation | No | Caller, via a transport | `send : Operation -> IO (Except Error Result)` |
+| HTTP retry, redirect, connection reuse | Already implemented | `sc-http-lean` session/pool | Nothing new |
+| GraphQL semantic retry and rate-limit backoff | Bounded loop | Client layer, with injected sleep and clock | Pure `retryDecision`, `rateLimitDecision` |
+| Pagination over `pageInfo` | Yes, caller-driven | Caller | Pure `nextPage?` / `Page` value |
+| Subscriptions | Intrinsic message loop | Adapter, caller-owned | Protocol state machine and a pull handle |
+| Incremental delivery | Intrinsic read loop | Adapter | Pure merge plus a pull handle |
+| Concurrency limit for secondary limits | Scheduler-shaped | Downstream client on LeanIn | An `acquire`/`release` seam |
+| Batching / request coalescing | Queue-shaped | Not in v1 | Aliases in a document |
+
+### 5.1 The seam to copy
+
+`Http.Session.Transport` is already the right shape for the request/response case: one value
+in, one value out, the adapter's own typed failure preserved, no runtime imported. A GraphQL
+transport is the same thing one level up.
+
+For streaming, `Http.Session.StreamHandle` is the precedent: `streamId?`, `await`, `cancel`,
+`deadline`, and an `unprocessed?` predicate that binds evidence to the stream. A GraphQL
+subscription handle should have the same shape — `next`, `close`, `cancel`, `deadline` — so the
+caller drives it and the library never owns a thread, a timer, or an executor.
+
+### 5.2 Streaming is the only genuinely loop-shaped protocol
+
+Subscriptions are a first-class GraphQL operation type. The GraphQL specification defines
+`CreateSourceEventStream` and `Subscribe`, and is deliberately delivery-agnostic: it specifies
+the response stream and each payload on it, but intentionally no acknowledgement, buffering,
+resend, or other quality-of-service behaviour. The GraphQL-over-HTTP specification, which maps
+one request to one HTTP response, notes that subscriptions are beyond its scope. The de-facto
+WebSocket protocol is `graphql-transport-ws` (a community protocol, distinct from the older and
+deprecated `subscriptions-transport-ws`): `connection_init` → `connection_ack`,
+`subscribe` → `next`* → `complete`, with `ping`/`pong` and error termination. That is a state
+machine over messages, and `sc-http-lean` already carries the whole WebSocket layer:
+`Http.WebSocket.Handshake` renders the upgrade with `Sec-WebSocket-Protocol` and validates the
+peer's exact echo, and the `websocket-std` and `websocket-leanin` packages expose `connect`,
+`sendText`, `receive?`, and `close`, with subprotocol negotiation (`Config.subprotocol`),
+message and fragment bounds, automatic pong replies to WebSocket control pings, and a bounded,
+idempotent close handshake. What is missing for subscriptions is only the JSON message codec and
+the protocol state machine, not transport work.
+
+Control-frame pings are answered inside the client and are not surfaced: the application-visible
+`Message` is text, binary, or close. That split is correct for this protocol. RFC 6455 requires
+the pong, while `graphql-transport-ws` defines its own JSON `ping`/`pong` messages for liveness,
+which the state machine handles over `sendText` and `receive?`. The client cannot initiate a
+control ping or observe inbound control frames; neither is needed here, and a transport-level
+keepalive independent of the GraphQL protocol would be a separate feature, not a gap in this one.
+
+Both clients expose the same application boundary, so one pure codec and transition function
+serves both: inbound is `Http.WebSocket.Message` (`text`, `binary`, `close`) plus a clean end or
+a driver-classified failure, and outbound is a rendered protocol `Message` through `sendText`,
+plus `close`. Both accept application close codes 3000–4999, so the protocol's 4400-series codes
+are available, and both answer control pings below the machine. The drivers are not identical,
+and the difference stops at the driver: `websocket-leanin` offers `receiveWith?` with a per-call
+stop token and deadline, while `websocket-std` exposes only `receive?`, with `Config.readDeadline`
+and `Config.transport.cancel` fixed at connect. Keep three cancellations apart: `complete`
+cancels one GraphQL operation, stopping a pending receive is a driver capability that may leave
+the connection usable, and `close` ends the connection.
+
+The right implementation is:
+
+1. a pure transition from `(state, inbound)` to `(state, effects)`, where inbound is a decoded
+   protocol message, a local command, a terminal event, or an ACK-deadline expiry;
+2. a thin driver that renders each `send Message` effect through `sendText`, performs `close`,
+   schedules the ACK deadline, and serializes its expiry with received messages;
+3. a pull handle for the application over a queue the driver fills.
+
+Keep the timer algebra narrow for v1: an ACK deadline tied to the current handshake, not generic
+timer registration or a heartbeat policy. The machine decides what expiry means; the driver owns
+the clock.
+
+One receive owner per connection. The clients answer control pings only while a read is being
+pumped, so a pull handle alone provides neither idle liveness nor multiplexed progress: the
+driver must keep one receive outstanding and queue what it delivers. Do not promise independent
+progress for several subscriptions without that pump and an explicit queue policy; both are
+deferred.
+
+Incremental delivery is the same shape: a stream of JSON payloads, each merged into the prior
+response tree. The merge is pure and testable; the read loop belongs to the adapter. Do not
+build either until a consumer needs it.
+
+### 5.2.1 The transport choice is not an HTTP/2 question
+
+WebSocket (RFC 6455) runs over HTTP/1.1 through the `Upgrade` handshake and is the dominant
+subscription transport. Running it over HTTP/2 needs the RFC 8441 extended `CONNECT`, which few
+deployments use. Server-Sent Events (`text/event-stream`) run over both HTTP/1.1 and HTTP/2.
+HTTP/2 changes efficiency, not possibility:
+
+| transport | HTTP versions | client to server after the request | multiplexing | cancellation |
+| --- | --- | --- | --- | --- |
+| WebSocket, `graphql-transport-ws` | 1.1 via Upgrade; 2 only via RFC 8441 | yes, full duplex | many operation ids per socket | close frame or socket |
+| SSE, `graphql-sse` | 1.1, 2, 3 | no | h2 streams; on h1 one connection per stream | close the request; RST_STREAM on h2 |
+| `multipart/mixed`, `@defer`/`@stream` | 1.1 chunked, 2, 3 | no | h2 streams | close the request; RST_STREAM on h2 |
+
+The HTTP/1.1 cost is connection count: a browser caps connections per origin, so one SSE stream
+per subscription competes with ordinary requests. HTTP/2 removes that cap and gives per-stream
+cancellation. Neither changes the subscription state machine; it changes only which adapter
+carries it.
+
+SSE deserves its own note because its asymmetry is the opposite of WebSocket's. On the client it
+is a fallback: half-duplex, one request per operation in the common mode, no connection
+handshake, but it passes proxies that block `Upgrade` and works over HTTP/2 and HTTP/3. On the
+server it is cheaper than WebSocket: an ordinary streaming HTTP response, so it needs no `101`
+handover and can be built on `Http.Server.Handler` before a WebSocket server exists. It is not
+standardised for GraphQL subscriptions; like `graphql-transport-ws` it is a community convention,
+so it stays behind the same transport seam. The HTTP primitive is tracked in `sc-http-lean#82`:
+an event-stream parser, serializer, and the reconnection state, with `Carrier.exchangeStream`
+already providing incremental response pieces on `transport-std` and `transport-leanin` (not
+`transport-curl`). Do not build it for v1, but keep the subscription machine's inbound generic
+enough that an SSE driver can feed it later.
+
+### 5.2.2 Capability differences are contract-visible
+
+LeanIn is the primary path and may offer more than the portable backend. Make the difference
+visible, not silently emulated:
+
+- Prefer absence over a flag. The std driver simply does not expose controlled receive; a caller
+  cannot accidentally depend on it. Use an optional operation plus a typed refusal only where a
+  runtime-selected backend must present one interface, and let the operation's presence be the
+  discoverability rather than maintaining a second capability table.
+- No general capability registry in v1. Keep the three behaviours distinct: stopping a pending
+  receive, cancelling a GraphQL operation with `complete`, and closing the connection.
+- The contract matrix has one row per observable behaviour and one column per driver. Every cell
+  is either the promised behaviour or the named refusal, and each has a scenario. A refusal row
+  is paired with the behaviour working on the other driver, so the absence assertion has an
+  affirmative control in the same run.
+- Documentation advertises a behaviour only in the column that promises it; the std column
+  advertises its refusal.
+
+The core stays runtime-free and depends on neither driver, so another environment implements the
+small host surface (`connect`, `send Message`, `receive`, `close`) and brings only the operations
+it actually supports.
+
+### 5.3 Retry semantics are not HTTP retry semantics
+
+This is a concrete integration problem, not a philosophical one.
+
+`sc-http-lean` decides replay with `Http.Policy.Retry.isIdempotent`, which is a property of the
+HTTP method:
+
+```lean
+def isIdempotent : Method → Bool
+  | .get => true
+  | .head => true
+  | .put => true
+  | .delete => true
+  | .post => false
+  | .patch => false
+```
+
+GraphQL always POSTs, including for queries. So a GraphQL query sent through the session will
+not be replayed even after a failure that provably wrote nothing — a refused connection, for
+example. Conversely, a mutation must never be replayed blindly, because the server may have
+executed it before the connection failed.
+
+Idempotence here is a property of the *operation kind*, not the HTTP method. Three options:
+
+1. send queries as GET — the specification allows it, but a service may document it only for
+   introspection, so it is a compatibility bet;
+2. add a replay-safety annotation to `Http.Request` — a change to `sc-http-lean`, useful beyond
+   GraphQL;
+3. run the GraphQL layer's retry around a session configured with `maxAttempts := 1`, so the
+   GraphQL layer decides and the session only carries bytes.
+
+For a first client, option 3 is the least invasive and the most explicit, but it is not enough
+on its own. `maxAttempts := 1` still follows redirects: the session hands a followable response
+to the redirect driver, so a 307/308 replays the POST body and a 301/302/303 drops it. Set the
+redirect cap to zero as well when promising one exchange. The buffered replay path also gates
+on the request method even when the classifier says `.unprocessed`; only the multiplexed stream
+path can bypass that gate, using handle-bound evidence. Keep transience separate from proof of
+non-processing: an ambiguous write or read failure is not proof.
+
+If semantic retry is enabled above the session, it must use the actually selected operation,
+preserve partial results by default, and share one absolute deadline and cancellation across
+attempts and backoff. GET is a useful opt-in, not a compatibility baseline. A future per-request
+replay-safety annotation could fix transport-owned replay for POST queries, but it cannot
+interpret GraphQL response errors.
+
+### 5.4 Server-side reuse and the role-neutral core
+
+The client comes first, but the language, schema, validation, response envelope, and protocol
+vocabulary are the same on both sides, so they are role-neutral from the start. A future server
+adds an executor; it does not get a second model.
+
+| module | client use | server use |
+| --- | --- | --- |
+| `Language` | parse authored operations | parse and validate received documents |
+| `Schema` | codegen input | validation and execution input |
+| `Validation` | fail the codegen build | validate each request |
+| `Response` | decode | produce |
+| `Protocol.Http` | encode request, decode response | decode request, encode response |
+| `Protocol.WebSocket` | client side of the messages | server side of the same messages |
+| value coercion | encode variables | coerce variables, arguments, and inputs |
+
+Role-specific, kept out of the core:
+
+- the driver and its runtime: a client loop versus a per-connection server loop;
+- the executor, resolvers, introspection execution, and subscription source streams;
+- server policy: persisted documents, batching, cost limits, and authorization.
+
+Rules that keep the door open:
+
+- Name by the protocol, not the actor: `GraphQL.Response`, `Protocol.Http`, and one WebSocket
+  `Message` vocabulary with direction validation, not `ClientMessage` / `ServerMessage`.
+- The HTTP codec is four pure functions over the shared JSON shapes. The client transport calls
+  two of them; a server handler calls the other two. Do not build a client-only request builder.
+- The subscription machine's effects stay abstract (`send Message`, `close`, `deliver`,
+  `armAckDeadline`), so a server driver sends `next` and `complete` through the same vocabulary.
+  No client handle in the machine.
+- Code generation lives in its own package, so a server can depend on the core without pulling
+  the generator.
+- Keep the schema model complete: interfaces, unions, input objects, defaults, directives, and
+  `@oneOf` are execution inputs, not client decorations. SDL is the source of truth; decoding
+  introspection JSON is a convenience, not a lossless substitute, because introspection does not
+  carry every applied directive. A server must be able to produce introspection; a client may
+  encounter it.
+
+What a server needs and does not have today, tracked in `sc-http-lean` rather than here:
+
+- `sc-http-lean#79`: a server-direction WebSocket frame codec (masked inbound decode, unmasked
+  outbound encode). `Http.WebSocket.Frame` is explicitly client-side; its decoder refuses masked
+  input and its encoder always masks. The message layer is not reusable unchanged either: its
+  header preflight calls the same client-direction decoder and refuses a masked frame before the
+  payload arrives. The same issue carries server handshake validation and `101` response
+  rendering, where `Http.WebSocket.Handshake` today only renders a client request and validates
+  a client's response;
+- `sc-http-lean#80`: a server handler outcome that can hand the connection over on `101`.
+  `Http.Server.Handler` returns a response and has no takeover path, so the adapter cannot stop
+  HTTP framing and give the bytes to a WebSocket server. The draft adapter confirms the gap: it
+  refuses every informational status before writing a response byte;
+- `sc-http-lean#81`: the `http-server-leanin` WebSocket server adapter that ties the frame codec,
+  handshake, and handover into a serving path.
+
+A GraphQL server is then an `Http.Server.Handler`, or the existing `BufferedHandler` that
+collects bounded request bytes, on top of those pieces, not a second HTTP server. Neither handler
+type belongs in this package's core. None of this is built now; the point is that the client work
+does not preclude it.
+
+## 6. Integration facts from `sc-http-lean`
+
+These are the constraints the new package must respect, verified in the `v0.13.0` tree:
+
+| fact | consequence |
+| --- | --- |
+| Library sources are ordinary files, not `module` files | New files that import `Http` must also be ordinary. Ordinary files may import `module` files, so a LeanIn adapter written as ordinary is fine. |
+| The library target imports no `LeanIn` and no `Std.Async` | Keep the GraphQL core dependency-free the same way. A LeanIn adapter is its own package. |
+| `Http.Session.Transport` is the single-exchange seam | The GraphQL transport mirrors it. |
+| `Pool.sendStream` exists, but only `transport-std` and `transport-leanin` implement `Carrier.exchangeStream`; `transport-curl` does not | Incremental delivery or SSE would work over std/LeanIn carriers, not curl. |
+| `websocket-std` and `websocket-leanin` expose `connect` / `sendText` / `receive?` / `close`, with `Config.subprotocol` and an exact-echo handshake check | The `graphql-transport-ws` adapter is a JSON codec plus a state machine, not new transport work. |
+| JSON is `Lean.Json` (`Json.parse`, `Json.compress`, `ToJson`/`FromJson`) | No new JSON dependency. It is a whole-document parser; incremental or multipart parsing needs a byte-level reader. |
+| `ScCrypto.sha256` and `base64` exist | A persisted-operation hash or an `@defer` multipart boundary helper can reuse them. |
+| Lean `v4.35.0`, `transport-leanin` pins LeanIn `v0.9.1` | The new repo must pin the same toolchain; do not track `main` of a sibling. |
+
+The last row matters because the local checkouts are ahead of their release tags in places. Every
+dependency should be a tag, and the generated code should record which schema snapshot produced
+it.
+
+## 7. What is genuinely hard
+
+1. **Code generation, not parsing.** Resolving an operation's response shape through fragments,
+   aliases, interfaces, and conditional directives, then emitting a decoder that is correct for
+   partial data. This is where most of the effort and most of the bugs will be.
+2. **Error and partial-data semantics.** `data: null` versus absent, request errors versus field
+   errors, null bubbling already performed by the server, and error paths that mix field names
+   and list indices.
+3. **Rate-limit behaviour.** A service's primary limit can arrive as HTTP 200 with errors; its
+   secondary limit can arrive as 403 with `retry-after`; and concurrency limits mean a client
+   that fans out needs a governor, not just a backoff.
+4. **Streaming, if and when it is needed.** Cancellation, backpressure, reconnection, and
+   resubscription are protocol design, not GraphQL parsing.
+5. **Schema drift.** A large service schema changes; a pinned snapshot plus a regeneration diff
+   is the only maintainable answer.
+6. **Generated-code volume.** Generate only the types reachable from the shipped operations.
+   Generating a whole large schema would be a large, slow build for no benefit.
+
+Not on the list: the language, the HTTP mapping, or the document model. Those are
+well-understood and small.
+
+### 7.1 How code generation works in Lean
+
+Generation is an ordinary Lean program, not a macro. A Lake executable in its own package
+(`graphql-codegen`) imports the core's parser, schema model, and validator, reads the pinned SDL
+and the authored operations, and writes Lean source. The generated files are checked in; the
+runtime client never parses GraphQL, never sees the schema, and does not depend on the generator.
+
+```mermaid
+flowchart LR
+  A["schema.docs.graphql + operations"] --> B["Language: parse"]
+  B --> C["Schema: type system"]
+  C --> D["Validation"]
+  D --> E["selection tree"]
+  E --> F["emitter"]
+  F --> G["generated Lean"]
+  G --> H["lake build"]
+```
+
+Why an executable rather than a `graphql%` macro: the schema is a large external input, the
+output must be inspectable and diffable, and elaboration-time file reads make incremental builds
+and error reporting worse. A macro can later wrap the same generator logic.
+
+Why not a type-level schema: a large service schema is cyclic; indexing selections by type-level
+names would make inference and compile times worse, and mutation inputs are deep. Generated
+ordinary types give the same field-level checking with none of that.
+
+What one operation generates:
+
+```lean
+namespace GraphQL.Generated.GetOrder
+
+def document : String := "query GetOrder($id: ID!) { order(id: $id) { ... } }"
+
+structure Order where
+  id : String
+  total : String
+  items : LineItemConnection
+
+structure LineItemConnection where
+  nodes : Array LineItem
+  pageInfo : PageInfo
+
+def decodeOrder : Json → Except DecodeError Order := ...
+
+end GraphQL.Generated.GetOrder
+```
+
+The decoder calls a small hand-written helper library in the core (`field`, `index`, `asString`,
+`asArray`, ...) that carries the JSON path, so a decode failure names where it happened. That
+library is tested once; the generated code is only the composition.
+
+Lean-specific decisions:
+
+- One output structure per selection path, not per schema type. Emit leaf-first and do not
+  deduplicate structurally yet. The output selection graph is finite, so it is acyclic by
+  construction; the deterministic name is the operation plus the response-key path, and a
+  fragment used twice may be duplicated. Input types are different: Lean 4.35 accepts
+  self-recursive and mutual structures, so recursive input objects need no special encoding.
+- GraphQL names are ASCII, but Lean identifiers collide. `«type»` works, including as a field
+  (verified on 4.35.0), but `«mk»` collides with the generated constructor. Keep an explicit
+  wire-key-to-field mapping per structure, reserve `mk`, and resolve any remaining collision
+  deterministically rather than relying on escaping alone.
+- Nullability is a total mapping: `T!` → `T`, `T` → `Option T`, `[T!]!` → `Array T`,
+  `[T]!` → `Array (Option T)`, `[T!]` → `Option (Array T)`,
+  `[T]` → `Option (Array (Option T))`.
+- `@skip` / `@include` with a literal condition are resolved at generation. With a variable
+  condition the field can be absent at runtime, so its type becomes `Option` even when the
+  schema type is non-null. Merge selections by response key and applicable concrete type before
+  deciding conditionality, and distinguish an unselected field from a selected nullable one; a
+  missing required field is a decode error, not null.
+- Abstract types get a collision-free `__typename` injected into the document text and decode to
+  a sum type of the selected possible types plus `other` carrying the common fields and the
+  typename, so a schema addition does not fail every decode.
+- Enums get one constructor per known value plus `other (value : String)` for output. The fallback
+  is output-only; an input enum stays closed, because sending an unknown value is not useful.
+- Custom scalars are explicit. A hand-written `Scalars.lean` maps each scalar to a Lean type with
+  both an encoder and a decoder; an unmapped scalar is a generation error, not a silent `String`.
+- Input objects need a presence rule, and derived JSON cannot supply it: `ToJson`/`FromJson` map
+  both `none` and `some none` to `{"x":null}` and map absent and null back to `none`. Generate
+  presence-aware encoders for every omittable nullable input, including variable and input-field
+  defaults; a non-null field with a default may be omitted but may not be null.
+- Generate a typed operation value, including its variables encoder and its document text, so a
+  consumer does not assemble the request by hand.
+- The document text is embedded as canonical printed text. The printer's stability is therefore
+  part of the contract.
+
+Generated code is checked in with the schema snapshot and the generator configuration, and CI
+runs the generator and fails on a diff. A schema change becomes a reviewable patch.
+
+## 8. Staged delivery
+
+Before any of this, one spike proves the two risky seams end to end. Use a small,
+service-neutral schema and a generated operation, not a hand-written happy-path decoder:
+
+1. Generate the operation's types and decoder; round-trip it through `sc-http-lean`'s
+   `transport-std` (or LeanIn) to a loopback peer over one bounded exchange.
+2. Include an alias merged through a fragment, a variable-controlled nullable field, an omittable
+   input with a default, and partial data whose error path contains a list index.
+3. Include a modern-media-type 4xx request-error envelope and a redirect that is observed but not
+   followed.
+
+That spike answers the only questions that can invalidate the design: whether the schema model
+and generator are expressive enough for a real operation, whether the transport seam keeps HTTP
+concerns out of the core, and whether one exchange really stays one exchange.
+
+Then, in order:
+
+| stage | outcome | depends on |
+| --- | --- | --- |
+| L1 | Language: AST, lexer, parser, printer, canonical text | — |
+| L2 | Schema: SDL parser, type model, well-formedness | L1 |
+| L3 | Validation of operations against the schema | L2 |
+| L4 | Response envelope, errors, paths, scalar decoding | L1 |
+| L5 | GraphQL-over-HTTP request/response mapping | L1, L4, `sc-http-lean` |
+| L6 | Code generation for operation types and decoders | L2, L3, L4 |
+| L7 | Pagination helper and connection types | L4 |
+| L8 | Streaming: `graphql-transport-ws` state machine, subscription handle | L1, L4, WebSocket transport |
+| L9 | Incremental delivery merge and multipart reader | L4, streaming transport |
+
+L1–L6 are the library. A protocol-specific client is a separate repository on top of it, not a
+stage here. L8–L9 are optional.
+
+Deferred until there is demand: the second subscription driver, multiplexed queue policy,
+reconnect and resubscribe, incremental delivery, macros, pagination conventions, and the server
+WebSocket integration. None is needed to settle the core contracts.
+
+If a server-side subscription path is wanted before the WebSocket server exists, SSE is the
+cheaper first step: it is an `Http.Server.Handler` with a streaming body, not a `101` takeover.
+
+## 9. Open questions
+
+- Should operations be authored as GraphQL text and generated, or built with a Lean DSL and
+  printed? Text plus generation is cheaper and keeps the schema as the source of truth; a DSL
+  is more pleasant for small dynamic queries. Pick one for v1 and do not maintain both.
+- Does the protocol layer assume `application/graphql-response+json` on the first response, or
+  fall back to inspecting the body whenever the media type is absent? A legacy server may answer
+  `application/json`, so classification should be driven by the response's media type rather
+  than by optimism.
+- Is the LeanIn driver first-class and the std driver maintained only for the operations it
+  advertises, or are both held at parity? The core does not care; only the adapter does.
+- Where does a downstream consumer's concurrency governor live? A service-wide budget is not a
+  per-client semaphore, so that seam belongs to the consumer, not this package.
