@@ -11,7 +11,8 @@ Boundary: the public schema values and helpers — `Schema`, its type and direct
 `Schema.findType`, `Schema.findDirectiveDefinition`, `Schema.defaultRootOperationTypes`, and
 `Schema.rootErrors`/`Schema.rootsWellFormed`, together with
 `Schema.typeReferenceErrors`/`Schema.typeReferencesWellFormed`,
-`Schema.duplicateFieldErrors`/`Schema.duplicateFieldsWellFormed`, and the combined
+`Schema.duplicateFieldErrors`/`Schema.duplicateFieldsWellFormed`,
+`Schema.interfaceCompatibilityErrors`/`Schema.interfacesCompatible`, and the combined
 `Schema.errors`/`Schema.wellFormed`.
 
 The check constructs one schema covering every schema category and observes that each definition
@@ -35,7 +36,11 @@ directive-definition arguments, while constant defaults are accepted and an appl
 arguments are not treated as schema defaults. It observes that an object or interface definition
 whose final field list repeats a name is refused, because the assembled model carries no
 extension provenance, while unique field names are accepted, including the same name in different
-definitions. Finally, it observes that an input-object cycle is
+definitions. It observes that every object and interface implementation is compatible with each
+interface it declares: inherited interfaces are also declared, every interface field is present
+with equal same-named argument type references and a covariant return type, extra arguments are
+optional, and implementation-only field deprecation is refused while interface-only deprecation
+is accepted. Finally, it observes that an input-object cycle is
 refused only when every edge is a required singular reference — outer non-null, free of list
 wrappers, and without a default value — while a nullable, list-wrapped, or defaulted recursive
 edge is accepted. It is pure and deterministic; no clock or network is involved.
@@ -1229,6 +1234,701 @@ private def checkDuplicateFields : List (String × Except String Unit) :=
       referencesBeforeDuplicateFields)
   ]
 
+private def compatibilityDeprecated : Directive :=
+  { name := "deprecated", arguments := [] }
+
+private def compatibilitySchema (types : List TypeDefinition) : Schema :=
+  { queryRoot := some "Query", types := types }
+
+private def compatibilityEntity : InterfaceTypeDefinition :=
+  { name := "Entity", fields := [{ name := "id", typeRef := .nonNull (.named "ID") }] }
+
+private def expectInterfaceCompatibility
+    (schema : Schema) (expected : List SchemaError) : Except String Unit :=
+  if schema.interfaceCompatibilityErrors == expected && schema.errors == expected then
+    .ok ()
+  else
+    .error s!"the interface-compatibility errors are \
+      {repr schema.interfaceCompatibilityErrors} and the schema errors are \
+      {repr schema.errors}, expected {repr expected}"
+
+private def expectInterfacesCompatible (schema : Schema) : Except String Unit :=
+  if schema.interfacesCompatible && schema.interfaceCompatibilityErrors.isEmpty &&
+      schema.wellFormed then
+    .ok ()
+  else
+    .error s!"the interface-compatibility errors are \
+      {repr schema.interfaceCompatibilityErrors} and the schema errors are \
+      {repr schema.errors}, expected none"
+
+/-- An object implementation that strengthens nullability, preserves list shape and recurses
+into items, uses every named subtype form, adds only optional arguments, and inherits interfaces
+it also declares. -/
+private def compatibleObjectImplementationSchema : Schema :=
+  compatibilitySchema
+    [ .object { name := "Query" }
+    , .interface compatibilityEntity
+    , .interface
+        { name := "Node"
+          interfaces := ["Entity"]
+          fields :=
+            [ { name := "id", typeRef := .nonNull (.named "ID") }
+            , { name := "name", typeRef := .named "String" }
+            , { name := "related", typeRef := .list (.named "Node") }
+            , { name := "search", typeRef := .named "SearchResult" }
+            , { name := "owner", typeRef := .named "Entity" }
+            , { name := "peer", typeRef := .named "Entity" }
+            , { name := "legacy"
+                typeRef := .named "String"
+                directives := [compatibilityDeprecated] }
+            , { name := "pages"
+                typeRef := .list (.nonNull (.named "String"))
+                arguments := [{ name := "first", typeRef := .nonNull (.named "Int") }] } ] }
+    , .union { name := "SearchResult", members := ["User"] }
+    , .object
+        { name := "User"
+          interfaces := ["Node", "Entity"]
+          fields :=
+            [ { name := "id", typeRef := .nonNull (.named "ID") }
+            , { name := "name", typeRef := .nonNull (.named "String") }
+            , { name := "related"
+                typeRef := .nonNull (.list (.nonNull (.named "User"))) }
+            , { name := "search", typeRef := .named "User" }
+            , { name := "owner", typeRef := .named "User" }
+            , { name := "peer", typeRef := .named "Node" }
+            , { name := "legacy", typeRef := .named "String" }
+            , { name := "pages"
+                typeRef := .nonNull (.list (.nonNull (.named "String")))
+                arguments :=
+                  [ { name := "first", typeRef := .nonNull (.named "Int") }
+                  , { name := "after", typeRef := .named "String" }
+                  , { name := "limit"
+                      typeRef := .nonNull (.named "Int")
+                      defaultValue := some (.int "10") } ] } ] } ]
+
+private def compatibleObjectImplementation : Except String Unit :=
+  expectInterfacesCompatible compatibleObjectImplementationSchema
+
+/-- An interface implementing another interface, declaring the inherited interface and
+satisfying its fields. -/
+private def compatibleInterfaceImplementationSchema : Schema :=
+  compatibilitySchema
+    [ .object { name := "Query" }
+    , .interface compatibilityEntity
+    , .interface
+        { name := "Node"
+          interfaces := ["Entity"]
+          fields :=
+            [ { name := "id", typeRef := .nonNull (.named "ID") }
+            , { name := "label", typeRef := .named "String" } ] } ]
+
+private def compatibleInterfaceImplementation : Except String Unit :=
+  expectInterfacesCompatible compatibleInterfaceImplementationSchema
+
+private def declaredInheritedInterfaces : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface compatibilityEntity
+      , .interface
+          { name := "Node"
+            interfaces := ["Entity"]
+            fields := [{ name := "id", typeRef := .nonNull (.named "ID") }] }
+      , .object
+          { name := "User"
+            interfaces := ["Node", "Entity"]
+            fields := [{ name := "id", typeRef := .nonNull (.named "ID") }] } ]
+  expectInterfacesCompatible schema
+
+private def undeclaredInheritedInterfaceRefused : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface compatibilityEntity
+      , .interface
+          { name := "Node"
+            interfaces := ["Entity"]
+            fields := [{ name := "id", typeRef := .nonNull (.named "ID") }] }
+      , .object
+          { name := "User"
+            interfaces := ["Node"]
+            fields := [{ name := "id", typeRef := .nonNull (.named "ID") }] } ]
+  expectInterfaceCompatibility schema
+    [.interfaceIncompatibility "User" "Node" (.missingInheritedInterface "Entity")]
+
+private def interfaceUndeclaredInheritedInterfaceRefused : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface compatibilityEntity
+      , .interface
+          { name := "Node"
+            interfaces := ["Entity"]
+            fields := [{ name := "id", typeRef := .nonNull (.named "ID") }] }
+      , .interface
+          { name := "Labeled"
+            interfaces := ["Node"]
+            fields := [{ name := "id", typeRef := .nonNull (.named "ID") }] } ]
+  expectInterfaceCompatibility schema
+    [.interfaceIncompatibility "Labeled" "Node" (.missingInheritedInterface "Entity")]
+
+private def interfaceMissingFieldRefused : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface compatibilityEntity
+      , .interface { name := "Node", interfaces := ["Entity"] } ]
+  expectInterfaceCompatibility schema
+    [.interfaceIncompatibility "Node" "Entity" (.missingField "id")]
+
+private def objectMissingFieldRefused : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields := [{ name := "id", typeRef := .nonNull (.named "ID") }] }
+      , .object { name := "User", interfaces := ["Node"] } ]
+  expectInterfaceCompatibility schema
+    [.interfaceIncompatibility "User" "Node" (.missingField "id")]
+
+/-- The counterexample the interface-compatibility check exists for: a query root implementing
+`Node` while omitting `Node.id` must be refused. -/
+private def queryRootMissingInterfaceFieldRefused : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .interface
+          { name := "Node"
+            fields := [{ name := "id", typeRef := .nonNull (.named "ID") }] }
+      , .object { name := "Query", interfaces := ["Node"] } ]
+  expectInterfaceCompatibility schema
+    [.interfaceIncompatibility "Query" "Node" (.missingField "id")]
+
+private def equalWrappedArgumentTypesAccepted : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields :=
+              [ { name := "search"
+                  typeRef := .named "String"
+                  arguments :=
+                    [{ name := "ids", typeRef := .list (.nonNull (.named "ID")) }] } ] }
+      , .object
+          { name := "User"
+            interfaces := ["Node"]
+            fields :=
+              [ { name := "search"
+                  typeRef := .named "String"
+                  arguments :=
+                    [{ name := "ids", typeRef := .list (.nonNull (.named "ID")) }] } ] } ]
+  expectInterfacesCompatible schema
+
+private def exactNamedReturnTypeAccepted : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields := [{ name := "id", typeRef := .nonNull (.named "ID") }] }
+      , .object
+          { name := "User"
+            interfaces := ["Node"]
+            fields := [{ name := "id", typeRef := .nonNull (.named "ID") }] } ]
+  expectInterfacesCompatible schema
+
+private def missingInterfaceArgumentRefused : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields :=
+              [ { name := "search"
+                  typeRef := .named "String"
+                  arguments := [{ name := "first", typeRef := .named "Int" }] } ] }
+      , .object
+          { name := "User"
+            interfaces := ["Node"]
+            fields := [{ name := "search", typeRef := .named "String" }] } ]
+  expectInterfaceCompatibility schema
+    [.interfaceIncompatibility "User" "Node" (.missingArgument "search" "first")]
+
+private def strengthenedInterfaceArgumentRefused : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields :=
+              [ { name := "search"
+                  typeRef := .named "String"
+                  arguments := [{ name := "first", typeRef := .named "Int" }] } ] }
+      , .object
+          { name := "User"
+            interfaces := ["Node"]
+            fields :=
+              [ { name := "search"
+                  typeRef := .named "String"
+                  arguments :=
+                    [{ name := "first", typeRef := .nonNull (.named "Int") }] } ] } ]
+  expectInterfaceCompatibility schema
+    [.interfaceIncompatibility "User" "Node" (.incompatibleArgumentType "search" "first")]
+
+private def weakenedInterfaceArgumentRefused : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields :=
+              [ { name := "search"
+                  typeRef := .named "String"
+                  arguments :=
+                    [{ name := "first", typeRef := .nonNull (.named "Int") }] } ] }
+      , .object
+          { name := "User"
+            interfaces := ["Node"]
+            fields :=
+              [ { name := "search"
+                  typeRef := .named "String"
+                  arguments := [{ name := "first", typeRef := .named "Int" }] } ] } ]
+  expectInterfaceCompatibility schema
+    [.interfaceIncompatibility "User" "Node" (.incompatibleArgumentType "search" "first")]
+
+private def requiredExtraArgumentRefused : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields := [{ name := "search", typeRef := .named "String" }] }
+      , .object
+          { name := "User"
+            interfaces := ["Node"]
+            fields :=
+              [ { name := "search"
+                  typeRef := .named "String"
+                  arguments :=
+                    [{ name := "required", typeRef := .nonNull (.named "Int") }] } ] } ]
+  expectInterfaceCompatibility schema
+    [.interfaceIncompatibility "User" "Node" (.requiredExtraArgument "search" "required")]
+
+private def nullableExtraArgumentAccepted : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields := [{ name := "search", typeRef := .named "String" }] }
+      , .object
+          { name := "User"
+            interfaces := ["Node"]
+            fields :=
+              [ { name := "search"
+                  typeRef := .named "String"
+                  arguments := [{ name := "optional", typeRef := .named "Int" }] } ] } ]
+  expectInterfacesCompatible schema
+
+private def defaultedNonNullExtraArgumentAccepted : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields := [{ name := "search", typeRef := .named "String" }] }
+      , .object
+          { name := "User"
+            interfaces := ["Node"]
+            fields :=
+              [ { name := "search"
+                  typeRef := .named "String"
+                  arguments :=
+                    [ { name := "limit"
+                        typeRef := .nonNull (.named "Int")
+                        defaultValue := some (.int "10") } ] } ] } ]
+  expectInterfacesCompatible schema
+
+private def strengthenedReturnTypeAccepted : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields := [{ name := "name", typeRef := .named "String" }] }
+      , .object
+          { name := "User"
+            interfaces := ["Node"]
+            fields := [{ name := "name", typeRef := .nonNull (.named "String") }] } ]
+  expectInterfacesCompatible schema
+
+private def weakenedReturnTypeRefused : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields := [{ name := "id", typeRef := .nonNull (.named "ID") }] }
+      , .object
+          { name := "User"
+            interfaces := ["Node"]
+            fields := [{ name := "id", typeRef := .named "ID" }] } ]
+  expectInterfaceCompatibility schema
+    [.interfaceIncompatibility "User" "Node" (.incompatibleReturnType "id")]
+
+private def listCovarianceAccepted : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields := [{ name := "related", typeRef := .list (.named "Node") }] }
+      , .object
+          { name := "User"
+            interfaces := ["Node"]
+            fields :=
+              [ { name := "related"
+                  typeRef := .nonNull (.list (.nonNull (.named "User"))) } ] } ]
+  expectInterfacesCompatible schema
+
+private def listShapeMismatchRefused : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields := [{ name := "tags", typeRef := .list (.named "String") }] }
+      , .object
+          { name := "User"
+            interfaces := ["Node"]
+            fields := [{ name := "tags", typeRef := .named "String" }] } ]
+  expectInterfaceCompatibility schema
+    [.interfaceIncompatibility "User" "Node" (.incompatibleReturnType "tags")]
+
+private def listItemMismatchRefused : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields := [{ name := "tags", typeRef := .list (.named "String") }] }
+      , .object
+          { name := "User"
+            interfaces := ["Node"]
+            fields := [{ name := "tags", typeRef := .list (.named "ID") }] } ]
+  expectInterfaceCompatibility schema
+    [.interfaceIncompatibility "User" "Node" (.incompatibleReturnType "tags")]
+
+private def nestedListShapeMismatchRefused : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields :=
+              [{ name := "tags", typeRef := .list (.list (.named "String")) }] }
+      , .object
+          { name := "User"
+            interfaces := ["Node"]
+            fields := [{ name := "tags", typeRef := .list (.named "String") }] } ]
+  expectInterfaceCompatibility schema
+    [.interfaceIncompatibility "User" "Node" (.incompatibleReturnType "tags")]
+
+private def unionMemberReturnTypeAccepted : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields := [{ name := "result", typeRef := .named "SearchResult" }] }
+      , .union { name := "SearchResult", members := ["User"] }
+      , .object
+          { name := "User"
+            interfaces := ["Node"]
+            fields := [{ name := "result", typeRef := .named "User" }] } ]
+  expectInterfacesCompatible schema
+
+private def nonMemberUnionReturnTypeRefused : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields := [{ name := "result", typeRef := .named "SearchResult" }] }
+      , .union { name := "SearchResult", members := ["User"] }
+      , .object
+          { name := "User"
+            interfaces := ["Node"]
+            fields := [{ name := "result", typeRef := .named "Post" }] }
+      , .object { name := "Post" } ]
+  expectInterfaceCompatibility schema
+    [.interfaceIncompatibility "User" "Node" (.incompatibleReturnType "result")]
+
+private def objectImplementingInterfaceReturnTypeAccepted : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface compatibilityEntity
+      , .interface
+          { name := "Node"
+            interfaces := ["Entity"]
+            fields :=
+              [ { name := "id", typeRef := .nonNull (.named "ID") }
+              , { name := "owner", typeRef := .named "Entity" } ] }
+      , .object
+          { name := "User"
+            interfaces := ["Node", "Entity"]
+            fields :=
+              [ { name := "id", typeRef := .nonNull (.named "ID") }
+              , { name := "owner", typeRef := .named "User" } ] } ]
+  expectInterfacesCompatible schema
+
+private def interfaceImplementingInterfaceReturnTypeAccepted : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface compatibilityEntity
+      , .interface
+          { name := "Node"
+            interfaces := ["Entity"]
+            fields :=
+              [ { name := "id", typeRef := .nonNull (.named "ID") }
+              , { name := "peer", typeRef := .named "Entity" } ] }
+      , .object
+          { name := "User"
+            interfaces := ["Node", "Entity"]
+            fields :=
+              [ { name := "id", typeRef := .nonNull (.named "ID") }
+              , { name := "peer", typeRef := .named "Node" } ] } ]
+  expectInterfacesCompatible schema
+
+private def invalidNamedReturnSubtypeRefused : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields := [{ name := "owner", typeRef := .named "Node" }] }
+      , .object
+          { name := "User"
+            interfaces := ["Node"]
+            fields := [{ name := "owner", typeRef := .named "Post" }] }
+      , .object { name := "Post" } ]
+  expectInterfaceCompatibility schema
+    [.interfaceIncompatibility "User" "Node" (.incompatibleReturnType "owner")]
+
+private def interfaceOnlyDeprecationAccepted : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields :=
+              [ { name := "legacy"
+                  typeRef := .named "String"
+                  directives := [compatibilityDeprecated] } ] }
+      , .object
+          { name := "User"
+            interfaces := ["Node"]
+            fields := [{ name := "legacy", typeRef := .named "String" }] } ]
+  expectInterfacesCompatible schema
+
+private def implementationOnlyDeprecationRefused : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields := [{ name := "current", typeRef := .named "String" }] }
+      , .object
+          { name := "User"
+            interfaces := ["Node"]
+            fields :=
+              [ { name := "current"
+                  typeRef := .named "String"
+                  directives := [compatibilityDeprecated] } ] } ]
+  expectInterfaceCompatibility schema
+    [.interfaceIncompatibility "User" "Node" (.missingDeprecation "current")]
+
+private def bothFieldsDeprecatedAccepted : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields :=
+              [ { name := "legacy"
+                  typeRef := .named "String"
+                  directives := [compatibilityDeprecated] } ] }
+      , .object
+          { name := "User"
+            interfaces := ["Node"]
+            fields :=
+              [ { name := "legacy"
+                  typeRef := .named "String"
+                  directives := [compatibilityDeprecated] } ] } ]
+  expectInterfacesCompatible schema
+
+/-- A field with several incompatibilities reports them in specification order: missing
+argument, required extra argument, return type, then deprecation. -/
+private def compatibilityReasonOrder : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields :=
+              [ { name := "search"
+                  typeRef := .named "String"
+                  arguments := [{ name := "first", typeRef := .named "Int" }] } ] }
+      , .object
+          { name := "User"
+            interfaces := ["Node"]
+            fields :=
+              [ { name := "search"
+                  typeRef := .named "Int"
+                  arguments :=
+                    [{ name := "required", typeRef := .nonNull (.named "Int") }]
+                  directives := [compatibilityDeprecated] } ] } ]
+  expectInterfaceCompatibility schema
+    [ .interfaceIncompatibility "User" "Node" (.missingArgument "search" "first")
+    , .interfaceIncompatibility "User" "Node" (.requiredExtraArgument "search" "required")
+    , .interfaceIncompatibility "User" "Node" (.incompatibleReturnType "search")
+    , .interfaceIncompatibility "User" "Node" (.missingDeprecation "search") ]
+
+private def compatibilityInheritedInterfaceOrder : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface { name := "FirstBase" }
+      , .interface { name := "SecondBase" }
+      , .interface { name := "Node", interfaces := ["FirstBase", "SecondBase"] }
+      , .object { name := "User", interfaces := ["Node"] } ]
+  expectInterfaceCompatibility schema
+    [ .interfaceIncompatibility "User" "Node" (.missingInheritedInterface "FirstBase")
+    , .interfaceIncompatibility "User" "Node" (.missingInheritedInterface "SecondBase") ]
+
+private def compatibilityFieldDeclarationOrder : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields :=
+              [ { name := "first", typeRef := .named "String" }
+              , { name := "second", typeRef := .named "String" } ] }
+      , .object { name := "User", interfaces := ["Node"] } ]
+  expectInterfaceCompatibility schema
+    [ .interfaceIncompatibility "User" "Node" (.missingField "first")
+    , .interfaceIncompatibility "User" "Node" (.missingField "second") ]
+
+private def compatibilityInterfaceDeclarationOrder : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .interface
+          { name := "First"
+            fields := [{ name := "a", typeRef := .named "String" }] }
+      , .interface
+          { name := "Second"
+            fields := [{ name := "b", typeRef := .named "String" }] }
+      , .object { name := "User", interfaces := ["Second", "First"] } ]
+  expectInterfaceCompatibility schema
+    [ .interfaceIncompatibility "User" "Second" (.missingField "b")
+    , .interfaceIncompatibility "User" "First" (.missingField "a") ]
+
+private def unknownInterfaceReferencesSkipped : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .object { name := "Obj" }
+      , .object { name := "User", interfaces := ["Missing", "Obj"] } ]
+  if schema.interfaceCompatibilityErrors.isEmpty &&
+      schema.errors ==
+        [ .unknownType "Missing"
+        , .typeInWrongPosition .interfaceImplementation "Obj" ] then
+    .ok ()
+  else
+    .error s!"the interface-compatibility errors are \
+      {repr schema.interfaceCompatibilityErrors} and the schema errors are \
+      {repr schema.errors}, expected the type-reference errors only"
+
+private def unknownInheritedInterfaceReferencesSkipped : Except String Unit :=
+  let schema :=
+    compatibilitySchema
+      [ .object { name := "Query" }
+      , .object { name := "Obj" }
+      , .interface
+          { name := "Node", interfaces := ["Obj", "Missing"] }
+      , .object { name := "User", interfaces := ["Node"] } ]
+  if schema.interfaceCompatibilityErrors.isEmpty &&
+      schema.errors ==
+        [ .typeInWrongPosition .interfaceImplementation "Obj"
+        , .unknownType "Missing" ] then
+    .ok ()
+  else
+    .error s!"the interface-compatibility errors are \
+      {repr schema.interfaceCompatibilityErrors} and the schema errors are \
+      {repr schema.errors}, expected the type-reference errors only"
+
+private def checkInterfaceCompatibility : List (String × Except String Unit) :=
+  [ ("an object implementation with every covariant form and optional extras is accepted",
+      compatibleObjectImplementation)
+  , ("an interface implementation with inherited interfaces is accepted",
+      compatibleInterfaceImplementation)
+  , ("an object declares the interfaces its implemented interfaces inherit",
+      declaredInheritedInterfaces)
+  , ("an object that omits an inherited interface declaration is refused",
+      undeclaredInheritedInterfaceRefused)
+  , ("an interface that omits an inherited interface declaration is refused",
+      interfaceUndeclaredInheritedInterfaceRefused)
+  , ("an interface implementation missing an interface field is refused",
+      interfaceMissingFieldRefused)
+  , ("an object implementation missing an interface field is refused",
+      objectMissingFieldRefused)
+  , ("`Query` implementing `Node` while omitting `Node.id` is refused",
+      queryRootMissingInterfaceFieldRefused)
+  , ("a missing interface field argument is refused", missingInterfaceArgumentRefused)
+  , ("an equal wrapped interface field argument type is accepted",
+      equalWrappedArgumentTypesAccepted)
+  , ("an exactly equal named return type is accepted", exactNamedReturnTypeAccepted)
+  , ("a strengthened interface field argument type is refused",
+      strengthenedInterfaceArgumentRefused)
+  , ("a weakened interface field argument type is refused", weakenedInterfaceArgumentRefused)
+  , ("a required extra argument is refused", requiredExtraArgumentRefused)
+  , ("a nullable extra argument is accepted", nullableExtraArgumentAccepted)
+  , ("a defaulted non-null extra argument is accepted",
+      defaultedNonNullExtraArgumentAccepted)
+  , ("a strengthened non-null return type is accepted", strengthenedReturnTypeAccepted)
+  , ("a weakened non-null return type is refused", weakenedReturnTypeRefused)
+  , ("a recursive list return type is covariant", listCovarianceAccepted)
+  , ("a list return type cannot change shape", listShapeMismatchRefused)
+  , ("a list return type compares its item types", listItemMismatchRefused)
+  , ("a list return type cannot change depth", nestedListShapeMismatchRefused)
+  , ("an object member of the expected union is a valid return type",
+      unionMemberReturnTypeAccepted)
+  , ("an object that is not a member of the expected union is refused",
+      nonMemberUnionReturnTypeRefused)
+  , ("an object implementing the expected interface is a valid return type",
+      objectImplementingInterfaceReturnTypeAccepted)
+  , ("an interface implementing the expected interface is a valid return type",
+      interfaceImplementingInterfaceReturnTypeAccepted)
+  , ("an unrelated named return type is refused", invalidNamedReturnSubtypeRefused)
+  , ("an interface-only deprecation is accepted", interfaceOnlyDeprecationAccepted)
+  , ("an implementation-only deprecation is refused", implementationOnlyDeprecationRefused)
+  , ("both fields deprecated is accepted", bothFieldsDeprecatedAccepted)
+  , ("compatibility reasons are reported in specification order", compatibilityReasonOrder)
+  , ("inherited interfaces are reported in declaration order",
+      compatibilityInheritedInterfaceOrder)
+  , ("interface fields are checked in declaration order", compatibilityFieldDeclarationOrder)
+  , ("interfaces are checked in declaration order", compatibilityInterfaceDeclarationOrder)
+  , ("unknown and wrong-kind interface references are left to the type-reference check",
+      unknownInterfaceReferencesSkipped)
+  , ("unknown and wrong-kind inherited interface references are left to the type-reference check",
+      unknownInheritedInterfaceReferencesSkipped)
+  ]
+
 def main : IO Unit := do
   let checks : List (String × List (String × Except String Unit)) :=
     [ ("A schema retrieves each declared type definition intact", checkLookup)
@@ -1241,6 +1941,8 @@ def main : IO Unit := do
     , ("Well-formedness refuses a variable anywhere in a schema default", checkConstantDefaults)
     , ("Well-formedness refuses a repeated final object or interface field name",
         checkDuplicateFields)
+    , ("Well-formedness refuses incompatible interface implementations",
+        checkInterfaceCompatibility)
     , ("Well-formedness refuses only a required singular input-object cycle", checkInputCycles)
     ]
   let mut failures := 0

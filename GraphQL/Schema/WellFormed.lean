@@ -29,6 +29,18 @@ assembled definition carries no extension provenance, a duplicate name in the fi
 is refused whether the model's caller declared the fields directly or obtained them from
 extensions. Argument names, input-object field names, and enum-value names are not checked here.
 
+An object or interface that implements an interface must also declare every interface that
+interface inherits, contain every interface field, and provide each same-named interface field
+argument with exactly equal type reference. An extra argument is permitted only when it is
+optional: nullable, or non-null with a default value. A field return type is covariant with the
+interface field's type: list shape is preserved and item types compare recursively, a non-null
+implementing type may strengthen a nullable interface type but not weaken a non-null one, and a
+named type is accepted when it is the same type, an object member of the expected union, or an
+object or interface that declares it implements the expected interface. When the implementing
+field is deprecated, the interface field must also be deprecated; interface-only deprecation is
+permitted. An unknown or wrong-kind interface reference is reported by the type-reference check,
+so the compatibility check skips it.
+
 A circular input-object reference is refused only when every edge of the cycle is a required
 singular reference: an input field whose type is outer non-null, contains no list wrapper
 anywhere, and has no default value. A nullable reference, a list-wrapped reference even when its
@@ -66,6 +78,27 @@ inductive ReferencePosition where
   | unionMember
 deriving Repr, BEq
 
+/-- A way in which an object or interface fails to implement a declared interface. -/
+inductive InterfaceImplementationReason where
+  /-- The implementer does not declare an interface that the implemented interface inherits. -/
+  | missingInheritedInterface (interfaceName : String)
+  /-- The implementer has no field with the interface field's name. -/
+  | missingField (fieldName : String)
+  /-- The implementer's field has no argument with the interface field argument's name. -/
+  | missingArgument (fieldName argumentName : String)
+  /-- The implementer's argument type reference differs from the interface field argument's. -/
+  | incompatibleArgumentType (fieldName argumentName : String)
+  /-- The implementer's field adds a required argument the interface field does not declare.
+  An argument is required when it is non-null and has no default value. -/
+  | requiredExtraArgument (fieldName argumentName : String)
+  /-- The implementer's field return type is not equal to or a subtype of the interface
+  field's return type. -/
+  | incompatibleReturnType (fieldName : String)
+  /-- The implementer's field is deprecated but the interface field is not. Interface-only
+  deprecation is permitted. -/
+  | missingDeprecation (fieldName : String)
+deriving Repr, BEq
+
 /-- A reason a schema is not well formed. -/
 inductive SchemaError where
   /-- The schema supplies no query root operation type. -/
@@ -81,6 +114,10 @@ inductive SchemaError where
   /-- An object or interface definition declares the same field name more than once in its
   final field list. -/
   | duplicateField (typeName : String) (fieldName : String)
+  /-- An object or interface does not correctly implement a declared interface, for
+  `reason`. -/
+  | interfaceIncompatibility (typeName interfaceName : String)
+      (reason : InterfaceImplementationReason)
   /-- An input value's default references a variable, but a schema default must be
   constant. -/
   | nonConstantDefault (name : String)
@@ -282,6 +319,191 @@ def Schema.duplicateFieldErrors (schema : Schema) : List SchemaError :=
 def Schema.duplicateFieldsWellFormed (schema : Schema) : Bool :=
   schema.duplicateFieldErrors.isEmpty
 
+/-- The number of interface names the schema's interface definitions declare, which bounds the
+work of walking inherited interfaces. -/
+private def interfaceEdgeCount (schema : Schema) : Nat :=
+  schema.types.foldl
+    (fun total definition =>
+      match definition with
+      | .interface interfaceDefinition => total + interfaceDefinition.interfaces.length
+      | _ => total)
+    0
+
+/-- The interfaces that `name` inherits, directly or through another interface, in declaration
+order without repeats. The interface itself is not included. The walk keeps a visited list and
+a fuel bound covering every interface declaration, so it terminates on any schema, including one
+whose interfaces name each other cyclically. Only a declared interface contributes an inherited
+name; an undeclared or wrong-kind name is left to the type-reference check, which reports it on
+the interface that declares it. -/
+private def inheritedInterfaceNames (schema : Schema) (name : String) : List String :=
+  go (2 * interfaceEdgeCount schema + 1) [name]
+    (match schema.findType name with
+     | some (.interface definition) => definition.interfaces
+     | _ => [])
+where
+  go : Nat → List String → List String → List String
+    | 0, _, _ => []
+    | _, _, [] => []
+    | fuel + 1, visited, candidate :: rest =>
+      match schema.findType candidate with
+      | some (.interface definition) =>
+        if visited.contains candidate then
+          go fuel visited rest
+        else
+          candidate :: go fuel (candidate :: visited) (definition.interfaces ++ rest)
+      | _ => go fuel visited rest
+
+/-- Whether a field carries a `@deprecated` directive application. Deprecation is a directive
+application on the field, not a separate model field. -/
+private def fieldIsDeprecated (field : FieldDefinition) : Bool :=
+  field.directives.any fun directive => directive.name == "deprecated"
+
+/-- Whether an input value is required: its type is non-null and it supplies no default value.
+A nullable argument, or a non-null argument with a constant default, is optional. -/
+private def argumentIsRequired (argument : InputValueDefinition) : Bool :=
+  match argument.typeRef with
+  | .nonNull _ => argument.defaultValue.isNone
+  | _ => false
+
+/-- Whether the named type `actual` is equal to or a subtype of the named type `implemented`:
+the same type, an object member of a union, or an object or interface that declares it
+implements the expected interface. -/
+private def isOutputSubtype (schema : Schema) (actual implemented : String) : Bool :=
+  if actual == implemented then
+    true
+  else
+    match schema.findType actual, schema.findType implemented with
+    | some (.object _), some (.union unionDefinition) =>
+      unionDefinition.members.contains actual
+    | some (.object objectDefinition), some (.interface _) =>
+      objectDefinition.interfaces.contains implemented
+    | some (.interface interfaceDefinition), some (.interface _) =>
+      interfaceDefinition.interfaces.contains implemented
+    | _, _ => false
+
+/-- Whether `actual` is equal to or covariant with `implemented`: a non-null actual type may
+strengthen a nullable implemented type but a nullable actual type may not weaken a non-null
+implemented type; lists keep their shape and their item types are compared recursively; and
+named types compare by subtype. -/
+private def compatibleReturnType (schema : Schema) : TypeRef → TypeRef → Bool
+  | .nonNull actual, .nonNull implemented =>
+    compatibleReturnType schema actual implemented
+  | .nonNull actual, implemented =>
+    compatibleReturnType schema actual implemented
+  | .list actualItem, .list implementedItem =>
+    compatibleReturnType schema actualItem implementedItem
+  | .list _, _ => false
+  | _, .list _ => false
+  | .named actual, .named implemented => isOutputSubtype schema actual implemented
+  | _, _ => false
+
+/-- The argument incompatibilities of `actualField` against `implementedField`, in interface
+argument declaration order: a missing same-named argument, or one whose type reference differs.
+Then, in the implementer's argument order, each extra argument that is required. Extra nullable
+or defaulted arguments are accepted. -/
+private def argumentCompatibilityErrors
+    (typeName interfaceName fieldName : String)
+    (actualField implementedField : FieldDefinition) : List SchemaError :=
+  let declared :=
+    implementedField.arguments.filterMap fun implementedArgument =>
+      match actualField.arguments.find? (fun actualArgument =>
+          actualArgument.name == implementedArgument.name) with
+      | none =>
+        some (.interfaceIncompatibility typeName interfaceName
+          (.missingArgument fieldName implementedArgument.name))
+      | some actualArgument =>
+        if actualArgument.typeRef == implementedArgument.typeRef then
+          none
+        else
+          some (.interfaceIncompatibility typeName interfaceName
+            (.incompatibleArgumentType fieldName implementedArgument.name))
+  let extra :=
+    actualField.arguments.filterMap fun actualArgument =>
+      if implementedField.arguments.any (fun implementedArgument =>
+          implementedArgument.name == actualArgument.name) then
+        none
+      else if argumentIsRequired actualArgument then
+        some (.interfaceIncompatibility typeName interfaceName
+          (.requiredExtraArgument fieldName actualArgument.name))
+      else
+        none
+  declared ++ extra
+
+/-- The incompatibilities of the implementer's same-named field against one interface field: a
+missing field, then its argument incompatibilities, then return-type covariance, then the
+deprecation direction. When the implementing field is deprecated, the interface field must also
+be deprecated; interface-only deprecation is accepted. -/
+private def fieldCompatibilityErrors
+    (schema : Schema) (typeName interfaceName : String)
+    (actualFields : List FieldDefinition) (implementedField : FieldDefinition) :
+    List SchemaError :=
+  match actualFields.find? (fun actualField => actualField.name == implementedField.name) with
+  | none =>
+    [.interfaceIncompatibility typeName interfaceName (.missingField implementedField.name)]
+  | some actualField =>
+    let argumentErrors :=
+      argumentCompatibilityErrors typeName interfaceName implementedField.name actualField
+        implementedField
+    let returnErrors :=
+      if compatibleReturnType schema actualField.typeRef implementedField.typeRef then
+        []
+      else
+        [.interfaceIncompatibility typeName interfaceName
+          (.incompatibleReturnType implementedField.name)]
+    let deprecationErrors :=
+      if fieldIsDeprecated actualField && !fieldIsDeprecated implementedField then
+        [.interfaceIncompatibility typeName interfaceName
+          (.missingDeprecation implementedField.name)]
+      else
+        []
+    argumentErrors ++ returnErrors ++ deprecationErrors
+
+/-- The incompatibilities of one implementer against its declared interfaces, in declaration
+order: for each declared interface, the inherited interfaces it does not also declare, then its
+fields in declaration order. A declared interface that is undeclared or not an interface is
+skipped, because the type-reference check reports it. -/
+private def implementationCompatibilityErrors
+    (schema : Schema) (typeName : String) (interfaces : List String)
+    (fields : List FieldDefinition) : List SchemaError :=
+  interfaces.flatMap fun interfaceName =>
+    match schema.findType interfaceName with
+    | some (.interface interfaceDefinition) =>
+      let inheritedErrors :=
+        (inheritedInterfaceNames schema interfaceName).filterMap fun inheritedName =>
+          if interfaces.contains inheritedName then
+            none
+          else
+            some (.interfaceIncompatibility typeName interfaceName
+              (.missingInheritedInterface inheritedName))
+      let fieldErrors :=
+        interfaceDefinition.fields.flatMap fun implementedField =>
+          fieldCompatibilityErrors schema typeName interfaceName fields implementedField
+      inheritedErrors ++ fieldErrors
+    | _ => []
+
+/-- The interface-compatibility errors of one type definition. Only an object or interface can
+implement an interface; every other definition kind contributes none. -/
+private def typeDefinitionCompatibilityErrors (schema : Schema) :
+    TypeDefinition → List SchemaError
+  | .object definition =>
+    implementationCompatibilityErrors schema definition.name definition.interfaces
+      definition.fields
+  | .interface definition =>
+    implementationCompatibilityErrors schema definition.name definition.interfaces
+      definition.fields
+  | _ => []
+
+/-- The interface-compatibility errors of a schema, in declaration order: each object and
+interface definition contributes the incompatibilities of its declared interfaces, and each
+interface contributes its inherited-interface and field issues in that interface's declaration
+order. -/
+def Schema.interfaceCompatibilityErrors (schema : Schema) : List SchemaError :=
+  schema.types.flatMap (typeDefinitionCompatibilityErrors schema)
+
+/-- Whether every object and interface correctly implements each interface it declares. -/
+def Schema.interfacesCompatible (schema : Schema) : Bool :=
+  schema.interfaceCompatibilityErrors.isEmpty
+
 /-- Whether a value references a variable anywhere, including inside list elements and object
 fields. -/
 private def containsVariable : Value → Bool
@@ -411,14 +633,14 @@ def Schema.inputCyclesWellFormed (schema : Schema) : Bool :=
   schema.inputCycleErrors.isEmpty
 
 /-- Every error of a schema, in a deterministic order: the operation-root errors, then the
-type-reference errors, then the duplicate-field errors, then the constant-default errors, then
-the input-cycle error. -/
+type-reference errors, then the interface-compatibility errors, then the duplicate-field errors,
+then the constant-default errors, then the input-cycle error. -/
 def Schema.errors (schema : Schema) : List SchemaError :=
-  schema.rootErrors ++ schema.typeReferenceErrors ++ schema.duplicateFieldErrors ++
-    schema.defaultValueErrors ++ schema.inputCycleErrors
+  schema.rootErrors ++ schema.typeReferenceErrors ++ schema.interfaceCompatibilityErrors ++
+    schema.duplicateFieldErrors ++ schema.defaultValueErrors ++ schema.inputCycleErrors
 
-/-- Whether the schema's operation roots, type references, duplicate field names, constant
-defaults, and input cycles are well formed. -/
+/-- Whether the schema's operation roots, type references, interface implementations, duplicate
+field names, constant defaults, and input cycles are well formed. -/
 def Schema.wellFormed (schema : Schema) : Bool :=
   schema.errors.isEmpty
 
