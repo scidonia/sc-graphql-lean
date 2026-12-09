@@ -219,8 +219,9 @@ loading to elaboration and is not the right first move.
 
 `GraphQL.Protocol.Http` is four pure mappings over the pure `Http.Value` vocabulary — `Method`,
 `Header`, `Status`, `Url`, `Query`, and the `Request`/`Response` values — with the raw query
-component preserved for GET. They use the `Http.Wire` codecs and import no `Http.Session`,
-`Http.Engine`, or transport adapter. A server adapter converts its received request and
+component preserved for GET. They use the pure `Http.Value` vocabulary; the `Http.Wire`
+surface is permitted where a codec's constants are needed, but the mappings perform no HTTP
+wire framing. They import no `Http.Session`, `Http.Engine`, or transport adapter. A server adapter converts its received request and
 streaming response to these values; a client adapter converts them to its transport's request.
 Using the pure HTTP core here is deliberate: it is already the shared HTTP model, and naming it
 does not imply a transport.
