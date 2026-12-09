@@ -1,0 +1,3 @@
+query Surrogate {
+  field(text: "\uDC00")
+}
