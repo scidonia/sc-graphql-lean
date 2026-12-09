@@ -1029,6 +1029,18 @@ private def checkEmptyScalarExtensionNextTokenPosition : Except String Unit :=
   expectParseErrorPosition "an empty scalar extension before another definition"
     "\nextend scalar Foo\nscalar Bar" 3 1
 
+/-! ## Printed form of the tracked service-neutral fixture -/
+
+/-- The consumer prints the schema parsed from the tracked service-neutral fixture, reparses
+exactly the text the printer returned, and observes the same schema model and a printed form
+that is a fixed point. -/
+private def checkRoundTrip (source : String) : Except String Unit := do
+  let schema ← parseSource "the tracked service-neutral fixture" source
+  let printed := SDL.print schema
+  let reparsed ← parseSource "the text printed from the service-neutral fixture" printed
+  expectBEq "the schema reparsed from its printed text" reparsed schema
+  expectEq "the printed form of the reparsed schema" (SDL.print reparsed) printed
+
 def main : IO Unit := do
   let serviceNeutralSource ← IO.FS.readFile serviceNeutralFixturePath
   let checks : List (String × Except String Unit) :=
@@ -1118,6 +1130,8 @@ def main : IO Unit := do
         checkEmptyDirectiveExtensionPosition)
     , ("An empty scalar extension reports the following token's position",
         checkEmptyScalarExtensionNextTokenPosition)
+    , ("C9-ROUNDTRIP — a parsed snapshot prints to a canonical fixed point",
+        checkRoundTrip serviceNeutralSource)
     ]
   let mut failures := 0
   for (label, result) in checks do

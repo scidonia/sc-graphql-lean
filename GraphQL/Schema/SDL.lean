@@ -1,10 +1,11 @@
 import GraphQL.Schema.Type
 import GraphQL.Language.Parser
+import GraphQL.Language.Printer
 
 /-!
 # `GraphQL.Schema.SDL`
 
-The schema definition language parser.
+The SDL module parses schema definitions and prints parser-produced schema models as canonical SDL.
 
 `parse` accepts SDL source text, lexes it with the language lexer, and returns the schema model
 or a `ParseError` carrying the one-based line and column at which parsing stopped. A document
@@ -54,6 +55,10 @@ well-formedness or validation questions rather than parsing ones.
 
 The parser is pure and total. It carries an explicit step budget derived from the token count,
 so totality does not depend on termination proofs.
+
+The public `print` function writes a schema model as canonical SDL in stable model order,
+normalizing merged extensions to base definitions. For a schema returned by `parse`, parsing
+the printed text returns an equal model, and printing that reparsed model yields the same text.
 -/
 namespace GraphQL.Schema.SDL
 
@@ -1477,5 +1482,205 @@ def parse (source : String) : Except ParseError Schema := do
         | token :: _ =>
             if token.kind = .eof then assemble document
             else .error (unexpectedToken token "the end of the document")
+
+/-- The source name of a directive location. -/
+private def printDirectiveLocation : DirectiveLocation → String
+  | .query => "QUERY"
+  | .mutation => "MUTATION"
+  | .subscription => "SUBSCRIPTION"
+  | .field => "FIELD"
+  | .fragmentDefinition => "FRAGMENT_DEFINITION"
+  | .fragmentSpread => "FRAGMENT_SPREAD"
+  | .inlineFragment => "INLINE_FRAGMENT"
+  | .variableDefinition => "VARIABLE_DEFINITION"
+  | .schema => "SCHEMA"
+  | .scalar => "SCALAR"
+  | .object => "OBJECT"
+  | .fieldDefinition => "FIELD_DEFINITION"
+  | .argumentDefinition => "ARGUMENT_DEFINITION"
+  | .interface => "INTERFACE"
+  | .union => "UNION"
+  | .enum => "ENUM"
+  | .enumValue => "ENUM_VALUE"
+  | .inputObject => "INPUT_OBJECT"
+  | .inputFieldDefinition => "INPUT_FIELD_DEFINITION"
+  | .directiveDefinition => "DIRECTIVE_DEFINITION"
+
+/-- A directive location list, separated by `|`. -/
+private def printDirectiveLocations (locations : List DirectiveLocation) : String :=
+  String.intercalate " | " (locations.map printDirectiveLocation)
+
+/-- The line a description occupies, indented at a nesting depth. A block-string description
+keeps its internal lines as `GraphQL.Language.Printer.printString` wrote them. -/
+private def printDescription (depth : Nat) (description : Option String) : String :=
+  match description with
+  | none => ""
+  | some description => indent depth ++ printString description ++ "\n"
+
+/-- The name, type reference, optional default value, and attached directive applications of an
+input value definition. -/
+private def printInputValue (definition : InputValueDefinition) : String :=
+  definition.name ++ ": " ++ printType definition.typeRef
+    ++ (match definition.defaultValue with
+        | some value => " = " ++ printValue value
+        | none => "")
+    ++ printDirectives definition.directives
+
+/-- An input value definition with its description on the same line, for an argument list. -/
+private def printInlineInputValue (definition : InputValueDefinition) : String :=
+  (match definition.description with
+    | some description => printString description ++ " "
+    | none => "")
+    ++ printInputValue definition
+
+/-- An argument-definition list, or nothing when it holds no definitions. The grammar refuses
+an explicitly empty list. -/
+private def printArgumentsDefinition (arguments : List InputValueDefinition) : String :=
+  match arguments with
+  | [] => ""
+  | _ => "(" ++ String.intercalate ", " (arguments.map printInlineInputValue) ++ ")"
+
+/-- One field definition at the nesting depth of a type body. -/
+private def printFieldDefinition (field : FieldDefinition) : String :=
+  printDescription 1 field.description
+    ++ indent 1 ++ field.name ++ printArgumentsDefinition field.arguments
+      ++ ": " ++ printType field.typeRef ++ printDirectives field.directives
+
+/-- A field-definition body, or nothing when the type holds no fields. The grammar refuses an
+explicitly empty body. -/
+private def printFieldsDefinition (fields : List FieldDefinition) : String :=
+  match fields with
+  | [] => ""
+  | _ => " {\n" ++ String.intercalate "\n" (fields.map printFieldDefinition) ++ "\n}"
+
+/-- One enum value definition at the nesting depth of an enum body. -/
+private def printEnumValueDefinition (value : EnumValueDefinition) : String :=
+  printDescription 1 value.description
+    ++ indent 1 ++ value.name ++ printDirectives value.directives
+
+/-- An enum value body, or nothing when the enum holds no values. The grammar refuses an
+explicitly empty body. -/
+private def printEnumValuesDefinition (values : List EnumValueDefinition) : String :=
+  match values with
+  | [] => ""
+  | _ => " {\n" ++ String.intercalate "\n" (values.map printEnumValueDefinition) ++ "\n}"
+
+/-- One input-object field definition at the nesting depth of an input body. -/
+private def printInputFieldDefinition (field : InputValueDefinition) : String :=
+  printDescription 1 field.description ++ indent 1 ++ printInputValue field
+
+/-- An input-field body, or nothing when the input object holds no fields. The grammar refuses
+an explicitly empty body. -/
+private def printInputFieldsDefinition (fields : List InputValueDefinition) : String :=
+  match fields with
+  | [] => ""
+  | _ => " {\n" ++ String.intercalate "\n" (fields.map printInputFieldDefinition) ++ "\n}"
+
+/-- The `implements` clause of an object or interface definition, or nothing when it implements
+no interfaces. -/
+private def printImplementsInterfaces (interfaces : List String) : String :=
+  match interfaces with
+  | [] => ""
+  | _ => " implements " ++ String.intercalate " & " interfaces
+
+/-- One scalar type definition. -/
+private def printScalarTypeDefinition (definition : ScalarTypeDefinition) : String :=
+  printDescription 0 definition.description
+    ++ "scalar " ++ definition.name ++ printDirectives definition.directives
+
+/-- One object type definition. -/
+private def printObjectTypeDefinition (definition : ObjectTypeDefinition) : String :=
+  printDescription 0 definition.description
+    ++ "type " ++ definition.name
+    ++ printImplementsInterfaces definition.interfaces
+    ++ printDirectives definition.directives
+    ++ printFieldsDefinition definition.fields
+
+/-- One interface type definition. -/
+private def printInterfaceTypeDefinition (definition : InterfaceTypeDefinition) : String :=
+  printDescription 0 definition.description
+    ++ "interface " ++ definition.name
+    ++ printImplementsInterfaces definition.interfaces
+    ++ printDirectives definition.directives
+    ++ printFieldsDefinition definition.fields
+
+/-- One union type definition, with its member list omitted when it holds no members. -/
+private def printUnionTypeDefinition (definition : UnionTypeDefinition) : String :=
+  printDescription 0 definition.description
+    ++ "union " ++ definition.name
+    ++ printDirectives definition.directives
+    ++ (match definition.members with
+        | [] => ""
+        | members => " = " ++ String.intercalate " | " members)
+
+/-- One enum type definition. -/
+private def printEnumTypeDefinition (definition : EnumTypeDefinition) : String :=
+  printDescription 0 definition.description
+    ++ "enum " ++ definition.name
+    ++ printDirectives definition.directives
+    ++ printEnumValuesDefinition definition.values
+
+/-- One input-object type definition. -/
+private def printInputObjectTypeDefinition (definition : InputObjectTypeDefinition) : String :=
+  printDescription 0 definition.description
+    ++ "input " ++ definition.name
+    ++ printDirectives definition.directives
+    ++ printInputFieldsDefinition definition.inputFields
+
+/-- One directive definition. Its attached directive applications follow its arguments and
+precede `repeatable on`; a location list is omitted only when the model holds none. -/
+private def printDirectiveDefinition (definition : DirectiveDefinition) : String :=
+  printDescription 0 definition.description
+    ++ "directive @" ++ definition.name
+    ++ printArgumentsDefinition definition.arguments
+    ++ printDirectives definition.directives
+    ++ (if definition.repeatable then " repeatable" else "")
+    ++ (match definition.locations with
+        | [] => ""
+        | locations => " on " ++ printDirectiveLocations locations)
+
+/-- One type definition of a schema, printed as a single base definition. -/
+private def printTypeDefinition : TypeDefinition → String
+  | .scalar definition => printScalarTypeDefinition definition
+  | .object definition => printObjectTypeDefinition definition
+  | .interface definition => printInterfaceTypeDefinition definition
+  | .union definition => printUnionTypeDefinition definition
+  | .enum definition => printEnumTypeDefinition definition
+  | .inputObject definition => printInputObjectTypeDefinition definition
+
+/-- One root-operation clause of a schema definition, or nothing when the root is absent. -/
+private def printRootOperation (operation : String) (root : Option String) : List String :=
+  match root with
+  | some name => [indent 1 ++ operation ++ ": " ++ name]
+  | none => []
+
+/-- The schema definition, or nothing when the model represents no schema description, no
+attached directive applications, and no root. Parsed schemas that represent any of those also
+declare at least one root, so the emitted definition has a root-operation body. -/
+private def printSchemaDefinition (schema : Schema) : Option String :=
+  let roots :=
+    printRootOperation "query" schema.queryRoot
+      ++ printRootOperation "mutation" schema.mutationRoot
+      ++ printRootOperation "subscription" schema.subscriptionRoot
+  if schema.description.isNone && schema.directives.isEmpty && roots.isEmpty then
+    none
+  else
+    some
+      (printDescription 0 schema.description
+        ++ "schema" ++ printDirectives schema.directives
+        ++ (match roots with
+            | [] => " {\n}"
+            | _ => " {\n" ++ String.intercalate "\n" roots ++ "\n}"))
+
+/-- Print a schema model as canonical SDL. For a value returned by `parse`, parsing the result
+returns the same model, and printing the reparsed model yields the same text. -/
+def print (schema : Schema) : String :=
+  let definitions :=
+    (match printSchemaDefinition schema with
+      | some definition => [definition]
+      | none => [])
+    ++ schema.types.map printTypeDefinition
+    ++ schema.directiveDefinitions.map printDirectiveDefinition
+  String.intercalate "\n\n" definitions
 
 end GraphQL.Schema.SDL
