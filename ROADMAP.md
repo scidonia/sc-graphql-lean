@@ -647,7 +647,7 @@ Then, in order:
 | L1 | Language: AST, lexer, parser, printer, canonical text | — |
 | L2 | Schema: SDL parser, type model, well-formedness | L1 |
 | L3 | Validation of operations against the schema | L2 |
-| L4 | Response envelope, errors, paths, scalar decoding | L1 |
+| L4 | Response envelope, errors, paths, scalar decoding | — (the envelope and decoder helpers do not consume the AST) |
 | L5 | GraphQL-over-HTTP request/response mapping | L1, L4, `sc-http-lean` |
 | L6 | Code generation for operation types and decoders | L2, L3, L4 |
 | L7 | Pagination helper and connection types | L4 |
@@ -677,3 +677,311 @@ cheaper first step: it is an `Http.Server.Handler` with a streaming body, not a 
   advertises, or are both held at parity? The core does not care; only the adapter does.
 - Where does a downstream consumer's concurrency governor live? A service-wide budget is not a
   per-client semaphore, so that seam belongs to the consumer, not this package.
+
+## 10. Verified core
+
+The hand-written pure core carries kernel-checked invariants, not only executed checks. The
+proofs live under `GraphQL/Proofs/`, import the implementation modules, and are built by
+`lake build`; no runtime code depends on them. The allowed axioms are `propext`, `Quot.sound`,
+and `Classical.choice`; no `sorryAx` or other axiom is admitted.
+
+What is proved, once its implementation lands:
+
+- **Language.** On the canonical AST, parsing a printed document yields a document that prints
+  to the same text, and every canonical print is accepted by the parser. Source positions and
+  block-string spelling are deliberately outside the canonical AST.
+- **Schema.** A well-formed schema resolves every field and argument type reference, and every
+  declared interface implementation is compatible.
+- **Validation.** A validated operation selects only fields declared on its parent type, uses
+  only variables it declares, and has an acyclic fragment graph.
+- **Response.** A successful decode is sound for the JSON it accepted (a string decoder accepts
+  only a JSON string, a list decoder only an array, and so on), and a failed field decode
+  reports a path ending at the failing key.
+- **HTTP.** A mutation is never encoded as a GET request, and a GraphQL media type with a 4xx
+  status classifies as a GraphQL result rather than an HTTP failure.
+
+Implementation items keep the definitions the proofs cite public and total. A helper written as
+`partial` is outside the proof surface, or is rewritten before its proof item starts. A proof
+item does not edit an implementation module; a missing lemma is a plan question, not a local
+change.
+
+What is not proved, and stays executed-check evidence: the parser's totality over arbitrary
+Unicode (the canonical subset is proved), the code generator's output (a generated decoder is
+checked by compiling and decoding recorded responses), the transport adapters (loopback peers),
+and anything that depends on a real clock, socket, or peer. A generated decoder is not a theorem.
+
+## 11. Work items
+
+The fenced block below is the plan of record for the current work DAG. It is not a substitute
+for an item's own plan, ledger, or journal; those stay outside the repository.
+
+```json
+{
+  "version": 2,
+  "collector": "dag/graphql-core",
+  "base": "origin/main",
+  "merge": "merge",
+  "delivery": "branch",
+  "ci": "advisory",
+  "gate": "nix develop \"path:$PWD\" -c lake build",
+  "interfaces": [
+    {
+      "id": "LANG",
+      "name": "language AST and canonical printer",
+      "owner": "L1",
+      "surface": ["GraphQL/Language.lean", "GraphQL/Language/"]
+    },
+    {
+      "id": "SCHEMA",
+      "name": "schema model and SDL",
+      "owner": "L2",
+      "surface": ["GraphQL/Schema.lean", "GraphQL/Schema/"]
+    },
+    {
+      "id": "VALID",
+      "name": "operation validation",
+      "owner": "L3",
+      "surface": ["GraphQL/Validation.lean", "GraphQL/Validation/"]
+    },
+    {
+      "id": "RESP",
+      "name": "response envelope and decoders",
+      "owner": "L4",
+      "surface": ["GraphQL/Response.lean", "GraphQL/Response/"]
+    },
+    {
+      "id": "HTTP",
+      "name": "GraphQL-over-HTTP mappings",
+      "owner": "L5",
+      "surface": ["GraphQL/Protocol.lean", "GraphQL/Protocol/"]
+    },
+    {
+      "id": "PAGE",
+      "name": "pagination helpers",
+      "owner": "L7",
+      "surface": ["GraphQL/Pagination.lean", "GraphQL/Pagination/"]
+    },
+    {
+      "id": "GEN",
+      "name": "code generator",
+      "owner": "L6",
+      "surface": ["codegen/"]
+    }
+  ],
+  "settlements": [],
+  "items": [
+    {
+      "id": "L1",
+      "title": "Language",
+      "outcome": "Executable GraphQL documents parse to a typed AST, print canonically, and round-trip on the canonical subset, with source positions and the specification's string rules.",
+      "dependsOn": [],
+      "ownedPaths": ["GraphQL/Language.lean", "GraphQL/Language/", "tests/language/"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "parser and printer checks under tests/language",
+        "round-trip fixtures with block strings, escapes, Unicode, and CRLF",
+        "line and column error checks"
+      ],
+      "commit": "language: add the GraphQL AST, parser, and printer"
+    },
+    {
+      "id": "L4",
+      "title": "Response",
+      "outcome": "A GraphQL response envelope decodes with data absent, null, or a value; errors carry paths and locations; and the decoder helpers track the JSON path.",
+      "dependsOn": [],
+      "ownedPaths": ["GraphQL/Response.lean", "GraphQL/Response/", "tests/response/"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "absent, null, and value envelope checks",
+        "partial data with errors and list-index paths",
+        "nullability mapping and scalar decoder checks"
+      ],
+      "commit": "response: add the envelope, errors, and decoder helpers"
+    },
+    {
+      "id": "L2",
+      "title": "Schema",
+      "outcome": "A pinned SDL snapshot parses to a schema model; well-formedness checks every type reference and interface implementation; types, fields, arguments, directives, and extensions are queryable.",
+      "dependsOn": ["L1"],
+      "consumes": ["LANG"],
+      "ownedPaths": ["GraphQL/Schema.lean", "GraphQL/Schema/", "tests/schema/", "fixtures/schema/"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "SDL parse and well-formedness checks",
+        "a service-neutral schema fixture covering objects, interfaces, unions, enums, input objects, directives, and extensions",
+        "invalid-schema refusals"
+      ],
+      "commit": "schema: add the SDL parser and type model"
+    },
+    {
+      "id": "L5",
+      "title": "HTTP protocol",
+      "outcome": "The four role-neutral GraphQL-over-HTTP mappings implement POST and GET, negotiate the response media type, classify status and media type together, and refuse a mutation over GET.",
+      "dependsOn": ["L1", "L4"],
+      "consumes": ["LANG", "RESP"],
+      "ownedPaths": ["GraphQL/Protocol.lean", "GraphQL/Protocol/", "tests/protocol/"],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "POST and GET request encoding checks",
+        "mutation-over-GET refusal",
+        "Accept negotiation and 294, modern-4xx, and legacy-JSON classification",
+        "request and response round-trip"
+      ],
+      "commit": "protocol: add the GraphQL-over-HTTP mappings"
+    },
+    {
+      "id": "L7",
+      "title": "Pagination",
+      "outcome": "Relay connection values expose pageInfo and a pure next-page decision; the library owns no loop.",
+      "dependsOn": ["L4"],
+      "consumes": ["RESP"],
+      "ownedPaths": ["GraphQL/Pagination.lean", "GraphQL/Pagination/", "tests/pagination/"],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "evidence": [
+        "connection decode and next-page decisions, including an empty page and an end cursor"
+      ],
+      "commit": "pagination: add connection helpers"
+    },
+    {
+      "id": "L3",
+      "title": "Validation",
+      "outcome": "An operation is validated against a schema, and each rejection names the rule, the field or fragment, and the source position.",
+      "dependsOn": ["L1", "L2"],
+      "consumes": ["LANG", "SCHEMA"],
+      "ownedPaths": ["GraphQL/Validation.lean", "GraphQL/Validation/", "tests/validation/"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "valid and invalid operation fixtures per rule",
+        "fragment cycle and field-merge checks",
+        "variable-use and directive checks"
+      ],
+      "commit": "validation: validate operations against the schema"
+    },
+    {
+      "id": "L6",
+      "title": "Code generation",
+      "outcome": "A Lake executable reads a pinned SDL and an operation, validates it, and writes checked-in Lean types, decoders, and a variables encoder; regeneration is deterministic.",
+      "dependsOn": ["L2", "L3", "L4"],
+      "consumes": ["LANG", "SCHEMA", "VALID", "RESP"],
+      "ownedPaths": ["codegen/", "tests/codegen/", "fixtures/codegen/"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "golden generated source for a service-neutral schema and operation",
+        "the generated source compiles",
+        "decode a recorded response with an alias merged through a fragment, a variable-controlled nullable field, an omittable input with a default, and partial data with a list index",
+        "regeneration produces no diff"
+      ],
+      "commit": "codegen: generate typed operations and decoders"
+    },
+    {
+      "id": "V1",
+      "title": "Printer invariants",
+      "outcome": "On the canonical AST, parsing a printed document yields a document that prints to the same text, and every canonical print is accepted by the parser.",
+      "dependsOn": ["L1"],
+      "consumes": ["LANG"],
+      "ownedPaths": ["GraphQL/Proofs/Printer.lean"],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "a formalization contract with the exact statement and a non-triviality witness",
+        "a kernel-checked, sorry-free proof in the declared module",
+        "an axiom report within the allowed set",
+        "an omp-proof receipt for the delivered module"
+      ],
+      "commit": "proofs: prove the canonical printer invariants"
+    },
+    {
+      "id": "V4",
+      "title": "Response invariants",
+      "outcome": "A successful decode is sound for the JSON it accepted, and a failed field decode reports a path ending at the failing key.",
+      "dependsOn": ["L4"],
+      "consumes": ["RESP"],
+      "ownedPaths": ["GraphQL/Proofs/Response.lean"],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "a formalization contract with the exact statement and a non-triviality witness",
+        "a kernel-checked, sorry-free proof in the declared module",
+        "an axiom report within the allowed set",
+        "an omp-proof receipt for the delivered module"
+      ],
+      "commit": "proofs: prove the response decoder invariants"
+    },
+    {
+      "id": "V2",
+      "title": "Schema invariants",
+      "outcome": "A well-formed schema resolves every field and argument type reference, and every declared interface implementation is compatible.",
+      "dependsOn": ["L2"],
+      "consumes": ["LANG", "SCHEMA"],
+      "ownedPaths": ["GraphQL/Proofs/Schema.lean"],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "a formalization contract with the exact statement and a non-triviality witness",
+        "a kernel-checked, sorry-free proof in the declared module",
+        "an axiom report within the allowed set",
+        "an omp-proof receipt for the delivered module"
+      ],
+      "commit": "proofs: prove the schema well-formedness invariants"
+    },
+    {
+      "id": "V5",
+      "title": "HTTP invariants",
+      "outcome": "A mutation is never encoded as a GET request, and a GraphQL media type with a 4xx status classifies as a GraphQL result rather than an HTTP failure.",
+      "dependsOn": ["L5"],
+      "consumes": ["LANG", "HTTP"],
+      "ownedPaths": ["GraphQL/Proofs/Http.lean"],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "a formalization contract with the exact statement and a non-triviality witness",
+        "a kernel-checked, sorry-free proof in the declared module",
+        "an axiom report within the allowed set",
+        "an omp-proof receipt for the delivered module"
+      ],
+      "commit": "proofs: prove the HTTP mapping invariants"
+    },
+    {
+      "id": "V3",
+      "title": "Validation invariants",
+      "outcome": "A validated operation selects only fields declared on its parent type, uses only variables it declares, and has an acyclic fragment graph.",
+      "dependsOn": ["L3"],
+      "consumes": ["LANG", "SCHEMA", "VALID"],
+      "ownedPaths": ["GraphQL/Proofs/Validation.lean"],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "a formalization contract with the exact statement and a non-triviality witness",
+        "a kernel-checked, sorry-free proof in the declared module",
+        "an axiom report within the allowed set",
+        "an omp-proof receipt for the delivered module"
+      ],
+      "commit": "proofs: prove the validation invariants"
+    },
+    {
+      "id": "S1",
+      "title": "End-to-end round trip",
+      "outcome": "A generated operation is sent over one bounded HTTP exchange to a loopback peer and its response decodes, including a modern-media-type 4xx envelope and a redirect observed but not followed.",
+      "dependsOn": ["L5", "L6"],
+      "consumes": ["HTTP", "GEN", "LANG", "RESP"],
+      "ownedPaths": ["tests/integration/", "fixtures/integration/", "lakefile.lean", "lake-manifest.json", "flake.nix"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a loopback check over the HTTP transport with one bounded exchange",
+        "a generated decode of a recorded response",
+        "a redirect observed but not followed",
+        "a modern-media-type 4xx request error"
+      ],
+      "commit": "tests: add the end-to-end generated round trip"
+    }
+  ]
+}
+```
