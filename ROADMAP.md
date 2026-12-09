@@ -214,9 +214,13 @@ loading to elaboration and is not the right first move.
 
 ### 4.4 Protocol
 
-`GraphQL.Protocol.Http` is four pure mappings over a minimal view — method, headers, raw query
-component, and body bytes in; status, headers, and body bytes out — not over `Http.Request`,
-`Http.Server.Request`, a session, or a handler. Each adapter converts.
+`GraphQL.Protocol.Http` is four pure mappings over the pure `Http.Value` vocabulary — `Method`,
+`Header`, `Status`, `Url`, `Query`, and the `Request`/`Response` values — with the raw query
+component preserved for GET. They use the `Http.Wire` codecs and import no `Http.Session`,
+`Http.Engine`, or transport adapter. A server adapter converts its received request and
+streaming response to these values; a client adapter converts them to its transport's request.
+Using the pure HTTP core here is deliberate: it is already the shared HTTP model, and naming it
+does not imply a transport.
 
 A POST request:
 
@@ -718,6 +722,40 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#user",
+      "reason": "Use the pure Http.Value and Http.Wire core in the protocol mappings; import no session, engine, or transport adapter.",
+      "changes": [
+        {
+          "item": "L5",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "POST and GET request encoding checks",
+            "mutation-over-GET refusal",
+            "Accept negotiation and 294, modern-4xx, and legacy-JSON classification",
+            "request and response round-trip"
+          ],
+          "to": [
+            "POST and GET request encoding checks",
+            "mutation-over-GET refusal",
+            "Accept negotiation and 294, modern-4xx, and legacy-JSON classification",
+            "request and response round-trip",
+            "the protocol module imports only the pure `Http.Value` and `Http.Wire` surfaces, not `Http.Session`, `Http.Engine`, or a transport adapter"
+          ]
+        },
+        {
+          "item": "L5",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The four role-neutral GraphQL-over-HTTP mappings implement POST and GET, negotiate the response media type, classify status and media type together, and refuse a mutation over GET.",
+          "to": "The four role-neutral GraphQL-over-HTTP mappings implement POST and GET over the pure `Http.Value` request and response types, negotiate the response media type, classify status and media type together, and refuse a mutation over GET; they import no session, engine, or transport adapter."
+        }
+      ]
+    }
+  ],
   "collector": "dag/graphql-core",
   "base": "origin/main",
   "merge": "merge",
@@ -729,43 +767,63 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "id": "LANG",
       "name": "language AST and canonical printer",
       "owner": "L1",
-      "surface": ["GraphQL/Language.lean", "GraphQL/Language/"]
+      "surface": [
+        "GraphQL/Language.lean",
+        "GraphQL/Language/"
+      ]
     },
     {
       "id": "SCHEMA",
       "name": "schema model and SDL",
       "owner": "L2",
-      "surface": ["GraphQL/Schema.lean", "GraphQL/Schema/"]
+      "surface": [
+        "GraphQL/Schema.lean",
+        "GraphQL/Schema/"
+      ]
     },
     {
       "id": "VALID",
       "name": "operation validation",
       "owner": "L3",
-      "surface": ["GraphQL/Validation.lean", "GraphQL/Validation/"]
+      "surface": [
+        "GraphQL/Validation.lean",
+        "GraphQL/Validation/"
+      ]
     },
     {
       "id": "RESP",
       "name": "response envelope and decoders",
       "owner": "L4",
-      "surface": ["GraphQL/Response.lean", "GraphQL/Response/"]
+      "surface": [
+        "GraphQL/Response.lean",
+        "GraphQL/Response/"
+      ]
     },
     {
       "id": "HTTP",
       "name": "GraphQL-over-HTTP mappings",
       "owner": "L5",
-      "surface": ["GraphQL/Protocol.lean", "GraphQL/Protocol/"]
+      "surface": [
+        "GraphQL/Protocol.lean",
+        "GraphQL/Protocol/"
+      ]
     },
     {
       "id": "PAGE",
       "name": "pagination helpers",
       "owner": "L7",
-      "surface": ["GraphQL/Pagination.lean", "GraphQL/Pagination/"]
+      "surface": [
+        "GraphQL/Pagination.lean",
+        "GraphQL/Pagination/"
+      ]
     },
     {
       "id": "GEN",
       "name": "code generator",
       "owner": "L6",
-      "surface": ["codegen/"]
+      "surface": [
+        "codegen/"
+      ]
     }
   ],
   "settlements": [],
@@ -775,7 +833,11 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "title": "Language",
       "outcome": "Executable GraphQL documents parse to a typed AST, print canonically, and round-trip on the canonical subset, with source positions and the specification's string rules.",
       "dependsOn": [],
-      "ownedPaths": ["GraphQL/Language.lean", "GraphQL/Language/", "tests/language/"],
+      "ownedPaths": [
+        "GraphQL/Language.lean",
+        "GraphQL/Language/",
+        "tests/language/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
@@ -790,7 +852,11 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "title": "Response",
       "outcome": "A GraphQL response envelope decodes with data absent, null, or a value; errors carry paths and locations; and the decoder helpers track the JSON path.",
       "dependsOn": [],
-      "ownedPaths": ["GraphQL/Response.lean", "GraphQL/Response/", "tests/response/"],
+      "ownedPaths": [
+        "GraphQL/Response.lean",
+        "GraphQL/Response/",
+        "tests/response/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
@@ -804,9 +870,18 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "id": "L2",
       "title": "Schema",
       "outcome": "A pinned SDL snapshot parses to a schema model; well-formedness checks every type reference and interface implementation; types, fields, arguments, directives, and extensions are queryable.",
-      "dependsOn": ["L1"],
-      "consumes": ["LANG"],
-      "ownedPaths": ["GraphQL/Schema.lean", "GraphQL/Schema/", "tests/schema/", "fixtures/schema/"],
+      "dependsOn": [
+        "L1"
+      ],
+      "consumes": [
+        "LANG"
+      ],
+      "ownedPaths": [
+        "GraphQL/Schema.lean",
+        "GraphQL/Schema/",
+        "tests/schema/",
+        "fixtures/schema/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
@@ -819,17 +894,28 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
     {
       "id": "L5",
       "title": "HTTP protocol",
-      "outcome": "The four role-neutral GraphQL-over-HTTP mappings implement POST and GET, negotiate the response media type, classify status and media type together, and refuse a mutation over GET.",
-      "dependsOn": ["L1", "L4"],
-      "consumes": ["LANG", "RESP"],
-      "ownedPaths": ["GraphQL/Protocol.lean", "GraphQL/Protocol/", "tests/protocol/"],
+      "outcome": "The four role-neutral GraphQL-over-HTTP mappings implement POST and GET over the pure `Http.Value` request and response types, negotiate the response media type, classify status and media type together, and refuse a mutation over GET; they import no session, engine, or transport adapter.",
+      "dependsOn": [
+        "L1",
+        "L4"
+      ],
+      "consumes": [
+        "LANG",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "GraphQL/Protocol.lean",
+        "GraphQL/Protocol/",
+        "tests/protocol/"
+      ],
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
         "POST and GET request encoding checks",
         "mutation-over-GET refusal",
         "Accept negotiation and 294, modern-4xx, and legacy-JSON classification",
-        "request and response round-trip"
+        "request and response round-trip",
+        "the protocol module imports only the pure `Http.Value` and `Http.Wire` surfaces, not `Http.Session`, `Http.Engine`, or a transport adapter"
       ],
       "commit": "protocol: add the GraphQL-over-HTTP mappings"
     },
@@ -837,9 +923,17 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "id": "L7",
       "title": "Pagination",
       "outcome": "Relay connection values expose pageInfo and a pure next-page decision; the library owns no loop.",
-      "dependsOn": ["L4"],
-      "consumes": ["RESP"],
-      "ownedPaths": ["GraphQL/Pagination.lean", "GraphQL/Pagination/", "tests/pagination/"],
+      "dependsOn": [
+        "L4"
+      ],
+      "consumes": [
+        "RESP"
+      ],
+      "ownedPaths": [
+        "GraphQL/Pagination.lean",
+        "GraphQL/Pagination/",
+        "tests/pagination/"
+      ],
       "profile": "Focused",
       "workflow": "build-first",
       "evidence": [
@@ -851,9 +945,19 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "id": "L3",
       "title": "Validation",
       "outcome": "An operation is validated against a schema, and each rejection names the rule, the field or fragment, and the source position.",
-      "dependsOn": ["L1", "L2"],
-      "consumes": ["LANG", "SCHEMA"],
-      "ownedPaths": ["GraphQL/Validation.lean", "GraphQL/Validation/", "tests/validation/"],
+      "dependsOn": [
+        "L1",
+        "L2"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA"
+      ],
+      "ownedPaths": [
+        "GraphQL/Validation.lean",
+        "GraphQL/Validation/",
+        "tests/validation/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
@@ -867,9 +971,22 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "id": "L6",
       "title": "Code generation",
       "outcome": "A Lake executable reads a pinned SDL and an operation, validates it, and writes checked-in Lean types, decoders, and a variables encoder; regeneration is deterministic.",
-      "dependsOn": ["L2", "L3", "L4"],
-      "consumes": ["LANG", "SCHEMA", "VALID", "RESP"],
-      "ownedPaths": ["codegen/", "tests/codegen/", "fixtures/codegen/"],
+      "dependsOn": [
+        "L2",
+        "L3",
+        "L4"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA",
+        "VALID",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "codegen/",
+        "tests/codegen/",
+        "fixtures/codegen/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
@@ -884,9 +1001,15 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "id": "V1",
       "title": "Printer invariants",
       "outcome": "On the canonical AST, parsing a printed document yields a document that prints to the same text, and every canonical print is accepted by the parser.",
-      "dependsOn": ["L1"],
-      "consumes": ["LANG"],
-      "ownedPaths": ["GraphQL/Proofs/Printer.lean"],
+      "dependsOn": [
+        "L1"
+      ],
+      "consumes": [
+        "LANG"
+      ],
+      "ownedPaths": [
+        "GraphQL/Proofs/Printer.lean"
+      ],
       "profile": "Assurance",
       "workflow": "lean-proof",
       "evidence": [
@@ -901,9 +1024,15 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "id": "V4",
       "title": "Response invariants",
       "outcome": "A successful decode is sound for the JSON it accepted, and a failed field decode reports a path ending at the failing key.",
-      "dependsOn": ["L4"],
-      "consumes": ["RESP"],
-      "ownedPaths": ["GraphQL/Proofs/Response.lean"],
+      "dependsOn": [
+        "L4"
+      ],
+      "consumes": [
+        "RESP"
+      ],
+      "ownedPaths": [
+        "GraphQL/Proofs/Response.lean"
+      ],
       "profile": "Assurance",
       "workflow": "lean-proof",
       "evidence": [
@@ -918,9 +1047,16 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "id": "V2",
       "title": "Schema invariants",
       "outcome": "A well-formed schema resolves every field and argument type reference, and every declared interface implementation is compatible.",
-      "dependsOn": ["L2"],
-      "consumes": ["LANG", "SCHEMA"],
-      "ownedPaths": ["GraphQL/Proofs/Schema.lean"],
+      "dependsOn": [
+        "L2"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA"
+      ],
+      "ownedPaths": [
+        "GraphQL/Proofs/Schema.lean"
+      ],
       "profile": "Assurance",
       "workflow": "lean-proof",
       "evidence": [
@@ -935,9 +1071,16 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "id": "V5",
       "title": "HTTP invariants",
       "outcome": "A mutation is never encoded as a GET request, and a GraphQL media type with a 4xx status classifies as a GraphQL result rather than an HTTP failure.",
-      "dependsOn": ["L5"],
-      "consumes": ["LANG", "HTTP"],
-      "ownedPaths": ["GraphQL/Proofs/Http.lean"],
+      "dependsOn": [
+        "L5"
+      ],
+      "consumes": [
+        "LANG",
+        "HTTP"
+      ],
+      "ownedPaths": [
+        "GraphQL/Proofs/Http.lean"
+      ],
       "profile": "Assurance",
       "workflow": "lean-proof",
       "evidence": [
@@ -952,9 +1095,17 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "id": "V3",
       "title": "Validation invariants",
       "outcome": "A validated operation selects only fields declared on its parent type, uses only variables it declares, and has an acyclic fragment graph.",
-      "dependsOn": ["L3"],
-      "consumes": ["LANG", "SCHEMA", "VALID"],
-      "ownedPaths": ["GraphQL/Proofs/Validation.lean"],
+      "dependsOn": [
+        "L3"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA",
+        "VALID"
+      ],
+      "ownedPaths": [
+        "GraphQL/Proofs/Validation.lean"
+      ],
       "profile": "Assurance",
       "workflow": "lean-proof",
       "evidence": [
@@ -969,9 +1120,23 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "id": "S1",
       "title": "End-to-end round trip",
       "outcome": "A generated operation is sent over one bounded HTTP exchange to a loopback peer and its response decodes, including a modern-media-type 4xx envelope and a redirect observed but not followed.",
-      "dependsOn": ["L5", "L6"],
-      "consumes": ["HTTP", "GEN", "LANG", "RESP"],
-      "ownedPaths": ["tests/integration/", "fixtures/integration/", "lakefile.lean", "lake-manifest.json", "flake.nix"],
+      "dependsOn": [
+        "L5",
+        "L6"
+      ],
+      "consumes": [
+        "HTTP",
+        "GEN",
+        "LANG",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "tests/integration/",
+        "fixtures/integration/",
+        "lakefile.lean",
+        "lake-manifest.json",
+        "flake.nix"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [

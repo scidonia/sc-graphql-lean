@@ -12,6 +12,9 @@
 
 - `GraphQL` is the pure core: language, schema, validation, response, and protocol mappings. It
   imports no runtime adapter and invokes no `IO` action in its pure modules.
+- The protocol mappings use the pure `Http.Value` types (`Method`, `Header`, `Status`, `Url`,
+  `Query`, `Request`, `Response`) and the `Http.Wire` codecs. They import no `Http.Session`,
+  `Http.Engine`, or transport adapter; naming the pure HTTP core does not imply a transport.
 - A transport adapter or a code generator is its own package. The core does not depend on either.
 - `ROADMAP.md` records the layer order and the work items.
 
