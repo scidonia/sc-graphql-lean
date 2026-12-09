@@ -149,7 +149,7 @@ adapter owns sockets, clocks, executors, and failure classes.
   meta-types, well-formedness.
 - `GraphQL.Validation`: the spec rules a client can check. Start with the rules that catch
   authoring mistakes; a full conformance validator can follow.
-- `GraphQL.Execution.Response` (name it for the response, not for a server executor): the
+- `GraphQL.Response` (name it for the response, not for a server executor): the
   `{ data, errors, extensions }` envelope, error paths (`string | int` segments), locations,
   custom scalar decoding, and the distinction between a *request error* (no data) and a *field
   error* (partial data with a propagated null).
