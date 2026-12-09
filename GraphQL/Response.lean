@@ -69,26 +69,28 @@ def member? (json : Json) (name : String) : Option Json :=
   (json.getObjVal? name).toOption
 
 /-- Locate an object member and decode it. A missing member or a non-object parent is a failure
-naming that member. -/
+naming that member; a failure from `decode` is prefixed with that member's path segment. -/
 def field (name : String) (decode : Json → Except DecodeError α) (json : Json) :
     Except DecodeError α :=
+  let segment : Path := #[.field name]
   match json with
   | .obj _ =>
     match member? json name with
-    | some value => decode value
-    | none => .error { path := #[.field name], message := s!"missing member {name}" }
-  | _ => .error { path := #[.field name], message := s!"expected an object at member {name}" }
+    | some value => (decode value).mapError fun error => { error with path := segment ++ error.path }
+    | none => .error { path := segment, message := s!"missing member {name}" }
+  | _ => .error { path := segment, message := s!"expected an object at member {name}" }
 
 /-- Locate an array element and decode it. An out-of-bounds index or a non-array parent is a
-failure naming that index. -/
+failure naming that index; a failure from `decode` is prefixed with that index's path segment. -/
 def index (i : Nat) (decode : Json → Except DecodeError α) (json : Json) :
     Except DecodeError α :=
+  let segment : Path := #[.index i]
   match json with
   | .arr values =>
     match values[i]? with
-    | some value => decode value
-    | none => .error { path := #[.index i], message := s!"index {i} is out of bounds" }
-  | _ => .error { path := #[.index i], message := s!"expected an array at index {i}" }
+    | some value => (decode value).mapError fun error => { error with path := segment ++ error.path }
+    | none => .error { path := segment, message := s!"index {i} is out of bounds" }
+  | _ => .error { path := segment, message := s!"expected an array at index {i}" }
 
 /-- Decode a JSON string; any other JSON kind is a failure. -/
 def asString (json : Json) : Except DecodeError String :=
@@ -135,35 +137,85 @@ def nonNull (decode : Json → Except DecodeError α) (json : Json) : Except Dec
   | .null => .error { message := "expected a non-null value" }
   | _ => decode json
 
-/-- Decode one error-path segment. A string is a field name. -/
-def decodePathSegment (json : Json) : Option PathSegment :=
+/-- Decode a string field name or a nonnegative integer list index, or report why neither
+applies. -/
+private def decodePathSegmentChecked (json : Json) : Except DecodeError PathSegment :=
   match json with
-  | .str name => some (.field name)
-  | _ => none
+  | .str name => .ok (.field name)
+  | .num _ =>
+    match json.getNat? with
+    | .ok i => .ok (.index i)
+    | .error reason =>
+      .error { message := s!"error path index is not a nonnegative integer: {reason}" }
+  | _ => .error { message := "error path segment is neither a string nor an integer" }
 
-/-- Decode one entry of the `errors` array. The `message` member is required; string path
-segments are retained. -/
+/-- Decode one error-path segment. A string is a field name, and a nonnegative integer is a list
+index. Other JSON kinds are not path segments. -/
+def decodePathSegment (json : Json) : Option PathSegment :=
+  (decodePathSegmentChecked json).toOption
+
+/-- Decode the segments of an error `path` array, reporting the offset of the first malformed
+segment. -/
+private def decodePathSegments (segments : Array Json) : Except DecodeError Path :=
+  segments.foldlM (fun path segment =>
+    match decodePathSegmentChecked segment with
+    | .ok part => .ok (path.push part)
+    | .error error =>
+      .error { error with
+        path := #[PathSegment.field "path", PathSegment.index path.size] ++ error.path }) #[]
+
+/-- Decode one source location object. Both `line` and `column` are required natural numbers. -/
+private def decodeLocation (json : Json) : Except DecodeError Location := do
+  let line ← field "line" asNat json
+  let column ← field "column" asNat json
+  return { line := line, column := column }
+
+/-- Decode the `locations` array of an error, reporting the offset of the first malformed
+location. -/
+private def decodeLocations (entries : Array Json) : Except DecodeError (Array Location) :=
+  entries.foldlM (fun locations entry =>
+    match decodeLocation entry with
+    | .ok location => .ok (locations.push location)
+    | .error error =>
+      .error { error with
+        path := #[PathSegment.field "locations", PathSegment.index locations.size] ++ error.path })
+    #[]
+
+/-- Decode one entry of the `errors` array. The `message` member is required; string and
+integer path segments and source locations are retained. -/
 def decodeError (json : Json) : Except DecodeError Error :=
   match json with
-  | .obj _ =>
-    match json.getObjVal? "message" with
-    | .error _ => .error { path := #[.field "message"], message := "error has no message" }
-    | .ok message =>
-      match message.getStr? with
-      | .error _ =>
-        .error { path := #[.field "message"], message := "error message is not a string" }
-      | .ok text =>
-        match json.getObjVal? "path" with
-        | .error _ => .ok { message := text }
-        | .ok path =>
-          match path.getArr? with
-          | .error _ =>
-            .error { path := #[.field "path"], message := "error path is not an array" }
-          | .ok segments =>
-            .ok { message := text, path := segments.filterMap decodePathSegment }
+  | .obj _ => do
+    let message ←
+      match json.getObjVal? "message" with
+      | .error _ => .error { path := #[.field "message"], message := "error has no message" }
+      | .ok value =>
+        match value.getStr? with
+        | .error _ =>
+          .error { path := #[.field "message"], message := "error message is not a string" }
+        | .ok text => .ok text
+    let path : Path ←
+      match json.getObjVal? "path" with
+      | .error _ => .ok #[]
+      | .ok value =>
+        match value.getArr? with
+        | .error _ =>
+          .error { path := #[.field "path"], message := "error path is not an array" }
+        | .ok segments => decodePathSegments segments
+    let locations : Array Location ←
+      match json.getObjVal? "locations" with
+      | .error _ => .ok #[]
+      | .ok value =>
+        match value.getArr? with
+        | .error _ =>
+          .error { path := #[.field "locations"], message := "error locations is not an array" }
+        | .ok entries => decodeLocations entries
+    .ok { message := message, path := path, locations := locations }
   | _ => .error { message := "error entry is not an object" }
 
-/-- Decode a response envelope. `decodeData` decodes a present, non-null `data` value. -/
+/-- Decode a response envelope. `decodeData` decodes a present, non-null `data` value. A missing
+`data` member is `.absent`, an explicit null is `.null`, errors and locations are retained, and
+a present top-level `extensions` value is preserved verbatim. -/
 def decodeResponse (decodeData : Json → Except DecodeError α) (json : Json) :
     Except DecodeError (Response α) :=
   match json with
@@ -177,17 +229,21 @@ def decodeResponse (decodeData : Json → Except DecodeError α) (json : Json) :
         | .error _ => .error { path := #[.field "errors"], message := "errors is not an array" }
     let data : Except DecodeError (Data α) :=
       match json.getObjVal? "data" with
-      | .error _ => .ok .null
+      | .error _ => .ok .absent
       | .ok value =>
         match value with
         | .null => .ok .null
         | _ => (decodeData value).map .value
+    let extensions : Option Json :=
+      match json.getObjVal? "extensions" with
+      | .ok value => some value
+      | .error _ => none
     match errors with
     | .error error => .error error
     | .ok errors =>
       match data with
       | .error error => .error error
-      | .ok data => .ok { data := data, errors := errors }
+      | .ok data => .ok { data := data, errors := errors, extensions := extensions }
   | _ => .error { message := "response is not an object" }
 
 /-- Decode a response envelope whose `data` value is kept as JSON. -/
