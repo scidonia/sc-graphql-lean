@@ -347,6 +347,341 @@ private unsafe def checkProtocolImportClosure : IO (Except String Unit) := do
   else
     return .error (String.intercalate "; " failures.toList)
 
+/-! ## Response media-type negotiation -/
+
+/-- One inline GraphQL response envelope the negotiation cases render. -/
+private def negotiationEnvelope : GraphQL.Response.Response Json :=
+  { data := .value (Json.mkObj [("hero", Json.str "Luke")]) }
+
+/-- The `Content-Type` text a response carries, when it has one. -/
+private def responseContentType? (response : _root_.Http.Response) : Option String :=
+  headerValue? response.headers "Content-Type"
+
+/-- Negotiate one `Accept` value and, when a media type is expected, render the envelope through
+`responseFor` and check the written `Content-Type` is the selected type's essence. When no media
+type is acceptable, check `responseFor` reports the typed error carrying the input field. -/
+private def checkAcceptValue (label accept : String)
+    (expected : Option GraphQL.Protocol.Http.ResponseMediaType) : Except String Unit := do
+  let negotiated := GraphQL.Protocol.Http.negotiateResponseMediaType accept
+  if negotiated != expected then
+    throw s!"{label}: negotiated {repr negotiated}, expected {repr expected}"
+  match expected with
+  | none =>
+    match GraphQL.Protocol.Http.responseFor accept { code := 200 } negotiationEnvelope with
+    | .error (.noAcceptableMediaType reported) =>
+      if reported != accept then
+        throw s!"{label}: the rejection named {reported}, expected {accept}"
+    | .ok _ =>
+      throw s!"{label}: responseFor produced a response for an unacceptable field"
+  | some mediaType =>
+    match GraphQL.Protocol.Http.responseFor accept { code := 200 } negotiationEnvelope with
+    | .error error => throw s!"{label}: responseFor refused the field ({repr error})"
+    | .ok sent =>
+      match responseContentType? sent with
+      | none => throw s!"{label}: the response carries no Content-Type"
+      | some value =>
+        if value != mediaType.essence then
+          throw s!"{label}: Content-Type was {value}, expected {mediaType.essence}"
+
+/-- Actor: a server-adapter consumer constructing a GraphQL HTTP response for an incoming
+request's `Accept` preference. Boundary: `GraphQL.Protocol.Http.negotiateResponseMediaType` and
+`GraphQL.Protocol.Http.responseFor`. Outcome: the empty field takes the package preference, exact
+ranges select their type, wildcards admit both with the package preference tie-break, the highest
+quality wins, a more specific exact range overrides a wildcard (including `q=0` exclusion), and an
+unsupported field yields no media type and the typed error. -/
+private def checkAcceptNegotiation : Except String Unit := do
+  let cases : List (String × String × Option GraphQL.Protocol.Http.ResponseMediaType) :=
+    [ ("empty field", "", some .graphqlResponse)
+    , ("whitespace field", "   ", some .graphqlResponse)
+    , ("exact GraphQL media type", "application/graphql-response+json", some .graphqlResponse)
+    , ("exact legacy JSON", "application/json", some .legacyJson)
+    , ("application wildcard", "application/*", some .graphqlResponse)
+    , ("universal wildcard", "*/*", some .graphqlResponse)
+    , ("legacy JSON preferred by quality",
+        "application/graphql-response+json;q=0.5, application/json;q=0.9", some .legacyJson)
+    , ("GraphQL media type preferred by quality",
+        "application/graphql-response+json;q=0.9, application/json;q=0.5", some .graphqlResponse)
+    , ("more specific exact quality overrides a wildcard",
+        "application/graphql-response+json;q=0.1, */*;q=0.9", some .legacyJson)
+    , ("exact quality zero excludes despite a wildcard",
+        "application/graphql-response+json;q=0, */*;q=1", some .legacyJson)
+    , ("unsupported media type", "image/png", none) ]
+  let failures := cases.foldl
+    (fun failures (label, accept, expected) =>
+      match checkAcceptValue label accept expected with
+      | .ok () => failures
+      | .error message => failures.push message)
+    (#[] : Array String)
+  if failures.isEmpty then .ok ()
+  else .error (String.intercalate "; " failures.toList)
+
+/-! ## Response classification -/
+
+/-- The `Content-Type` header naming the GraphQL response media type. -/
+private def graphqlContentType : _root_.Http.Header :=
+  _root_.Http.Header.ofValid "Content-Type" "application/graphql-response+json" (by decide)
+
+/-- The `Content-Type` header naming the legacy JSON media type. -/
+private def legacyJsonContentType : _root_.Http.Header :=
+  _root_.Http.Header.ofValid "Content-Type" "application/json" (by decide)
+
+/-- A `Content-Type` header that names no GraphQL response media type. -/
+private def plainTextContentType : _root_.Http.Header :=
+  _root_.Http.Header.ofValid "Content-Type" "text/plain" (by decide)
+
+/-- One inline HTTP response with a status, headers, and a JSON text body. -/
+private def responseWith (status : Nat) (headers : Array _root_.Http.Header)
+    (body : String) : _root_.Http.Response :=
+  { status := { code := status }, headers := headers, body := body.toUTF8 }
+
+/-- The request-error envelope the legacy JSON cases and their controls share byte-for-byte. -/
+private def legacyRequestBody : String :=
+  "{\"errors\":[{\"message\":\"legacy JSON body\"}]}"
+
+/-- A JSON array body, which is not a GraphQL response envelope. -/
+private def nonEnvelopeBody : String := "[\"not an envelope\"]"
+
+/-- Classify a response and require it to be an HTTP failure with the given status and media
+type. -/
+private def requireHttpFailure (label : String) (sent : _root_.Http.Response)
+    (expectedStatus : Nat)
+    (expectedMediaType : Option GraphQL.Protocol.Http.ResponseMediaType) : Except String Unit :=
+  match GraphQL.Protocol.Http.classifyResponse sent with
+  | .httpFailure status mediaType =>
+    if status.code != expectedStatus then
+      throw s!"{label}: status was {status.code}, expected {expectedStatus}"
+    else if mediaType != expectedMediaType then
+      throw s!"{label}: media type was {repr mediaType}, expected {repr expectedMediaType}"
+    else .ok ()
+  | .graphql status mediaType _ =>
+    throw s!"{label}: classified as a GraphQL result {status.code} {repr mediaType}"
+  | .malformed status mediaType message =>
+    throw s!"{label}: classified as malformed {status.code} {repr mediaType}: {message}"
+
+/-- Classify a response and require it to be malformed with the given status and media type and a
+nonempty diagnostic. -/
+private def requireMalformed (label : String) (sent : _root_.Http.Response)
+    (expectedStatus : Nat) (expectedMediaType : GraphQL.Protocol.Http.ResponseMediaType) :
+    Except String Unit :=
+  match GraphQL.Protocol.Http.classifyResponse sent with
+  | .malformed status mediaType message =>
+    if status.code != expectedStatus then
+      throw s!"{label}: status was {status.code}, expected {expectedStatus}"
+    else if mediaType != expectedMediaType then
+      throw s!"{label}: media type was {repr mediaType}, expected {repr expectedMediaType}"
+    else if message.isEmpty then
+      throw s!"{label}: the malformed diagnostic is empty"
+    else .ok ()
+  | .graphql status mediaType _ =>
+    throw s!"{label}: classified as a GraphQL result {status.code} {repr mediaType}"
+  | .httpFailure status mediaType =>
+    throw s!"{label}: classified as an HTTP failure {status.code} {repr mediaType}"
+
+/-- Require the envelope's `data` member to be the given value. -/
+private def requireData (label : String) (envelope : GraphQL.Response.Response Json)
+    (expected : Json) : Except String Unit :=
+  match envelope.data with
+  | .value value =>
+    if value == expected then .ok ()
+    else throw s!"{label}: data was {value.compress}, expected {expected.compress}"
+  | .absent => throw s!"{label}: the envelope carries no data"
+  | .null => throw s!"{label}: data was null"
+
+/-- Require the envelope's error messages, in order. -/
+private def requireErrorMessages (label : String) (envelope : GraphQL.Response.Response Json)
+    (expected : List String) : Except String Unit :=
+  let messages := envelope.errors.toList.map fun error => error.message
+  if messages == expected then .ok ()
+  else throw s!"{label}: error messages were {repr messages}, expected {repr expected}"
+
+/-- Aggregate independently evaluated assertions, reporting every failure rather than stopping at
+the first. -/
+private def combineAssertions (results : List (Except String Unit)) : Except String Unit :=
+  let failures := results.filterMap fun result =>
+    match result with
+    | .ok () => none
+    | .error message => some message
+  if failures.isEmpty then .ok ()
+  else .error (String.intercalate "; " failures)
+
+/-- Require the classification to be a GraphQL result, without inspecting its fields. -/
+private def classificationVariant (label : String)
+    (classification : GraphQL.Protocol.Http.ResponseClassification) : Except String Unit :=
+  match classification with
+  | .graphql _ _ _ => .ok ()
+  | .httpFailure status mediaType =>
+    throw s!"{label}: classified as an HTTP failure {status.code} {repr mediaType}"
+  | .malformed status mediaType message =>
+    throw s!"{label}: classified as malformed {status.code} {repr mediaType}: {message}"
+
+/-- Require a GraphQL result's status to be the given status. -/
+private def classificationStatus (label : String)
+    (classification : GraphQL.Protocol.Http.ResponseClassification) (expected : Nat) :
+    Except String Unit :=
+  match classification with
+  | .graphql status _ _ =>
+    if status.code == expected then .ok ()
+    else throw s!"{label}: status was {status.code}, expected {expected}"
+  | _ => throw s!"{label}: the classification is not a GraphQL result"
+
+/-- Require a GraphQL result's media type to be the given media type. -/
+private def classificationMediaType (label : String)
+    (classification : GraphQL.Protocol.Http.ResponseClassification)
+    (expected : GraphQL.Protocol.Http.ResponseMediaType) : Except String Unit :=
+  match classification with
+  | .graphql _ mediaType _ =>
+    if mediaType == expected then .ok ()
+    else throw s!"{label}: media type was {repr mediaType}, expected {repr expected}"
+  | _ => throw s!"{label}: the classification is not a GraphQL result"
+
+/-- Require a GraphQL result's envelope to carry the given `data` value. -/
+private def envelopeData (label : String)
+    (classification : GraphQL.Protocol.Http.ResponseClassification) (expected : Json) :
+    Except String Unit :=
+  match classification with
+  | .graphql _ _ envelope => requireData label envelope expected
+  | _ => throw s!"{label}: the classification is not a GraphQL result"
+
+/-- Require a GraphQL result's envelope to carry no `data` member. -/
+private def envelopeDataAbsent (label : String)
+    (classification : GraphQL.Protocol.Http.ResponseClassification) : Except String Unit :=
+  match classification with
+  | .graphql _ _ envelope =>
+    if envelope.data == .absent then .ok ()
+    else throw s!"{label}: the errors-only envelope carries data"
+  | _ => throw s!"{label}: the classification is not a GraphQL result"
+
+/-- Require a GraphQL result's envelope to carry the given error messages, in order. -/
+private def envelopeErrors (label : String)
+    (classification : GraphQL.Protocol.Http.ResponseClassification) (expected : List String) :
+    Except String Unit :=
+  match classification with
+  | .graphql _ _ envelope => requireErrorMessages label envelope expected
+  | _ => throw s!"{label}: the classification is not a GraphQL result"
+
+/-- Actor: a GraphQL HTTP client-adapter consumer classifying a received response. Boundary:
+`GraphQL.Protocol.Http.classifyResponse`. Outcome: a `294` response and a `200` response with a
+GraphQL response media type are both `.graphql` with their input status and media type, and each
+envelope is bound to its own body. The variant, status, media type, and envelope assertions are
+evaluated independently, so a wrong status does not hide the envelope controls. -/
+private def checkStatus294 : Except String Unit :=
+  let dataValue := Json.mkObj [("hero", Json.str "Luke")]
+  let status294 := responseWith 294 #[graphqlContentType] "{\"data\":{\"hero\":\"Luke\"}}"
+  let status200 :=
+    responseWith 200 #[graphqlContentType]
+      "{\"data\":{\"hero\":\"Luke\"},\"errors\":[{\"message\":\"partial\"}]}"
+  let classification294 := GraphQL.Protocol.Http.classifyResponse status294
+  let classification200 := GraphQL.Protocol.Http.classifyResponse status200
+  combineAssertions
+    [ classificationVariant "status 294" classification294
+    , classificationStatus "status 294" classification294 294
+    , classificationMediaType "status 294" classification294 .graphqlResponse
+    , envelopeData "status 294" classification294 dataValue
+    , envelopeErrors "status 294" classification294 []
+    , classificationVariant "status 200 control" classification200
+    , classificationStatus "status 200 control" classification200 200
+    , classificationMediaType "status 200 control" classification200 .graphqlResponse
+    , envelopeData "status 200 control" classification200 dataValue
+    , envelopeErrors "status 200 control" classification200 ["partial"] ]
+
+/-- Actor: a GraphQL HTTP client-adapter consumer classifying a response with a request error.
+Boundary: `GraphQL.Protocol.Http.classifyResponse`. Outcome: a valid `422` request-error envelope
+under the GraphQL response media type is `.graphql` with its status and errors preserved, and a
+non-envelope body under the same declared media type is `.malformed` with a nonempty diagnostic.
+The valid-envelope assertions and the malformed control are evaluated independently. -/
+private def checkGraphqlMediaTypeAt4xx : Except String Unit :=
+  let status422 :=
+    responseWith 422 #[graphqlContentType] "{\"errors\":[{\"message\":\"bad input\"}]}"
+  let nonEnvelope := responseWith 200 #[graphqlContentType] nonEnvelopeBody
+  let classification422 := GraphQL.Protocol.Http.classifyResponse status422
+  combineAssertions
+    [ classificationVariant "422 GraphQL media type" classification422
+    , classificationStatus "422 GraphQL media type" classification422 422
+    , classificationMediaType "422 GraphQL media type" classification422 .graphqlResponse
+    , envelopeDataAbsent "422 GraphQL media type" classification422
+    , envelopeErrors "422 GraphQL media type" classification422 ["bad input"]
+    , requireMalformed "non-envelope body under the GraphQL media type" nonEnvelope 200
+        .graphqlResponse ]
+
+/-- Actor: a GraphQL HTTP client-adapter consumer receiving a legacy JSON response. Boundary:
+`GraphQL.Protocol.Http.classifyResponse`. Outcome: a valid `200` legacy JSON request-error
+envelope's `.graphql` classification, status, and media type are the standalone positive marker,
+its error message is preserved, and a non-envelope legacy JSON body is `.malformed` with a
+nonempty diagnostic. The classification marker, envelope preservation, and malformed control are
+evaluated independently; C8 and C10 rely on this case's marker rather than duplicating a 200
+assertion. -/
+private def checkLegacyJsonAt200 : Except String Unit :=
+  let valid := responseWith 200 #[legacyJsonContentType] legacyRequestBody
+  let nonEnvelope := responseWith 200 #[legacyJsonContentType] nonEnvelopeBody
+  let classificationValid := GraphQL.Protocol.Http.classifyResponse valid
+  combineAssertions
+    [ classificationVariant "valid legacy JSON at 200" classificationValid
+    , classificationStatus "valid legacy JSON at 200" classificationValid 200
+    , classificationMediaType "valid legacy JSON at 200" classificationValid .legacyJson
+    , envelopeErrors "valid legacy JSON at 200" classificationValid ["legacy JSON body"]
+    , requireMalformed "non-envelope legacy JSON body" nonEnvelope 200 .legacyJson ]
+
+/-- Actor: a GraphQL HTTP client-adapter consumer classifying a non-200 legacy JSON response.
+Boundary: `GraphQL.Protocol.Http.classifyResponse`. Outcome: a `503` legacy JSON response carrying
+the same request-error envelope bytes as the C7 case is `.httpFailure` with status 503 and the
+legacy media type; the full run's separate `LegacyJsonAt200` case supplies the positive marker,
+and this case makes no duplicate 200 assertion. -/
+private def checkNon2xxJson : Except String Unit :=
+  let status503 := responseWith 503 #[legacyJsonContentType] legacyRequestBody
+  requireHttpFailure "503 legacy JSON" status503 503 (some .legacyJson)
+
+/-- Actor: a GraphQL HTTP client-adapter consumer classifying an intermediary response. Boundary:
+`GraphQL.Protocol.Http.classifyResponse`. Outcome: a `503` response with an unsupported media type
+and a GraphQL-shaped body is `.httpFailure` with no supported media type; the same run's
+`GraphQLMediaTypeAt4xx` and `LegacyJsonAt200` cases affirm that declared GraphQL media types are
+recognized. -/
+private def checkNon2xxWithoutGraphqlMediaType : Except String Unit := do
+  let status503 := responseWith 503 #[plainTextContentType] legacyRequestBody
+  requireHttpFailure "503 without a GraphQL media type" status503 503 none
+
+/-- Actor: a GraphQL HTTP client-adapter consumer classifying a response without `Content-Type`.
+Boundary: `GraphQL.Protocol.Http.classifyResponse`. Outcome: a `200` response with no supported
+media type is `.httpFailure` with status 200 even though its body is a valid GraphQL-shaped
+envelope; the full run's separate `LegacyJsonAt200` case supplies the positive marker, and this
+case makes no duplicate 200 assertion. -/
+private def checkMissingResponseMediaTypeAt200 : Except String Unit :=
+  let noType := responseWith 200 #[] legacyRequestBody
+  requireHttpFailure "200 without Content-Type" noType 200 none
+
+/-! ## Proof-facing public interface -/
+
+/-- The public response-media-type helper at its exact total type. -/
+private def publicResponseMediaType :
+    _root_.Http.Response → Option GraphQL.Protocol.Http.ResponseMediaType :=
+  GraphQL.Protocol.Http.responseMediaType?
+
+/-- The public response-body decoder at its exact total type. -/
+private def publicDecodeResponseBody :
+    _root_.Http.Response → Except String (GraphQL.Response.Response Json) :=
+  GraphQL.Protocol.Http.decodeResponseBody
+
+/-- The existing public classifier at its exact type. -/
+private def publicClassifyResponse :
+    _root_.Http.Response → GraphQL.Protocol.Http.ResponseClassification :=
+  GraphQL.Protocol.Http.classifyResponse
+
+/-- The existing public GET mapping at its exact type. -/
+private def publicGetRequest :
+    _root_.Http.Url → GraphQL.Protocol.Http.Request →
+      Except GraphQL.Protocol.Http.GetRequestError _root_.Http.Request :=
+  GraphQL.Protocol.Http.getRequest
+
+/-- Actor: a downstream Lean proof module consuming the L5 response helpers. Boundary: the public
+declarations of `GraphQL.Protocol.Http` at compile time. Outcome: `responseMediaType?` and
+`decodeResponseBody` are accessible at their exact total types, and `classifyResponse`,
+`ResponseClassification`, and `getRequest` remain public. -/
+private def checkProofFacingPublicInterface : Except String Unit := do
+  let _mediaType := publicResponseMediaType
+  let _decode := publicDecodeResponseBody
+  let _classify := publicClassifyResponse
+  let _get := publicGetRequest
+  pure ()
+
 /-! ## Entry point -/
 
 private def report (label : String) (result : Except String Unit) : IO Bool := do
@@ -364,11 +699,30 @@ unsafe def main : IO Unit := do
   let closureResult ← checkProtocolImportClosure
   let getEncodingResult := checkGetRequestEncoding
   let mutationRefusalResult := checkGetMutationRefusal
+  let acceptNegotiationResult := checkAcceptNegotiation
+  let status294Result := checkStatus294
+  let graphql4xxResult := checkGraphqlMediaTypeAt4xx
+  let legacyJsonResult := checkLegacyJsonAt200
+  let non2xxJsonResult := checkNon2xxJson
+  let non2xxWithoutTypeResult := checkNon2xxWithoutGraphqlMediaType
+  let missingTypeResult := checkMissingResponseMediaTypeAt200
+  let proofFacingResult := checkProofFacingPublicInterface
   let postOk ← report "PostRequestEncoding" postResult
   let closureOk ← report "ProtocolImportClosure" closureResult
   let getEncodingOk ← report "GetRequestEncoding" getEncodingResult
   let mutationRefusalOk ← report "GetMutationRefusal" mutationRefusalResult
-  if postOk && closureOk && getEncodingOk && mutationRefusalOk then
+  let acceptNegotiationOk ← report "AcceptNegotiation" acceptNegotiationResult
+  let status294Ok ← report "Status294" status294Result
+  let graphql4xxOk ← report "GraphQLMediaTypeAt4xx" graphql4xxResult
+  let legacyJsonOk ← report "LegacyJsonAt200" legacyJsonResult
+  let non2xxJsonOk ← report "Non2xxJson" non2xxJsonResult
+  let non2xxWithoutTypeOk ←
+    report "Non2xxWithoutGraphqlMediaType" non2xxWithoutTypeResult
+  let missingTypeOk ← report "MissingResponseMediaTypeAt200" missingTypeResult
+  let proofFacingOk ← report "ProofFacingPublicInterface" proofFacingResult
+  if postOk && closureOk && getEncodingOk && mutationRefusalOk && acceptNegotiationOk
+      && status294Ok && graphql4xxOk && legacyJsonOk && non2xxJsonOk
+      && non2xxWithoutTypeOk && missingTypeOk && proofFacingOk then
     IO.println "all protocol checks passed"
   else
     IO.println "protocol checks failed"
