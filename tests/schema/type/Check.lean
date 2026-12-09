@@ -15,10 +15,11 @@ Boundary: the public schema values and helpers — `Schema`, its type and direct
 
 The check constructs one schema covering every schema category and observes that each definition
 is retrieved by name with its declared description, type reference, directive applications,
-default value, repeatability, and locations intact. It also observes that a schema preserves an
-explicit description and custom root names, that the default root-name policy infers and withholds
-its result under the specification's conditions, and that root validation requires a query root,
-permits absent mutation and subscription roots, and refuses non-object and repeated roots. It
+default value, repeatability, and locations intact. It also observes that a schema preserves its
+attached directive applications in declared order, an explicit description, and custom root
+names, that the default root-name policy infers and withholds its result under the
+specification's conditions, and that root validation requires a query root, permits absent
+mutation and subscription roots, and refuses non-object and repeated roots. It
 then observes that well-formedness resolves every type reference and enforces its position: input
 values accept scalar, enum, and input-object types; field returns accept scalar, object,
 interface, union, and enum types; interfaces name interfaces; union members name objects; and
@@ -33,7 +34,7 @@ edge is accepted. It is pure and deterministic; no clock or network is involved.
 -/
 
 open GraphQL.Schema
-open GraphQL.Language (Value)
+open GraphQL.Language (Directive Value)
 
 private def timestamp : ScalarTypeDefinition :=
   { name := "DateTime"
@@ -258,6 +259,25 @@ private def checkRetainedData : List (String × Except String Unit) :=
   , ("an enum value keeps its description and directive", memberValue)
   , ("an input field keeps its default value", limitInputField)
   , ("a directive definition keeps its arguments, repeatability, and locations", authDefinition)
+  ]
+
+private def schemaDirectives : List Directive :=
+  [ { name := "auth"
+      arguments := [{ name := "requires", value := .list [.enum "ADMIN", .enum "MEMBER"] }] }
+  , { name := "deprecated"
+      arguments := [{ name := "reason", value := .string "use the v2 schema" }] }
+  , { name := "cost", arguments := [{ name := "weight", value := .int "2" }] } ]
+
+private def schemaDirectivesPreserved : Except String Unit :=
+  let schema : Schema := { directives := schemaDirectives }
+  if schema.directives == schemaDirectives then .ok ()
+  else
+    .error s!"the schema preserved directive applications {repr schema.directives}, \
+      expected {repr schemaDirectives}"
+
+private def checkSchemaDirectives : List (String × Except String Unit) :=
+  [ ("a schema preserves its attached directive applications in declared order",
+      schemaDirectivesPreserved)
   ]
 
 private def checkAbsent : List (String × Except String Unit) :=
@@ -982,6 +1002,7 @@ def main : IO Unit := do
   let checks : List (String × List (String × Except String Unit)) :=
     [ ("A schema retrieves each declared type definition intact", checkLookup)
     , ("Retrieved definitions retain their declared data", checkRetainedData)
+    , ("A schema preserves its attached directive applications", checkSchemaDirectives)
     , ("An undeclared name retrieves nothing", checkAbsent)
     , ("A schema's description, roots, and root validation follow the specification", checkRoots)
     , ("Well-formedness resolves every type reference and enforces its position",

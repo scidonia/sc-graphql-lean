@@ -21,12 +21,13 @@ values, and `GraphQL.Language.Directive` for an attached directive application. 
 is written as a `GraphQL.Language.Value`; that it must be a constant is a well-formedness
 question, not a shape one.
 
-A schema carries an optional description and the names of its query, mutation, and subscription
-root operation types. It preserves custom root names. An explicit schema definition supplies
-those roots directly; `Schema.defaultRootOperationTypes` resolves the GraphQL default root type
-names `Query`, `Mutation`, and `Subscription` for a schema whose definition is omitted. That
-policy yields nothing when the specification forbids the omission — when the schema has a
-description or when a type using a default root type name is not an object type.
+A schema carries an optional description, attached directive applications, and the names of its
+query, mutation, and subscription root operation types. It preserves custom root names. An
+explicit schema definition supplies those roots directly; `Schema.defaultRootOperationTypes`
+resolves the GraphQL default root type names `Query`, `Mutation`, and `Subscription` for a
+schema whose definition is omitted. That policy yields nothing when the specification forbids
+the omission — when the schema has a description or when a type using a default root type name
+is not an object type.
 
 The model is pure and total, and it depends only on the language AST.
 -/
@@ -246,8 +247,8 @@ structure RootOperationTypes where
   subscription : Option String := none
 deriving Repr, BEq
 
-/-- A schema: its description, its operation roots, its type definitions, and its directive
-definitions. -/
+/-- A schema: its description, its attached directive applications, its operation roots, its
+type definitions, and its directive definitions. -/
 structure Schema where
   /-- The schema definition's description, when one was written. Only an explicit schema
   definition can carry a description; a description also prevents default root-name inference. -/
@@ -258,6 +259,8 @@ structure Schema where
   mutationRoot : Option String := none
   /-- The name of the type serving as the subscription root, when one is supplied. -/
   subscriptionRoot : Option String := none
+  /-- Directive applications attached to the schema definition, in declared order. -/
+  directives : List Directive := []
   /-- The schema's type definitions, in declared order. -/
   types : List TypeDefinition := []
   /-- The schema's directive definitions, in declared order. -/
