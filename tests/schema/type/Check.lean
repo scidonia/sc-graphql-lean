@@ -16,10 +16,12 @@ Boundary: the public schema values and helpers — `Schema`, its type and direct
 The check constructs one schema covering every schema category and observes that each definition
 is retrieved by name with its declared description, type reference, directive applications,
 default value, repeatability, and locations intact. It also observes that a schema preserves its
-attached directive applications in declared order, an explicit description, and custom root
-names, that the default root-name policy infers and withholds its result under the
-specification's conditions, and that root validation requires a query root, permits absent
-mutation and subscription roots, and refuses non-object and repeated roots. It
+attached directive applications in declared order and that a directive definition preserves its
+attached applications in declared order together with its directive-definition location. It
+observes that a schema preserves an explicit description and custom root names, that the default
+root-name policy infers and withholds its result under the specification's conditions, and that
+root validation requires a query root, permits absent mutation and subscription roots, and
+refuses non-object and repeated roots. It
 then observes that well-formedness resolves every type reference and enforces its position: input
 values accept scalar, enum, and input-object types; field returns accept scalar, object,
 interface, union, and enum types; interfaces name interfaces; union members name objects; and
@@ -109,7 +111,14 @@ private def auth : DirectiveDefinition :=
           description := some "The roles that may access the position."
           defaultValue := some (.list [.enum "ADMIN"]) } ]
     repeatable := true
-    locations := [.fieldDefinition, .object] }
+    locations := [.fieldDefinition, .object, .directiveDefinition]
+    directives :=
+      [ { name := "deprecated"
+          arguments := [{ name := "reason", value := .string "use `authorize`" }] }
+      , { name := "meta"
+          arguments :=
+            [ { name := "owner", value := .string "security" }
+            , { name := "since", value := .string "2024-01-01" } ] } ] }
 
 private def sampleSchema : Schema :=
   { types :=
@@ -234,8 +243,9 @@ private def authDefinition : Except String Unit :=
   | some definition =>
     if definition.repeatable != true then
       .error "the `auth` directive is not repeatable, expected repeatable"
-    else if definition.locations != [.fieldDefinition, .object] then
-      .error s!"the `auth` locations are {repr definition.locations}, expected [field definition, object]"
+    else if definition.locations != [.fieldDefinition, .object, .directiveDefinition] then
+      .error s!"the `auth` locations are {repr definition.locations}, \
+        expected [field definition, object, directive definition]"
     else
       match definition.arguments with
       | [argument] =>
@@ -253,12 +263,33 @@ private def authDefinition : Except String Unit :=
         .error s!"the `auth` directive has {arguments.length} arguments, expected one"
   | none => .error "the schema does not declare the `auth` directive"
 
+private def authApplications : Except String Unit :=
+  match sampleSchema.findDirectiveDefinition "auth" with
+  | some definition =>
+    match definition.directives with
+    | [first, second] =>
+      match first.name, first.arguments, second.name, second.arguments with
+      | "deprecated", [{ name := "reason", value := .string "use `authorize`" }],
+          "meta", [{ name := "owner", value := .string "security" },
+                   { name := "since", value := .string "2024-01-01" }] =>
+        .ok ()
+      | firstName, firstArguments, secondName, secondArguments =>
+        .error s!"the `auth` applications are ({firstName}, {repr firstArguments}) then \
+          ({secondName}, {repr secondArguments}), expected `@deprecated(reason: \"use \
+          `authorize`\")` then `@meta(owner: \"security\", since: \"2024-01-01\")`"
+    | directives =>
+      .error s!"the `auth` directive definition has {directives.length} applications, \
+        expected two"
+  | none => .error "the schema does not declare the `auth` directive"
+
 private def checkRetainedData : List (String × Except String Unit) :=
   [ ("a scalar keeps its description and directive application", scalarApplication)
   , ("an object field keeps its list type reference and argument default", friendsField)
   , ("an enum value keeps its description and directive", memberValue)
   , ("an input field keeps its default value", limitInputField)
   , ("a directive definition keeps its arguments, repeatability, and locations", authDefinition)
+  , ("a directive definition keeps its attached directive applications in declared order",
+      authApplications)
   ]
 
 private def schemaDirectives : List Directive :=

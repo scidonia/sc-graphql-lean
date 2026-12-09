@@ -11,8 +11,8 @@ scalar, an object, an interface, a union, an enum, or an input object. An object
 carries the names of the interfaces it implements and its field definitions; a field carries its
 argument definitions and its type reference; a union carries the names of its member types; an
 enum carries its value definitions; and an input object carries its input-field definitions. A
-directive definition carries its argument definitions, whether it is repeatable, and the
-locations at which it may be applied.
+directive definition carries its argument definitions, whether it is repeatable, the locations
+at which it may be applied, and the directive applications attached to it.
 
 A definition carries an optional description, as do fields, arguments, enum values, input
 fields, and directive definitions. Directive applications carry no description. The module
@@ -38,7 +38,7 @@ open GraphQL.Language (Directive TypeRef Value)
 
 /-- A location at which a directive definition may be applied. The executable-document
 locations denote applications in an operation or fragment; the type-system locations denote
-applications on a schema definition and its parts. -/
+applications on a schema definition, its parts, and a directive definition. -/
 inductive DirectiveLocation where
   /-- A `query` operation. -/
   | query
@@ -78,6 +78,8 @@ inductive DirectiveLocation where
   | inputObject
   /-- An input-object field definition. -/
   | inputFieldDefinition
+  /-- A directive definition. -/
+  | directiveDefinition
 deriving Repr, BEq, DecidableEq
 
 /-- One input value definition: a field or directive argument, or an input-object field. -/
@@ -192,7 +194,8 @@ structure InputObjectTypeDefinition where
   directives : List Directive := []
 deriving Repr, BEq
 
-/-- A directive definition: where a directive may be applied and what arguments it accepts. -/
+/-- A directive definition: where a directive may be applied, what arguments it accepts, and
+which directive applications are attached to it. -/
 structure DirectiveDefinition where
   /-- The directive's name, without the `@`. -/
   name : String
@@ -204,6 +207,8 @@ structure DirectiveDefinition where
   repeatable : Bool := false
   /-- The locations at which the directive may be applied. -/
   locations : List DirectiveLocation := []
+  /-- Directive applications attached to the directive definition, in declared order. -/
+  directives : List Directive := []
 deriving Repr, BEq
 
 /-- One type definition of a schema, tagged with its kind. -/
