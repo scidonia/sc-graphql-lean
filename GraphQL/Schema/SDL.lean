@@ -750,6 +750,14 @@ private def parseSchemaExtension :
                 SourcePosition.start⟩
           else .ok ({ directives := directives }, [])
 
+/-- The position where a construct stopped before its required continuation. Every token list
+ends with the end-of-input token, so a construct that ends at the input reports just past its
+last character rather than the keyword that began it. -/
+private def stoppedPosition (tokens : List Token) (fallback : SourcePosition) : SourcePosition :=
+  match tokens with
+  | token :: _ => token.position
+  | [] => fallback
+
 /-- Parse a scalar extension after its `extend scalar` head. The grammar requires at least one
 directive. -/
 private def parseScalarTypeExtension :
@@ -759,7 +767,9 @@ private def parseScalarTypeExtension :
       let (name, rest₁) ← parseName tokens "a scalar type name"
       let (directives, rest₂) ← parseDirectives n true rest₁
       if directives.isEmpty then
-        .error ⟨"a scalar type extension must add at least one directive", position⟩
+        .error
+          ⟨"a scalar type extension must add at least one directive",
+            stoppedPosition rest₂ position⟩
       else .ok (.scalar { name := name, directives := directives }, rest₂)
 
 /-- Parse an object type extension after its `extend type` head. The grammar requires at least
@@ -774,7 +784,8 @@ private def parseObjectTypeExtension :
       let (fields, rest₄) ← parseFieldsDefinition n rest₃
       if interfaces.isEmpty && directives.isEmpty && fields.isEmpty then
         .error
-          ⟨"an object type extension must add an interface, a directive, or a field", position⟩
+          ⟨"an object type extension must add an interface, a directive, or a field",
+            stoppedPosition rest₄ position⟩
       else
         .ok
           (.object
@@ -797,7 +808,7 @@ private def parseInterfaceTypeExtension :
       if interfaces.isEmpty && directives.isEmpty && fields.isEmpty then
         .error
           ⟨"an interface type extension must add an interface, a directive, or a field",
-            position⟩
+            stoppedPosition rest₄ position⟩
       else
         .ok
           (.interface
@@ -817,7 +828,9 @@ private def parseUnionTypeExtension :
       let (directives, rest₂) ← parseDirectives n true rest₁
       let (members, rest₃) ← parseUnionMemberTypes n rest₂
       if directives.isEmpty && members.isEmpty then
-        .error ⟨"a union type extension must add a member type or a directive", position⟩
+        .error
+          ⟨"a union type extension must add a member type or a directive",
+            stoppedPosition rest₃ position⟩
       else .ok (.union { name := name, members := members, directives := directives }, rest₃)
 
 /-- Parse an enum type extension after its `extend enum` head. The grammar requires at least
@@ -830,7 +843,9 @@ private def parseEnumTypeExtension :
       let (directives, rest₂) ← parseDirectives n true rest₁
       let (values, rest₃) ← parseEnumValuesDefinition n rest₂
       if directives.isEmpty && values.isEmpty then
-        .error ⟨"an enum type extension must add an enum value or a directive", position⟩
+        .error
+          ⟨"an enum type extension must add an enum value or a directive",
+            stoppedPosition rest₃ position⟩
       else .ok (.enum { name := name, values := values, directives := directives }, rest₃)
 
 /-- Parse an input-object type extension after its `extend input` head. The grammar requires
@@ -843,7 +858,9 @@ private def parseInputObjectTypeExtension :
       let (directives, rest₂) ← parseDirectives n true rest₁
       let (inputFields, rest₃) ← parseInputFieldsDefinition n rest₂
       if directives.isEmpty && inputFields.isEmpty then
-        .error ⟨"an input object type extension must add an input field or a directive", position⟩
+        .error
+          ⟨"an input object type extension must add an input field or a directive",
+            stoppedPosition rest₃ position⟩
       else
         .ok
           (.inputObject
@@ -865,7 +882,8 @@ private def parseDirectiveExtension :
             let (directives, rest₂) ← parseDirectives n true rest₁
             if directives.isEmpty then
               .error
-                ⟨"a directive extension must add at least one directive application", position⟩
+                ⟨"a directive extension must add at least one directive application",
+                  stoppedPosition rest₂ position⟩
             else .ok ({ name := name, directives := directives }, rest₂)
           else .error (unexpectedToken atToken "'@'")
       | [] => .error ⟨"expected '@' after 'extend directive'", SourcePosition.start⟩

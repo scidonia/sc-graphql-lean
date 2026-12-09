@@ -7,13 +7,17 @@ Actor: a downstream Lean consumer parsing SDL.
 
 Boundary: the public `GraphQL.Schema.SDL.parse`.
 
-Each case supplies grammar-valid SDL to `parse` and observes the returned `Schema`: explicit and
+Most cases supply grammar-valid SDL to `parse` and observe the returned `Schema`: explicit and
 defaulted root operation types, every base type definition, descriptions, nested type
 references, default literals, attached directive applications, declared order, and built-in
 scalar references. The empty document is refused, because a document holds at least one
 definition, and the built-in scalar and directive definitions the source omits are absent from
-the returned model. The parser is pure and deterministic; no clock, network, or file is
-involved. Every case runs, and the process exits nonzero only after all of them have reported.
+the returned model. One case reads the tracked service-neutral fixture and parses exactly the
+source it contains. Malformed-source cases observe the returned `ParseError`: the
+structural-conflict cases assert only that parsing is refused, while the syntax, lexical, and
+extension cases assert the reported `ParseError.position` line and column. The parser is pure
+and deterministic; no clock or network is involved, and the only file read is the tracked local
+fixture. Every case runs, and the process exits nonzero only after all of them have reported.
 -/
 
 open GraphQL.Schema
@@ -796,7 +800,237 @@ private def checkNoImplicitSchema : Except String Unit :=
   expectParseError "a schema extension without an implicit schema"
     "scalar Query extend schema @tag"
 
+/-! ## Tracked service-neutral fixture -/
+
+/-- The repository-relative path of the tracked service-neutral fixture. -/
+private def serviceNeutralFixturePath : String :=
+  "fixtures/schema/sdl/service-neutral.graphql"
+
+/-- Assert that a declared type definition is a scalar type definition. -/
+private def expectScalarKind (schema : Schema) (name : String) : Except String Unit :=
+  match schema.findType name with
+  | some (.scalar _) => .ok ()
+  | some other => .error s!"{name} is {repr other}, expected a scalar type definition"
+  | none => .error s!"the parsed schema declares no type named {name}"
+
+/-- Assert that a declared type definition is an object type definition. -/
+private def expectObjectKind (schema : Schema) (name : String) : Except String Unit :=
+  match schema.findType name with
+  | some (.object _) => .ok ()
+  | some other => .error s!"{name} is {repr other}, expected an object type definition"
+  | none => .error s!"the parsed schema declares no type named {name}"
+
+/-- Assert that a declared type definition is an interface type definition. -/
+private def expectInterfaceKind (schema : Schema) (name : String) : Except String Unit :=
+  match schema.findType name with
+  | some (.interface _) => .ok ()
+  | some other => .error s!"{name} is {repr other}, expected an interface type definition"
+  | none => .error s!"the parsed schema declares no type named {name}"
+
+/-- Assert that a declared type definition is a union type definition. -/
+private def expectUnionKind (schema : Schema) (name : String) : Except String Unit :=
+  match schema.findType name with
+  | some (.union _) => .ok ()
+  | some other => .error s!"{name} is {repr other}, expected a union type definition"
+  | none => .error s!"the parsed schema declares no type named {name}"
+
+/-- Assert that a declared type definition is an enum type definition. -/
+private def expectEnumKind (schema : Schema) (name : String) : Except String Unit :=
+  match schema.findType name with
+  | some (.enum _) => .ok ()
+  | some other => .error s!"{name} is {repr other}, expected an enum type definition"
+  | none => .error s!"the parsed schema declares no type named {name}"
+
+/-- Assert that a declared type definition is an input-object type definition. -/
+private def expectInputObjectKind (schema : Schema) (name : String) : Except String Unit :=
+  match schema.findType name with
+  | some (.inputObject _) => .ok ()
+  | some other => .error s!"{name} is {repr other}, expected an input-object type definition"
+  | none => .error s!"the parsed schema declares no type named {name}"
+
+/-- The consumer loads the tracked service-neutral fixture, parses the exact source it reads,
+and observes the model that source describes: the schema's description and roots, each type's
+kind and the declared order, and the fields, defaults, members, directive definition, and
+applications the source writes. -/
+private def checkServiceNeutralFixture (source : String) : Except String Unit := do
+  let schema ← parseSource "the tracked service-neutral fixture" source
+  expectDescription "the fixture schema's description" schema.description
+    "An example schema for entries, people, and categories."
+  expectEq "the roots the fixture schema declares"
+    (schema.queryRoot, schema.mutationRoot, schema.subscriptionRoot)
+    (some "Query", some "Mutation", some "Subscription")
+  expectEq "the declared type order" (schema.types.map fun definition => definition.name)
+    [ "Timestamp", "Node", "Named", "PageInput", "EntryKind", "Category", "Entry", "Person"
+    , "EntryPage", "Query", "Mutation", "Subscription", "SearchResult" ]
+  expectEq "the declared directive-definition names"
+    (schema.directiveDefinitions.map fun definition => definition.name) ["label"]
+  expectScalarKind schema "Timestamp"
+  expectInterfaceKind schema "Node"
+  expectInterfaceKind schema "Named"
+  expectInputObjectKind schema "PageInput"
+  expectEnumKind schema "EntryKind"
+  expectObjectKind schema "Category"
+  expectObjectKind schema "Entry"
+  expectObjectKind schema "Person"
+  expectObjectKind schema "EntryPage"
+  expectObjectKind schema "Query"
+  expectObjectKind schema "Mutation"
+  expectObjectKind schema "Subscription"
+  expectUnionKind schema "SearchResult"
+  let entryDefinition ← requireType schema "Entry"
+  match entryDefinition with
+  | .object entry => do
+      expectEq "the Entry type's implemented interfaces" entry.interfaces ["Node", "Named"]
+      expectEq "the Entry field order" (entry.fields.map fun field => field.name)
+        ["id", "name", "createdAt", "category", "metadata", "summary"]
+      let id ← findField entry.fields "id"
+      expectEq "the Entry.id field's type reference" id.typeRef (.nonNull (.named "ID"))
+      let name ← findField entry.fields "name"
+      expectEq "the Entry.name field's type reference" name.typeRef
+        (.nonNull (.named "String"))
+      let createdAt ← findField entry.fields "createdAt"
+      expectEq "the Entry.createdAt field's type reference" createdAt.typeRef
+        (.nonNull (.named "Timestamp"))
+      let summary ← findField entry.fields "summary"
+      expectEq "the Entry.summary field's type reference" summary.typeRef (.named "String")
+  | other => .error s!"Entry is {repr other}, expected an object type definition"
+  let personDefinition ← requireType schema "Person"
+  match personDefinition with
+  | .object person => do
+      let score ← findField person.fields "score"
+      expectEq "the Person.score field's type reference" score.typeRef (.named "Float")
+  | other => .error s!"Person is {repr other}, expected an object type definition"
+  let entryPageDefinition ← requireType schema "EntryPage"
+  match entryPageDefinition with
+  | .object entryPage => do
+      let hasNextPage ← findField entryPage.fields "hasNextPage"
+      expectEq "the EntryPage.hasNextPage field's type reference" hasNextPage.typeRef
+        (.nonNull (.named "Boolean"))
+  | other => .error s!"EntryPage is {repr other}, expected an object type definition"
+  let searchResultDefinition ← requireType schema "SearchResult"
+  match searchResultDefinition with
+  | .union searchResult =>
+      expectEq "the SearchResult union's members" searchResult.members ["Entry", "Person"]
+  | other => .error s!"SearchResult is {repr other}, expected a union type definition"
+  let entryKindDefinition ← requireType schema "EntryKind"
+  match entryKindDefinition with
+  | .enum entryKind =>
+      expectEq "the EntryKind enum's value names"
+        (entryKind.values.map fun value => value.name) ["ARTICLE", "PERSON", "CATEGORY"]
+  | other => .error s!"EntryKind is {repr other}, expected an enum type definition"
+  let pageInputDefinition ← requireType schema "PageInput"
+  match pageInputDefinition with
+  | .inputObject pageInput => do
+      expectEq "the PageInput input-field order"
+        (pageInput.inputFields.map fun field => field.name) ["first", "after", "includeEmpty"]
+      let first ← findInputValue pageInput.inputFields "first"
+      expectBEq "the PageInput.first input field's default" first.defaultValue
+        (some (.int "20"))
+      let includeEmpty ← findInputValue pageInput.inputFields "includeEmpty"
+      expectBEq "the PageInput.includeEmpty input field's default" includeEmpty.defaultValue
+        (some (.boolean false))
+  | other => .error s!"PageInput is {repr other}, expected an input-object type definition"
+  let categoryDefinition ← requireType schema "Category"
+  match categoryDefinition with
+  | .object category => do
+      let entries ← findField category.fields "entries"
+      expectEq "the Category.entries field's return type" entries.typeRef
+        (.nonNull (.list (.nonNull (.named "Entry"))))
+      let page ← findInputValue entries.arguments "page"
+      expectBEq "the Category.entries page argument's default" page.defaultValue
+        (some (.object [("first", .int "10")]))
+  | other => .error s!"Category is {repr other}, expected an object type definition"
+  let label ← requireDirectiveDefinition schema "label"
+  expectEq "the @label directive's repeatability" label.repeatable true
+  expectEq "the @label directive's argument order"
+    (label.arguments.map fun argument => argument.name) ["text", "weight"]
+  let text ← findInputValue label.arguments "text"
+  expectEq "the @label text argument's type reference" text.typeRef
+    (.nonNull (.named "String"))
+  let weight ← findInputValue label.arguments "weight"
+  expectEq "the @label weight argument's type reference" weight.typeRef (.named "Int")
+  expectBEq "the @label weight argument's default" weight.defaultValue (some (.int "1"))
+  expectEq "the @label directive's locations" label.locations
+    [ .schema, .scalar, .object, .fieldDefinition, .argumentDefinition, .interface, .union
+    , .enum, .enumValue, .inputObject, .inputFieldDefinition ]
+  expectBEq "the schema's applications" schema.directives
+    [ { name := "label", arguments := [{ name := "text", value := .string "schema" }] }
+    , { name := "label"
+        arguments := [{ name := "text", value := .string "schema extension" }] } ]
+
+/-! ## Exact parse-error positions -/
+
+/-- Assert that the public parser refuses the source, reporting exactly the expected position. -/
+private def expectParseErrorPosition (what source : String) (line column : Nat) :
+    Except String Unit :=
+  match SDL.parse source with
+  | .ok schema =>
+      .error s!"{what}: SDL.parse returned a model, expected a ParseError; observed {repr schema}"
+  | .error error =>
+      expectEq s!"{what}: the reported source position"
+        (error.position.line, error.position.column) (line, column)
+
+/-- The consumer parses multiline source whose missing colon makes a token after an astral
+scalar unexpected and observes that token's position. -/
+private def checkSyntaxPosition : Except String Unit :=
+  expectParseErrorPosition "multiline syntax after an astral scalar"
+    "type Query {\r\n  \"\"\"😀\"\"\" field String\r\n}" 2 17
+
+/-- The consumer parses source with an invalid astral scalar and observes the character's
+position. -/
+private def checkLexicalPosition : Except String Unit :=
+  expectParseErrorPosition "an invalid scalar character" "\nscalar Foo 😀" 2 12
+
+/-- The consumer parses an empty scalar extension before a trailing comment and observes the
+end-of-input position. -/
+private def checkEmptyScalarExtensionPosition : Except String Unit :=
+  expectParseErrorPosition "an empty scalar extension at the end of its input"
+    "\nextend scalar Foo # 😀" 2 22
+
+/-- The consumer parses an empty object extension before a trailing comment and observes the
+end-of-input position. -/
+private def checkEmptyObjectExtensionPosition : Except String Unit :=
+  expectParseErrorPosition "an empty object extension at the end of its input"
+    "\nextend type Foo # 😀" 2 20
+
+/-- The consumer parses an empty interface extension before a trailing comment and observes
+the end-of-input position. -/
+private def checkEmptyInterfaceExtensionPosition : Except String Unit :=
+  expectParseErrorPosition "an empty interface extension at the end of its input"
+    "\nextend interface Foo # 😀" 2 25
+
+/-- The consumer parses an empty union extension before a trailing comment and observes the
+end-of-input position. -/
+private def checkEmptyUnionExtensionPosition : Except String Unit :=
+  expectParseErrorPosition "an empty union extension at the end of its input"
+    "\nextend union Foo # 😀" 2 21
+
+/-- The consumer parses an empty enum extension before a trailing comment and observes the
+end-of-input position. -/
+private def checkEmptyEnumExtensionPosition : Except String Unit :=
+  expectParseErrorPosition "an empty enum extension at the end of its input"
+    "\nextend enum Foo # 😀" 2 20
+
+/-- The consumer parses an empty input-object extension before a trailing comment and observes
+the end-of-input position. -/
+private def checkEmptyInputExtensionPosition : Except String Unit :=
+  expectParseErrorPosition "an empty input-object extension at the end of its input"
+    "\nextend input Foo # 😀" 2 21
+
+/-- The consumer parses an empty directive extension before a trailing comment and observes
+the end-of-input position. -/
+private def checkEmptyDirectiveExtensionPosition : Except String Unit :=
+  expectParseErrorPosition "an empty directive extension at the end of its input"
+    "\nextend directive @foo # 😀" 2 26
+
+/-- The consumer parses an empty scalar extension followed by another definition and observes
+the following definition's first token position. -/
+private def checkEmptyScalarExtensionNextTokenPosition : Except String Unit :=
+  expectParseErrorPosition "an empty scalar extension before another definition"
+    "\nextend scalar Foo\nscalar Bar" 3 1
+
 def main : IO Unit := do
+  let serviceNeutralSource ← IO.FS.readFile serviceNeutralFixturePath
   let checks : List (String × Except String Unit) :=
     [ ("An explicit schema definition binds every declared root operation type name",
         checkExplicitRoots)
@@ -863,6 +1097,27 @@ def main : IO Unit := do
     , ("A written extension root replaces the inferred root", checkImplicitSchemaOverride)
     , ("An extension cannot form an implicit schema without object defaults",
         checkNoImplicitSchema)
+    , ("The tracked service-neutral fixture parses into the expected model",
+        checkServiceNeutralFixture serviceNeutralSource)
+    , ("Multiline syntax after an astral scalar reports the unexpected token's position",
+        checkSyntaxPosition)
+    , ("An invalid scalar character reports its position", checkLexicalPosition)
+    , ("An empty scalar extension reports the end of its input",
+        checkEmptyScalarExtensionPosition)
+    , ("An empty object extension reports the end of its input",
+        checkEmptyObjectExtensionPosition)
+    , ("An empty interface extension reports the end of its input",
+        checkEmptyInterfaceExtensionPosition)
+    , ("An empty union extension reports the end of its input",
+        checkEmptyUnionExtensionPosition)
+    , ("An empty enum extension reports the end of its input",
+        checkEmptyEnumExtensionPosition)
+    , ("An empty input-object extension reports the end of its input",
+        checkEmptyInputExtensionPosition)
+    , ("An empty directive extension reports the end of its input",
+        checkEmptyDirectiveExtensionPosition)
+    , ("An empty scalar extension reports the following token's position",
+        checkEmptyScalarExtensionNextTokenPosition)
     ]
   let mut failures := 0
   for (label, result) in checks do
