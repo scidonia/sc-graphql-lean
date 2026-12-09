@@ -1,9 +1,10 @@
 # A GraphQL client for Lean — feasibility, layering, and where the loops live
 
-Status: early implementation. The response and pagination layers are landed; the language,
-schema, validation, HTTP mapping, and code generation layers are in progress, with the verified
-core in progress. This note records what the library has to contain, what it can borrow, what it
-must not own, and the order in which the risky parts should be proved.
+Status: early implementation. The language, response, and pagination layers are landed; the
+schema, validation, HTTP mapping, and code generation layers are in progress. The verified
+core has two landed proofs and more in progress. This note records what the library has to
+contain, what it can borrow, what it must not own, and the order in which the risky parts
+should be proved.
 
 Revisions this note was measured against:
 
@@ -43,7 +44,7 @@ A client builds and prints executable documents; it does not execute them. The s
   values, and type references;
 - printer: canonical, stable output (stable text is what a persisted-document hash or a
   cache key needs);
-- optional parser for source text: needed for authored operations, SDL, and tooling.
+- parser for source text: required for authored operations, SDL, and tooling.
 
 The SDL grammar is larger than the executable grammar because it carries type-system
 definitions, extensions, descriptions, and directive definitions. Services such as GitHub
