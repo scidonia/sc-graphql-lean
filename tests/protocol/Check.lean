@@ -384,6 +384,21 @@ private def checkAcceptValue (label accept : String)
         if value != mediaType.essence then
           throw s!"{label}: Content-Type was {value}, expected {mediaType.essence}"
 
+/-- One C4 edge input's independent `responseFor` assertion: the result must be successful and its
+parsed `Content-Type` must be the literal `application/json`, whether or not negotiation selected
+that type. -/
+private def checkLegacyJsonResponse (label accept : String) : Except String Unit :=
+  match GraphQL.Protocol.Http.responseFor accept { code := 200 } negotiationEnvelope with
+  | .error error =>
+    .error s!"{label}: responseFor returned {repr error}, expected a response with \
+      Content-Type application/json"
+  | .ok sent =>
+    match responseContentType? sent with
+    | none => .error s!"{label}: the response carries no Content-Type, expected application/json"
+    | some value =>
+      if value == "application/json" then .ok ()
+      else .error s!"{label}: Content-Type was {value}, expected application/json"
+
 /-- Actor: a server-adapter consumer constructing a GraphQL HTTP response for an incoming
 request's `Accept` preference. Boundary: `GraphQL.Protocol.Http.negotiateResponseMediaType` and
 `GraphQL.Protocol.Http.responseFor`. Outcome: the empty field takes the package preference, exact
@@ -406,6 +421,9 @@ private def checkAcceptNegotiation : Except String Unit := do
         "application/graphql-response+json;q=0.1, */*;q=0.9", some .legacyJson)
     , ("exact quality zero excludes despite a wildcard",
         "application/graphql-response+json;q=0, */*;q=1", some .legacyJson)
+    , ("empty fraction zero quality beside a wildcard",
+        "application/graphql-response+json;q=0., */*;q=1", some .legacyJson)
+    , ("empty fraction unit quality", "application/json;q=1.", some .legacyJson)
     , ("unsupported media type", "image/png", none) ]
   let failures := cases.foldl
     (fun failures (label, accept, expected) =>
@@ -413,6 +431,17 @@ private def checkAcceptNegotiation : Except String Unit := do
       | .ok () => failures
       | .error message => failures.push message)
     (#[] : Array String)
+  let responseChecks : List (String × String) :=
+    [ ("empty fraction zero quality beside a wildcard",
+        "application/graphql-response+json;q=0., */*;q=1")
+    , ("empty fraction unit quality", "application/json;q=1.") ]
+  let responseFailures := responseChecks.foldl
+    (fun failures (label, accept) =>
+      match checkLegacyJsonResponse label accept with
+      | .ok () => failures
+      | .error message => failures.push message)
+    (#[] : Array String)
+  let failures := failures ++ responseFailures
   if failures.isEmpty then .ok ()
   else .error (String.intercalate "; " failures.toList)
 

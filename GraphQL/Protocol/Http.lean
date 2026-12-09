@@ -236,7 +236,7 @@ private def parseQuality? (text : String) : Option Nat :=
     else if whole == "1" then some 1000
     else none
   | [whole, fraction] =>
-    if fraction.isEmpty || fraction.length > 3
+    if fraction.length > 3
         || !fraction.toList.all (fun char => '0' ≤ char && char ≤ '9') then
       none
     else
