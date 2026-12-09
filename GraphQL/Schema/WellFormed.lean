@@ -21,6 +21,13 @@ variable reference anywhere, including inside list elements and object fields. A
 directive's arguments are executable values rather than schema defaults, so they are not
 checked here.
 
+A circular input-object reference is refused only when every edge of the cycle is a required
+singular reference: an input field whose type is outer non-null, contains no list wrapper
+anywhere, and has no default value. A nullable reference, a list-wrapped reference even when its
+outer type is non-null such as `[T!]!`, and a non-null reference with a default value all break
+the cycle, because such a field can be omitted or given an empty list, so a finite value remains
+constructible.
+
 The checks are pure and total, and they depend only on the schema model.
 -/
 
@@ -66,6 +73,9 @@ inductive SchemaError where
   /-- An input value's default references a variable, but a schema default must be
   constant. -/
   | nonConstantDefault (name : String)
+  /-- Input objects reference each other only through required singular fields, so no finite
+  value can be provided for them. The names trace the cycle from its first object back to it. -/
+  | requiredInputCycle (names : List String)
 deriving Repr, BEq
 
 /-- The root operation type name a schema supplies for `operation`, if it supplies one. -/
@@ -258,13 +268,93 @@ def Schema.defaultValueErrors (schema : Schema) : List SchemaError :=
 def Schema.defaultValuesWellFormed (schema : Schema) : Bool :=
   schema.defaultValueErrors.isEmpty
 
-/-- Every error of a schema, in a deterministic order: the operation-root errors, then the
-type-reference errors, then the constant-default errors. -/
-def Schema.errors (schema : Schema) : List SchemaError :=
-  schema.rootErrors ++ schema.typeReferenceErrors ++ schema.defaultValueErrors
+/-- Whether `name` is the declared name of an input-object type. -/
+private def namesInputObject (schema : Schema) (name : String) : Bool :=
+  match schema.findType name with
+  | some (.inputObject _) => true
+  | _ => false
 
-/-- Whether the schema's operation roots, type references, and constant defaults are well
-formed. -/
+/-- The required singular input-object references of `name`, in field order: each input field
+whose type is outer non-null, contains no list wrapper anywhere, has no default value, and names
+a declared input-object type. Other definitions, and fields that are nullable, list-wrapped,
+defaulted, or name an undeclared or non-input-object type, contribute no reference. An
+unresolved target is therefore not a graph node: it neither consumes fuel nor masks a cycle
+among the declared input objects. -/
+private def requiredInputReferences (schema : Schema) (name : String) : List String :=
+  match schema.findType name with
+  | some (.inputObject definition) =>
+    definition.inputFields.filterMap fun field =>
+      if field.defaultValue.isSome then
+        none
+      else
+        match field.typeRef with
+        | .nonNull (.named target) =>
+          if namesInputObject schema target then
+            some target
+          else
+            none
+        | _ => none
+  | _ => []
+
+/-- A required singular reference cycle found from `start`: the names along a path that leaves
+`start` and returns to it. The search expands queued paths in field order over declared
+input-object names only, and never places a name twice on one path or on the queue, so each
+declared input-object name is expanded at most once; `fuel` bounds the number of expansions. A
+return to `start` is detected before a name on the current path is excluded, because that return
+closes the cycle rather than repeating a name. -/
+private def searchCycleFrom (schema : Schema) (start : String) :
+    Nat → List (List String) → List String → Option (List String)
+  | 0, _, _ => none
+  | _, [], _ => none
+  | fuel + 1, path :: rest, visited =>
+    match path.getLast? with
+    | none => searchCycleFrom schema start fuel rest visited
+    | some node =>
+      let targets := requiredInputReferences schema node
+      if targets.contains start then
+        some (path ++ [start])
+      else
+        let fresh := (targets.filter fun target =>
+          !visited.contains target && !path.contains target).eraseDups
+        searchCycleFrom schema start fuel (rest ++ fresh.map fun target => path ++ [target])
+          (visited ++ fresh)
+
+/-- The input-object names a schema declares, in declaration order. -/
+private def inputObjectNames (schema : Schema) : List String :=
+  schema.types.filterMap fun definition =>
+    match definition with
+    | .inputObject definition => some definition.name
+    | _ => none
+
+/-- The first required singular reference cycle among a schema's input objects, searched from
+each input object in declaration order. The search enqueues only declared input-object names and
+expands each of them at most once, so `schema.types.length + 1` expansions suffice. The reported
+names start and end at the first input object in declaration order that lies on a cycle. -/
+private def inputCycle? (schema : Schema) : Option (List String) :=
+  (inputObjectNames schema).findSome? fun start =>
+    searchCycleFrom schema start (schema.types.length + 1) [[start]] [start]
+
+/-- The input-cycle errors of a schema: a single error naming the first required singular
+input-object cycle, when the schema has one. A schema with no such cycle is accepted, however
+much its input objects refer to each other. -/
+def Schema.inputCycleErrors (schema : Schema) : List SchemaError :=
+  match inputCycle? schema with
+  | some names => [.requiredInputCycle names]
+  | none => []
+
+/-- Whether the schema's input objects form no required singular reference cycle, so every
+circular reference can be given a finite value. -/
+def Schema.inputCyclesWellFormed (schema : Schema) : Bool :=
+  schema.inputCycleErrors.isEmpty
+
+/-- Every error of a schema, in a deterministic order: the operation-root errors, then the
+type-reference errors, then the constant-default errors, then the input-cycle error. -/
+def Schema.errors (schema : Schema) : List SchemaError :=
+  schema.rootErrors ++ schema.typeReferenceErrors ++ schema.defaultValueErrors ++
+    schema.inputCycleErrors
+
+/-- Whether the schema's operation roots, type references, constant defaults, and input cycles
+are well formed. -/
 def Schema.wellFormed (schema : Schema) : Bool :=
   schema.errors.isEmpty
 

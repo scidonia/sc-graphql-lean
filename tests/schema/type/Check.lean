@@ -26,8 +26,10 @@ unknown or wrong-kind references are refused through list and non-null wrappers 
 observes that a schema default must be constant: a variable is refused at the top level and
 inside list and object values in object and interface field arguments, input-object fields, and
 directive-definition arguments, while constant defaults are accepted and an applied directive's
-arguments are not treated as schema defaults. It is pure and deterministic; no clock or network
-is involved.
+arguments are not treated as schema defaults. Finally, it observes that an input-object cycle is
+refused only when every edge is a required singular reference — outer non-null, free of list
+wrappers, and without a default value — while a nullable, list-wrapped, or defaulted recursive
+edge is accepted. It is pure and deterministic; no clock or network is involved.
 -/
 
 open GraphQL.Schema
@@ -821,6 +823,161 @@ private def checkConstantDefaults : List (String × Except String Unit) :=
   , ("a schema reports reference errors before constant-default errors", referenceAndDefaultErrors)
   ]
 
+private def inputCycleSchema (inputs : List InputObjectTypeDefinition) : Schema :=
+  { queryRoot := some "Query"
+    types := [.object queryType, .scalar referenceInt] ++
+      inputs.map fun definition => .inputObject definition }
+
+private def requiredFirstInput : InputObjectTypeDefinition :=
+  { name := "First"
+    inputFields := [{ name := "second", typeRef := .nonNull (.named "Second") }] }
+
+private def requiredSecondInput : InputObjectTypeDefinition :=
+  { name := "Second"
+    inputFields := [{ name := "first", typeRef := .nonNull (.named "First") }] }
+
+private def defaultedSecondInput : InputObjectTypeDefinition :=
+  { name := "Second"
+    inputFields :=
+      [{ name := "first"
+         typeRef := .nonNull (.named "First")
+         defaultValue := some (.object []) }] }
+
+private def requiredSelfInput : InputObjectTypeDefinition :=
+  { name := "Example"
+    inputFields := [{ name := "self", typeRef := .nonNull (.named "Example") }] }
+
+private def nullableSelfInput : InputObjectTypeDefinition :=
+  { name := "Example"
+    inputFields := [{ name := "self", typeRef := .named "Example" }] }
+
+private def listSelfInput : InputObjectTypeDefinition :=
+  { name := "Example"
+    inputFields :=
+      [{ name := "self", typeRef := .nonNull (.list (.nonNull (.named "Example"))) }] }
+
+private def defaultedSelfInput : InputObjectTypeDefinition :=
+  { name := "Example"
+    inputFields :=
+      [{ name := "self"
+         typeRef := .nonNull (.named "Example")
+         defaultValue := some (.object []) }] }
+
+private def scalarReferenceInput : InputObjectTypeDefinition :=
+  { name := "Example"
+    inputFields := [{ name := "count", typeRef := .nonNull (.named "Int") }] }
+
+private def outerInput : InputObjectTypeDefinition :=
+  { name := "Outer"
+    inputFields := [{ name := "first", typeRef := .nonNull (.named "First") }] }
+
+private def unknownRequiredNames : List String :=
+  ["UnknownOne", "UnknownTwo", "UnknownThree", "UnknownFour", "UnknownFive"]
+
+private def unknownRequiredInputs : List InputValueDefinition :=
+  unknownRequiredNames.map fun name =>
+    { name := "unknown" ++ name, typeRef := .nonNull (.named name) }
+
+private def paddedFirstInput : InputObjectTypeDefinition :=
+  { name := "First"
+    inputFields := unknownRequiredInputs ++
+      [{ name := "second", typeRef := .nonNull (.named "Second") }] }
+
+private def paddedSecondInput : InputObjectTypeDefinition :=
+  { name := "Second"
+    inputFields := unknownRequiredInputs ++
+      [{ name := "third", typeRef := .nonNull (.named "Third") }] }
+
+private def paddedThirdInput : InputObjectTypeDefinition :=
+  { name := "Third"
+    inputFields := unknownRequiredInputs ++
+      [{ name := "first", typeRef := .nonNull (.named "First") }] }
+
+private def paddedThreeNodeSchema : Schema :=
+  inputCycleSchema [paddedFirstInput, paddedSecondInput, paddedThirdInput]
+
+private def paddedRequiredCycle : Except String Unit :=
+  let schema := paddedThreeNodeSchema
+  if schema.inputCycleErrors == [.requiredInputCycle ["First", "Second", "Third", "First"]] &&
+      !schema.inputCyclesWellFormed then
+    .ok ()
+  else
+    .error s!"the input-cycle errors are {repr schema.inputCycleErrors} and input-cycle \
+      well-formedness is {repr schema.inputCyclesWellFormed}, expected the three-object cycle \
+      ahead of five unrelated unknown required references per node"
+
+private def paddedCyclePreservesUnknownErrors : Except String Unit :=
+  let unknownErrors : List SchemaError := unknownRequiredNames.map SchemaError.unknownType
+  let expected :=
+    unknownErrors ++ unknownErrors ++ unknownErrors ++
+      [.requiredInputCycle ["First", "Second", "Third", "First"]]
+  expectErrors paddedThreeNodeSchema expected
+
+private def requiredTwoNodeCycle : Except String Unit :=
+  expectErrors (inputCycleSchema [requiredFirstInput, requiredSecondInput])
+    [.requiredInputCycle ["First", "Second", "First"]]
+
+private def requiredSelfCycle : Except String Unit :=
+  expectErrors (inputCycleSchema [requiredSelfInput])
+    [.requiredInputCycle ["Example", "Example"]]
+
+private def nullableRecursionAccepted : Except String Unit :=
+  expectErrors (inputCycleSchema [nullableSelfInput]) []
+
+private def listRecursionAccepted : Except String Unit :=
+  expectErrors (inputCycleSchema [listSelfInput]) []
+
+private def defaultedNonNullRecursionAccepted : Except String Unit :=
+  expectErrors (inputCycleSchema [defaultedSelfInput]) []
+
+private def defaultedEdgeBreaksCycle : Except String Unit :=
+  expectErrors (inputCycleSchema [requiredFirstInput, defaultedSecondInput]) []
+
+private def requiredScalarReferenceAccepted : Except String Unit :=
+  expectErrors (inputCycleSchema [scalarReferenceInput]) []
+
+private def cycleAfterNonCyclicInput : Except String Unit :=
+  expectErrors (inputCycleSchema [outerInput, requiredFirstInput, requiredSecondInput])
+    [.requiredInputCycle ["First", "Second", "First"]]
+
+private def inputCycleHelperReportsCycle : Except String Unit :=
+  let schema := inputCycleSchema [requiredFirstInput, requiredSecondInput]
+  if schema.inputCycleErrors == [.requiredInputCycle ["First", "Second", "First"]] &&
+      !schema.inputCyclesWellFormed then
+    .ok ()
+  else
+    .error s!"the input-cycle errors are {repr schema.inputCycleErrors} and input-cycle \
+      well-formedness is {repr schema.inputCyclesWellFormed}, expected one two-object cycle"
+
+private def inputCycleErrorAfterRootError : Except String Unit :=
+  let schema : Schema :=
+    { types := [.inputObject requiredFirstInput, .inputObject requiredSecondInput] }
+  if schema.errors == [.missingQueryRoot, .requiredInputCycle ["First", "Second", "First"]] &&
+      !schema.wellFormed then
+    .ok ()
+  else
+    .error s!"the schema reports errors {repr schema.errors} and well-formedness \
+      {repr schema.wellFormed}, expected a missing query root followed by the required cycle"
+
+private def checkInputCycles : List (String × Except String Unit) :=
+  [ ("a required singular cycle between two input objects is refused", requiredTwoNodeCycle)
+  , ("a required singular self-cycle is refused", requiredSelfCycle)
+  , ("a nullable recursive edge is accepted", nullableRecursionAccepted)
+  , ("a non-null list recursive edge is accepted", listRecursionAccepted)
+  , ("a non-null recursive edge with a constant default is accepted",
+      defaultedNonNullRecursionAccepted)
+  , ("a defaulted non-null edge breaks a two-object cycle", defaultedEdgeBreaksCycle)
+  , ("a required singular reference to a non-input type is accepted",
+      requiredScalarReferenceAccepted)
+  , ("a cycle not involving the first input object is still found", cycleAfterNonCyclicInput)
+  , ("the input-cycle check alone reports the forbidden cycle", inputCycleHelperReportsCycle)
+  , ("the combined errors report the input cycle after the root errors",
+      inputCycleErrorAfterRootError)
+  , ("unknown required references do not hide a three-object cycle", paddedRequiredCycle)
+  , ("the combined errors retain the unknown references and the cycle",
+      paddedCyclePreservesUnknownErrors)
+  ]
+
 def main : IO Unit := do
   let checks : List (String × List (String × Except String Unit)) :=
     [ ("A schema retrieves each declared type definition intact", checkLookup)
@@ -830,6 +987,7 @@ def main : IO Unit := do
     , ("Well-formedness resolves every type reference and enforces its position",
         checkTypeReferences)
     , ("Well-formedness refuses a variable anywhere in a schema default", checkConstantDefaults)
+    , ("Well-formedness refuses only a required singular input-object cycle", checkInputCycles)
     ]
   let mut failures := 0
   for (scenario, observations) in checks do
