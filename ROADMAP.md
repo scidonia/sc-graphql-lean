@@ -1,7 +1,9 @@
 # A GraphQL client for Lean — feasibility, layering, and where the loops live
 
-Status: investigation. No code yet. This note records what the library has to contain, what it
-can borrow, what it must not own, and the order in which the risky parts should be proved.
+Status: early implementation. The response and pagination layers are landed; the language,
+schema, validation, HTTP mapping, and code generation layers are in progress, with the verified
+core in progress. This note records what the library has to contain, what it can borrow, what it
+must not own, and the order in which the risky parts should be proved.
 
 Revisions this note was measured against:
 
@@ -658,7 +660,7 @@ Then, in order:
 | L8 | Streaming: `graphql-transport-ws` state machine, subscription handle | L1, L4, WebSocket transport |
 | L9 | Incremental delivery merge and multipart reader | L4, streaming transport |
 
-L1–L6 are the library. A protocol-specific client is a separate repository on top of it, not a
+L1–L7 are the library. A protocol-specific client is a separate repository on top of it, not a
 stage here. L8–L9 are optional.
 
 Deferred until there is demand: the second subscription driver, multiplexed queue policy,
