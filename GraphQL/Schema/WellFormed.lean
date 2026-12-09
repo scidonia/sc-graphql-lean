@@ -3,15 +3,30 @@ import GraphQL.Schema.Type
 /-!
 # `GraphQL.Schema.WellFormed`
 
-Well-formedness checks for a constructed schema. This module currently checks the schema's
-operation roots: a schema must supply a query root, each supplied root must name a declared
-object type, and the supplied roots must name distinct types. A mutation or subscription root
-may be absent.
+Well-formedness checks for a constructed schema. The module checks the schema's operation roots
+and every type reference. A schema must supply a query root, each supplied root must name a
+declared object type, and the supplied roots must name distinct types; a mutation or
+subscription root may be absent.
+
+A type reference is resolved after unwrapping every list and non-null wrapper. An input value —
+a field or directive-definition argument, or an input-object field — may name only a scalar,
+enum, or input-object type. A field return type may name only a scalar, object, interface,
+union, or enum type. An interface named by an `implements` clause must name an interface
+definition, and a union member must name an object definition. An undeclared name and a
+declared type of the wrong kind are both refused.
+
+A schema default must be a constant. Every default-bearing input value — a field argument, an
+input-object field, or a directive-definition argument — is refused when its default contains a
+variable reference anywhere, including inside list elements and object fields. An applied
+directive's arguments are executable values rather than schema defaults, so they are not
+checked here.
 
 The checks are pure and total, and they depend only on the schema model.
 -/
 
 namespace GraphQL.Schema
+
+open GraphQL.Language (TypeRef Value)
 
 /-- One of a schema's three operation roots. -/
 inductive RootOperation where
@@ -23,7 +38,20 @@ inductive RootOperation where
   | subscription
 deriving Repr, BEq
 
-/-- A reason a schema's operation roots are not well formed. -/
+/-- The position a schema type reference occupies, which fixes the kinds of definition it may
+name. -/
+inductive ReferencePosition where
+  /-- An input value: a field or directive-definition argument, or an input-object field. -/
+  | inputValue
+  /-- The return type of an object or interface field. -/
+  | fieldOutput
+  /-- An interface named by an object or interface type's `implements` clause. -/
+  | interfaceImplementation
+  /-- A member named by a union type definition. -/
+  | unionMember
+deriving Repr, BEq
+
+/-- A reason a schema is not well formed. -/
 inductive SchemaError where
   /-- The schema supplies no query root operation type. -/
   | missingQueryRoot
@@ -31,6 +59,13 @@ inductive SchemaError where
   | rootIsNotObject (operation : RootOperation) (name : String)
   /-- Two supplied roots name the same type. -/
   | rootsAreNotDistinct (operation : RootOperation) (other : RootOperation) (name : String)
+  /-- A type reference names a type the schema does not declare. -/
+  | unknownType (name : String)
+  /-- A type reference names a declared type whose kind its position does not accept. -/
+  | typeInWrongPosition (position : ReferencePosition) (name : String)
+  /-- An input value's default references a variable, but a schema default must be
+  constant. -/
+  | nonConstantDefault (name : String)
 deriving Repr, BEq
 
 /-- The root operation type name a schema supplies for `operation`, if it supplies one. -/
@@ -80,5 +115,157 @@ def Schema.rootErrors (schema : Schema) : List SchemaError :=
 /-- Whether the schema's operation roots are well formed. -/
 def Schema.rootsWellFormed (schema : Schema) : Bool :=
   schema.rootErrors.isEmpty
+
+/-- The named type a type reference ultimately names, after unwrapping every list and non-null
+wrapper. -/
+private def referenceName : TypeRef → String
+  | .named name => name
+  | .list element => referenceName element
+  | .nonNull inner => referenceName inner
+
+/-- Whether a definition may occupy a reference's position. -/
+private def acceptsPosition (position : ReferencePosition) (definition : TypeDefinition) : Bool :=
+  match position, definition with
+  | .inputValue, .scalar _ => true
+  | .inputValue, .enum _ => true
+  | .inputValue, .inputObject _ => true
+  | .fieldOutput, .scalar _ => true
+  | .fieldOutput, .object _ => true
+  | .fieldOutput, .interface _ => true
+  | .fieldOutput, .union _ => true
+  | .fieldOutput, .enum _ => true
+  | .interfaceImplementation, .interface _ => true
+  | .unionMember, .object _ => true
+  | _, _ => false
+
+/-- The error for `name` used in `position`, if any: an undeclared name, or a declared type of a
+kind the position does not accept. -/
+private def nameError
+    (schema : Schema) (position : ReferencePosition) (name : String) : Option SchemaError :=
+  match schema.findType name with
+  | none => some (.unknownType name)
+  | some definition =>
+    if acceptsPosition position definition then
+      none
+    else
+      some (.typeInWrongPosition position name)
+
+/-- The error for `reference` used in `position`, if any. -/
+private def referenceError
+    (schema : Schema) (position : ReferencePosition) (reference : TypeRef) : Option SchemaError :=
+  nameError schema position (referenceName reference)
+
+/-- The error for an input value's type reference, if any. -/
+private def inputValueErrors
+    (schema : Schema) (input : InputValueDefinition) : List SchemaError :=
+  match referenceError schema .inputValue input.typeRef with
+  | some error => [error]
+  | none => []
+
+/-- The errors of a field: its return type first, then its arguments in declaration order. -/
+private def fieldErrors (schema : Schema) (field : FieldDefinition) : List SchemaError :=
+  let outputErrors :=
+    match referenceError schema .fieldOutput field.typeRef with
+    | some error => [error]
+    | none => []
+  outputErrors ++ field.arguments.flatMap (inputValueErrors schema)
+
+/-- The errors of an `implements` clause, in declaration order. -/
+private def implementationErrors
+    (schema : Schema) (interfaces : List String) : List SchemaError :=
+  interfaces.filterMap (nameError schema .interfaceImplementation)
+
+/-- The type-reference errors of one type definition, in declaration order. -/
+private def typeDefinitionErrors
+    (schema : Schema) : TypeDefinition → List SchemaError
+  | .scalar _ => []
+  | .object objectDefinition =>
+    implementationErrors schema objectDefinition.interfaces ++
+      objectDefinition.fields.flatMap (fieldErrors schema)
+  | .interface interfaceDefinition =>
+    implementationErrors schema interfaceDefinition.interfaces ++
+      interfaceDefinition.fields.flatMap (fieldErrors schema)
+  | .union unionDefinition =>
+    unionDefinition.members.filterMap (nameError schema .unionMember)
+  | .enum _ => []
+  | .inputObject inputObjectDefinition =>
+    inputObjectDefinition.inputFields.flatMap (inputValueErrors schema)
+
+/-- The type-reference errors of one directive definition: its arguments in declaration
+order. -/
+private def directiveDefinitionErrors
+    (schema : Schema) (definition : DirectiveDefinition) : List SchemaError :=
+  definition.arguments.flatMap (inputValueErrors schema)
+
+/-- The type-reference errors of a schema, in declaration order: each type's `implements` clause
+and fields, each union's members, and each input object's fields, followed by each directive
+definition's arguments. A field's return type is reported before its arguments. -/
+def Schema.typeReferenceErrors (schema : Schema) : List SchemaError :=
+  schema.types.flatMap (typeDefinitionErrors schema) ++
+    schema.directiveDefinitions.flatMap (directiveDefinitionErrors schema)
+
+/-- Whether every type reference a schema declares resolves to a declared type of a kind its
+position accepts. -/
+def Schema.typeReferencesWellFormed (schema : Schema) : Bool :=
+  schema.typeReferenceErrors.isEmpty
+
+/-- Whether a value references a variable anywhere, including inside list elements and object
+fields. -/
+private def containsVariable : Value → Bool
+  | .variable _ => true
+  | .list values => anyVariable values
+  | .object fields => anyObjectFieldVariable fields
+  | _ => false
+where
+  anyVariable : List Value → Bool
+    | [] => false
+    | value :: rest => containsVariable value || anyVariable rest
+  anyObjectFieldVariable : List (String × Value) → Bool
+    | [] => false
+    | (_, value) :: rest => containsVariable value || anyObjectFieldVariable rest
+
+/-- The constant-default error of an input value definition, when its default references a
+variable. -/
+private def defaultError (input : InputValueDefinition) : List SchemaError :=
+  match input.defaultValue with
+  | some value => if containsVariable value then [.nonConstantDefault input.name] else []
+  | none => []
+
+/-- The constant-default errors of the input values `inputs`, in declaration order. -/
+private def inputValueDefaultErrors (inputs : List InputValueDefinition) : List SchemaError :=
+  inputs.flatMap defaultError
+
+/-- The constant-default errors of one type definition, in declaration order: an object's or
+interface's field arguments and an input object's fields. -/
+private def typeDefinitionDefaultErrors : TypeDefinition → List SchemaError
+  | .scalar _ => []
+  | .object definition =>
+    definition.fields.flatMap fun field => inputValueDefaultErrors field.arguments
+  | .interface definition =>
+    definition.fields.flatMap fun field => inputValueDefaultErrors field.arguments
+  | .union _ => []
+  | .enum _ => []
+  | .inputObject definition => inputValueDefaultErrors definition.inputFields
+
+/-- The constant-default errors of a schema, in declaration order: each type's field arguments
+and input-object fields, followed by each directive definition's arguments. -/
+def Schema.defaultValueErrors (schema : Schema) : List SchemaError :=
+  schema.types.flatMap typeDefinitionDefaultErrors ++
+    schema.directiveDefinitions.flatMap fun definition =>
+      inputValueDefaultErrors definition.arguments
+
+/-- Whether every schema default is constant. -/
+def Schema.defaultValuesWellFormed (schema : Schema) : Bool :=
+  schema.defaultValueErrors.isEmpty
+
+/-- Every error of a schema, in a deterministic order: the operation-root errors, then the
+type-reference errors, then the constant-default errors. -/
+def Schema.errors (schema : Schema) : List SchemaError :=
+  schema.rootErrors ++ schema.typeReferenceErrors ++ schema.defaultValueErrors
+
+/-- Whether the schema's operation roots, type references, and constant defaults are well
+formed. -/
+def Schema.wellFormed (schema : Schema) : Bool :=
+  schema.errors.isEmpty
 
 end GraphQL.Schema

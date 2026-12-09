@@ -9,18 +9,29 @@ Actor: a downstream Lean consumer that imports `GraphQL.Schema.Type` and
 
 Boundary: the public schema values and helpers — `Schema`, its type and directive definitions,
 `Schema.findType`, `Schema.findDirectiveDefinition`, `Schema.defaultRootOperationTypes`, and
-`Schema.rootErrors`/`Schema.rootsWellFormed`.
+`Schema.rootErrors`/`Schema.rootsWellFormed`, together with
+`Schema.typeReferenceErrors`/`Schema.typeReferencesWellFormed` and the combined
+`Schema.errors`/`Schema.wellFormed`.
 
 The check constructs one schema covering every schema category and observes that each definition
 is retrieved by name with its declared description, type reference, directive applications,
 default value, repeatability, and locations intact. It also observes that a schema preserves an
 explicit description and custom root names, that the default root-name policy infers and withholds
 its result under the specification's conditions, and that root validation requires a query root,
-permits absent mutation and subscription roots, and refuses non-object and repeated roots. It is
-pure and deterministic; no clock or network is involved.
+permits absent mutation and subscription roots, and refuses non-object and repeated roots. It
+then observes that well-formedness resolves every type reference and enforces its position: input
+values accept scalar, enum, and input-object types; field returns accept scalar, object,
+interface, union, and enum types; interfaces name interfaces; union members name objects; and
+unknown or wrong-kind references are refused through list and non-null wrappers alike. It also
+observes that a schema default must be constant: a variable is refused at the top level and
+inside list and object values in object and interface field arguments, input-object fields, and
+directive-definition arguments, while constant defaults are accepted and an applied directive's
+arguments are not treated as schema defaults. It is pure and deterministic; no clock or network
+is involved.
 -/
 
 open GraphQL.Schema
+open GraphQL.Language (Value)
 
 private def timestamp : ScalarTypeDefinition :=
   { name := "DateTime"
@@ -404,12 +415,421 @@ private def checkRoots : List (String × Except String Unit) :=
   , ("two roots naming the same type are refused", repeatedRoot)
   ]
 
+private def expectTypeReferenceErrors
+    (schema : Schema) (expected : List SchemaError) : Except String Unit :=
+  if schema.typeReferenceErrors == expected then .ok ()
+  else
+    .error s!"the type-reference errors are {repr schema.typeReferenceErrors}, \
+      expected {repr expected}"
+
+private def referenceInt : ScalarTypeDefinition := { name := "Int" }
+
+private def referenceID : ScalarTypeDefinition := { name := "ID" }
+
+private def referenceRole : EnumTypeDefinition :=
+  { name := "Role", values := [{ name := "ADMIN" }] }
+
+private def referenceNode : InterfaceTypeDefinition :=
+  { name := "Node", fields := [{ name := "id", typeRef := .nonNull (.named "ID") }] }
+
+private def referencePost : ObjectTypeDefinition :=
+  { name := "Post", fields := [{ name := "id", typeRef := .named "ID" }] }
+
+private def referenceUser : ObjectTypeDefinition :=
+  { name := "User"
+    interfaces := ["Node"]
+    fields :=
+      [ { name := "id", typeRef := .nonNull (.named "ID") }
+      , { name := "friends"
+          typeRef := .nonNull (.list (.nonNull (.named "User")))
+          arguments :=
+            [ { name := "first", typeRef := .named "Int" }
+            , { name := "role", typeRef := .named "Role" } ] }
+      , { name := "role", typeRef := .named "Role" }
+      , { name := "related", typeRef := .named "Node" }
+      , { name := "search", typeRef := .named "SearchResult" } ] }
+
+private def referenceSearchResult : UnionTypeDefinition :=
+  { name := "SearchResult", members := ["User", "Post"] }
+
+private def referenceFilter : InputObjectTypeDefinition :=
+  { name := "UserFilter"
+    inputFields :=
+      [ { name := "role", typeRef := .named "Role" }
+      , { name := "limit", typeRef := .named "Int" }
+      , { name := "nested", typeRef := .list (.nonNull (.named "UserFilter")) } ] }
+
+private def referenceAuth : DirectiveDefinition :=
+  { name := "auth"
+    arguments :=
+      [ { name := "filter", typeRef := .named "UserFilter" }
+      , { name := "roles", typeRef := .nonNull (.list (.nonNull (.named "Role"))) }
+      , { name := "weight", typeRef := .named "Int" } ] }
+
+private def referenceSchema : Schema :=
+  { queryRoot := some "User"
+    types :=
+      [ .scalar referenceInt
+      , .scalar referenceID
+      , .enum referenceRole
+      , .interface referenceNode
+      , .object referenceUser
+      , .object referencePost
+      , .union referenceSearchResult
+      , .inputObject referenceFilter ]
+    directiveDefinitions := [referenceAuth] }
+
+private def validTypeReferences : Except String Unit :=
+  if referenceSchema.wellFormed then .ok ()
+  else .error s!"the schema reports errors {repr referenceSchema.errors}, expected none"
+
+private def wrappedInputAndOutputAccepted : Except String Unit :=
+  let schema : Schema :=
+    { types :=
+        [ .scalar { name := "Int" }
+        , .inputObject { name := "Filter" }
+        , .inputObject { name := "In", inputFields := [{ name := "f", typeRef := .list (.nonNull (.named "Filter")) }] }
+        , .object { name := "Obj", fields := [{ name := "out", typeRef := .nonNull (.list (.nonNull (.named "Obj"))), arguments := [{ name := "a", typeRef := .nonNull (.list (.nonNull (.named "Int"))) }] }] } ] }
+  expectTypeReferenceErrors schema []
+
+private def unknownInputReference : Except String Unit :=
+  let schema : Schema :=
+    { types :=
+        [.inputObject { name := "In", inputFields := [{ name := "f", typeRef := .named "Missing" }] }] }
+  expectTypeReferenceErrors schema [.unknownType "Missing"]
+
+private def unknownOutputReference : Except String Unit :=
+  let schema : Schema :=
+    { types :=
+        [.object { name := "Obj", fields := [{ name := "f", typeRef := .list (.named "Missing") }] }] }
+  expectTypeReferenceErrors schema [.unknownType "Missing"]
+
+private def wrappedInputWrongKind : Except String Unit :=
+  let schema : Schema :=
+    { types :=
+        [ .object { name := "Obj" }
+        , .object { name := "Holder", fields := [{ name := "f", typeRef := .named "Obj", arguments := [{ name := "a", typeRef := .nonNull (.list (.nonNull (.named "Obj"))) }] }] } ] }
+  expectTypeReferenceErrors schema [.typeInWrongPosition .inputValue "Obj"]
+
+private def wrappedOutputWrongKind : Except String Unit :=
+  let schema : Schema :=
+    { types :=
+        [ .inputObject { name := "In" }
+        , .object { name := "Obj", fields := [{ name := "f", typeRef := .nonNull (.list (.nonNull (.named "In"))) }] } ] }
+  expectTypeReferenceErrors schema [.typeInWrongPosition .fieldOutput "In"]
+
+private def inputWrongKinds : Except String Unit :=
+  let schema : Schema :=
+    { types :=
+        [ .object { name := "Obj" }
+        , .interface { name := "Iface" }
+        , .union { name := "Union" }
+        , .object { name := "Holder", fields := [{ name := "f", typeRef := .named "Obj", arguments := [{ name := "object", typeRef := .named "Obj" }, { name := "interface", typeRef := .named "Iface" }, { name := "union", typeRef := .named "Union" }] }] } ] }
+  expectTypeReferenceErrors schema
+    [ .typeInWrongPosition .inputValue "Obj"
+    , .typeInWrongPosition .inputValue "Iface"
+    , .typeInWrongPosition .inputValue "Union" ]
+
+private def outputWrongKind : Except String Unit :=
+  let schema : Schema :=
+    { types :=
+        [ .inputObject { name := "In" }
+        , .object { name := "Obj", fields := [{ name := "f", typeRef := .named "In" }] } ] }
+  expectTypeReferenceErrors schema [.typeInWrongPosition .fieldOutput "In"]
+
+private def interfaceFieldReferences : Except String Unit :=
+  let schema : Schema :=
+    { types :=
+        [ .inputObject { name := "In" }
+        , .object { name := "Obj" }
+        , .interface { name := "Iface", fields := [{ name := "f", typeRef := .named "In", arguments := [{ name := "a", typeRef := .named "Obj" }] }] } ] }
+  expectTypeReferenceErrors schema
+    [ .typeInWrongPosition .fieldOutput "In"
+    , .typeInWrongPosition .inputValue "Obj" ]
+
+private def interfaceImplementationWrongKinds : Except String Unit :=
+  let schema : Schema :=
+    { types :=
+        [ .object { name := "Obj" }
+        , .interface { name := "Iface", interfaces := ["Obj", "Missing"] } ] }
+  expectTypeReferenceErrors schema
+    [ .typeInWrongPosition .interfaceImplementation "Obj"
+    , .unknownType "Missing" ]
+
+private def objectImplementingObject : Except String Unit :=
+  let schema : Schema :=
+    { types :=
+        [ .object { name := "Obj" }
+        , .object { name := "Holder", interfaces := ["Obj"] } ] }
+  expectTypeReferenceErrors schema
+    [.typeInWrongPosition .interfaceImplementation "Obj"]
+
+private def unionMemberWrongKinds : Except String Unit :=
+  let schema : Schema :=
+    { types :=
+        [ .interface { name := "Iface" }
+        , .scalar { name := "Int" }
+        , .union { name := "Results", members := ["Iface", "Int", "Missing"] } ] }
+  expectTypeReferenceErrors schema
+    [ .typeInWrongPosition .unionMember "Iface"
+    , .typeInWrongPosition .unionMember "Int"
+    , .unknownType "Missing" ]
+
+private def directiveArgumentWrongKind : Except String Unit :=
+  let schema : Schema :=
+    { types := [.object { name := "Obj" }]
+      directiveDefinitions :=
+        [{ name := "d", arguments := [{ name := "a", typeRef := .named "Obj" }] }] }
+  expectTypeReferenceErrors schema [.typeInWrongPosition .inputValue "Obj"]
+
+private def directiveArgumentUnknown : Except String Unit :=
+  let schema : Schema :=
+    { directiveDefinitions :=
+        [{ name := "d"
+           arguments := [{ name := "a", typeRef := .list (.named "Missing") }] }] }
+  expectTypeReferenceErrors schema [.unknownType "Missing"]
+
+private def rootsRemainChecked : Except String Unit :=
+  let schema : Schema := { queryRoot := some "Role", types := [.enum referenceRole] }
+  if schema.errors == [.rootIsNotObject .query "Role"] && !schema.wellFormed then .ok ()
+  else
+    .error s!"the schema reports errors {repr schema.errors} and well-formedness \
+      {repr schema.wellFormed}, expected only a non-object root and an ill-formed schema"
+
+private def errorsCombineRootsAndReferences : Except String Unit :=
+  let schema : Schema :=
+    { types :=
+        [.object { name := "Obj", fields := [{ name := "f", typeRef := .named "Missing" }] }] }
+  if schema.errors == [.missingQueryRoot, .unknownType "Missing"] && !schema.wellFormed then
+    .ok ()
+  else
+    .error s!"the schema reports errors {repr schema.errors}, \
+      expected a missing query root followed by the unknown reference"
+
+private def checkTypeReferences : List (String × Except String Unit) :=
+  [ ("a schema with valid references in every position is well formed", validTypeReferences)
+  , ("list and non-null wrappers preserve an input or output type's kind",
+      wrappedInputAndOutputAccepted)
+  , ("an unknown input reference is refused", unknownInputReference)
+  , ("an unknown output reference is refused", unknownOutputReference)
+  , ("a wrapped object reference in an input position is refused", wrappedInputWrongKind)
+  , ("a wrapped input-object reference in an output position is refused",
+      wrappedOutputWrongKind)
+  , ("input positions refuse object, interface, and union references", inputWrongKinds)
+  , ("an output position refuses an input-object reference", outputWrongKind)
+  , ("an interface's fields are validated like an object's", interfaceFieldReferences)
+  , ("interface implementations must name interfaces", interfaceImplementationWrongKinds)
+  , ("an object implementing another object is refused", objectImplementingObject)
+  , ("union members must name objects", unionMemberWrongKinds)
+  , ("a directive argument of the wrong kind is refused", directiveArgumentWrongKind)
+  , ("an unknown directive argument reference is refused", directiveArgumentUnknown)
+  , ("the combined checks still refuse a non-object operation root", rootsRemainChecked)
+  , ("the combined errors report roots before references", errorsCombineRootsAndReferences)
+  ]
+
+private def variableDefault : Value := .variable "token"
+
+private def listVariableDefault : Value := .list [.int "1", .variable "token"]
+
+private def objectVariableDefault : Value :=
+  .object [("enabled", .boolean true), ("token", .variable "token")]
+
+private def deeplyNestedVariableDefault : Value :=
+  .list [.object [("config", .object [("ids", .list [.int "1", .variable "token"])])]]
+
+private def fieldArgumentDefaultSchema (value : Value) : Schema :=
+  { queryRoot := some "Query"
+    types :=
+      [ .scalar { name := "Int" }
+      , .object
+          { name := "Query"
+            fields :=
+              [{ name := "search"
+                 typeRef := .named "Int"
+                 arguments :=
+                   [{ name := "token"
+                      typeRef := .named "Int"
+                      defaultValue := some value }] }] } ] }
+
+private def interfaceFieldArgumentDefaultSchema (value : Value) : Schema :=
+  { queryRoot := some "Query"
+    types :=
+      [ .scalar { name := "Int" }
+      , .object { name := "Query" }
+      , .interface
+          { name := "Node"
+            fields :=
+              [{ name := "lookup"
+                 typeRef := .named "Int"
+                 arguments :=
+                   [{ name := "token"
+                      typeRef := .named "Int"
+                      defaultValue := some value }] }] } ] }
+
+private def inputFieldDefaultSchema (value : Value) : Schema :=
+  { queryRoot := some "Query"
+    types :=
+      [ .scalar { name := "Int" }
+      , .object { name := "Query" }
+      , .inputObject
+          { name := "Filter"
+            inputFields :=
+              [{ name := "token"
+                 typeRef := .named "Int"
+                 defaultValue := some value }] } ] }
+
+private def directiveArgumentDefaultSchema (value : Value) : Schema :=
+  { queryRoot := some "Query"
+    types := [.scalar { name := "Int" }, .object { name := "Query" }]
+    directiveDefinitions :=
+      [{ name := "auth"
+         arguments :=
+           [{ name := "token"
+              typeRef := .named "Int"
+              defaultValue := some value }] }] }
+
+private def expectErrors (schema : Schema) (expected : List SchemaError) : Except String Unit :=
+  if schema.errors == expected then .ok ()
+  else
+    .error s!"the schema reports errors {repr schema.errors}, expected {repr expected}"
+
+private def validConstantDefaults : Except String Unit :=
+  let schema : Schema :=
+    { queryRoot := some "Query"
+      types :=
+        [ .scalar { name := "Int" }
+        , .enum { name := "Role", values := [{ name := "ADMIN" }] }
+        , .inputObject
+            { name := "Filter"
+              inputFields :=
+                [ { name := "role"
+                    typeRef := .named "Role"
+                    defaultValue := some (.enum "ADMIN") }
+                , { name := "tags"
+                    typeRef := .list (.named "Int")
+                    defaultValue := some (.list [.int "1", .int "2"]) }
+                , { name := "config"
+                    typeRef := .named "Int"
+                    defaultValue :=
+                      some (.object [("enabled", .boolean true), ("ids", .list [.int "3"])]) } ] }
+        , .interface
+            { name := "Node"
+              fields :=
+                [{ name := "lookup"
+                   typeRef := .named "Int"
+                   arguments :=
+                     [ { name := "first"
+                         typeRef := .named "Int"
+                         defaultValue := some (.int "5") }
+                     , { name := "tags"
+                         typeRef := .list (.named "Int")
+                         defaultValue := some (.list [.int "1", .int "2"]) }
+                     , { name := "config"
+                         typeRef := .named "Int"
+                         defaultValue :=
+                           some (.object [("enabled", .boolean true),
+                                          ("ids", .list [.int "3"])]) } ] }] }
+        , .object
+            { name := "Query"
+              fields :=
+                [{ name := "search"
+                   typeRef := .named "Int"
+                   arguments :=
+                     [ { name := "first"
+                         typeRef := .named "Int"
+                         defaultValue := some (.int "10") }
+                     , { name := "filter"
+                         typeRef := .named "Filter"
+                         defaultValue := some (.object [("role", .enum "ADMIN")]) } ] }] } ]
+      directiveDefinitions :=
+        [{ name := "auth"
+           arguments :=
+             [{ name := "requires"
+                typeRef := .list (.named "Role")
+                defaultValue := some (.list [.enum "ADMIN"]) }] }] }
+  if schema.wellFormed then .ok ()
+  else
+    .error s!"the schema with constant defaults reports errors {repr schema.errors}, expected none"
+
+private def appliedDirectiveVariableAccepted : Except String Unit :=
+  let schema : Schema :=
+    { queryRoot := some "Query"
+      types :=
+        [ .scalar { name := "Int" }
+        , .object
+            { name := "Query"
+              fields :=
+                [{ name := "flag"
+                   typeRef := .named "Int"
+                   directives :=
+                     [{ name := "include"
+                        arguments := [{ name := "if", value := .variable "enabled" }] }] }] } ] }
+  if schema.wellFormed then .ok ()
+  else
+    .error s!"a variable in an applied directive's arguments produced errors \
+      {repr schema.errors}, expected none"
+
+private def referenceAndDefaultErrors : Except String Unit :=
+  let schema : Schema :=
+    { queryRoot := some "Query"
+      types :=
+        [ .object { name := "Query" }
+        , .inputObject
+            { name := "Filter"
+              inputFields :=
+                [{ name := "token"
+                   typeRef := .named "Missing"
+                   defaultValue := some (.variable "token") }] } ] }
+  expectErrors schema [.unknownType "Missing", .nonConstantDefault "token"]
+
+private def checkConstantDefaults : List (String × Except String Unit) :=
+  [ ("constant defaults in every default-bearing definition are accepted", validConstantDefaults)
+  , ("a constant in an interface field argument's default is accepted",
+      expectErrors (interfaceFieldArgumentDefaultSchema (.int "10")) [])
+  , ("a top-level variable in a field argument's default is refused",
+      expectErrors (fieldArgumentDefaultSchema variableDefault) [.nonConstantDefault "token"])
+  , ("a variable inside a list in a field argument's default is refused",
+      expectErrors (fieldArgumentDefaultSchema listVariableDefault) [.nonConstantDefault "token"])
+  , ("a variable inside an object in a field argument's default is refused",
+      expectErrors (fieldArgumentDefaultSchema objectVariableDefault) [.nonConstantDefault "token"])
+  , ("a top-level variable in an interface field argument's default is refused",
+      expectErrors (interfaceFieldArgumentDefaultSchema variableDefault)
+        [.nonConstantDefault "token"])
+  , ("a variable inside a list in an interface field argument's default is refused",
+      expectErrors (interfaceFieldArgumentDefaultSchema listVariableDefault)
+        [.nonConstantDefault "token"])
+  , ("a variable inside an object in an interface field argument's default is refused",
+      expectErrors (interfaceFieldArgumentDefaultSchema objectVariableDefault)
+        [.nonConstantDefault "token"])
+  , ("a top-level variable in an input field's default is refused",
+      expectErrors (inputFieldDefaultSchema variableDefault) [.nonConstantDefault "token"])
+  , ("a variable inside a list in an input field's default is refused",
+      expectErrors (inputFieldDefaultSchema listVariableDefault) [.nonConstantDefault "token"])
+  , ("a variable inside an object in an input field's default is refused",
+      expectErrors (inputFieldDefaultSchema objectVariableDefault) [.nonConstantDefault "token"])
+  , ("a top-level variable in a directive argument's default is refused",
+      expectErrors (directiveArgumentDefaultSchema variableDefault) [.nonConstantDefault "token"])
+  , ("a variable inside a list in a directive argument's default is refused",
+      expectErrors (directiveArgumentDefaultSchema listVariableDefault) [.nonConstantDefault "token"])
+  , ("a variable inside an object in a directive argument's default is refused",
+      expectErrors (directiveArgumentDefaultSchema objectVariableDefault) [.nonConstantDefault "token"])
+  , ("a variable deeply nested in a directive argument's default is refused",
+      expectErrors (directiveArgumentDefaultSchema deeplyNestedVariableDefault)
+        [.nonConstantDefault "token"])
+  , ("a variable in an applied directive's argument is not a schema default",
+      appliedDirectiveVariableAccepted)
+  , ("a schema reports reference errors before constant-default errors", referenceAndDefaultErrors)
+  ]
+
 def main : IO Unit := do
   let checks : List (String × List (String × Except String Unit)) :=
     [ ("A schema retrieves each declared type definition intact", checkLookup)
     , ("Retrieved definitions retain their declared data", checkRetainedData)
     , ("An undeclared name retrieves nothing", checkAbsent)
     , ("A schema's description, roots, and root validation follow the specification", checkRoots)
+    , ("Well-formedness resolves every type reference and enforces its position",
+        checkTypeReferences)
+    , ("Well-formedness refuses a variable anywhere in a schema default", checkConstantDefaults)
     ]
   let mut failures := 0
   for (scenario, observations) in checks do
