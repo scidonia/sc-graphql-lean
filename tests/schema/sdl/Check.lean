@@ -1041,6 +1041,35 @@ private def checkRoundTrip (source : String) : Except String Unit := do
   expectBEq "the schema reparsed from its printed text" reparsed schema
   expectEq "the printed form of the reparsed schema" (SDL.print reparsed) printed
 
+/-- The consumer parses source that attaches two ordered applications to a directive definition
+and declares all twenty locations, prints the schema, reparses exactly the returned text, and
+observes the same model and a printed form that is a fixed point. -/
+private def checkDirectiveDefinitionRoundTrip : Except String Unit := do
+  let source : String :=
+    "directive @tag(code: String!) repeatable on DIRECTIVE_DEFINITION\n" ++
+    "directive @allLocations\n" ++
+    "  @tag(code: \"first\")\n" ++
+    "  @tag(code: \"second\")\n" ++
+    "  repeatable on QUERY | MUTATION | SUBSCRIPTION | FIELD | FRAGMENT_DEFINITION | " ++
+    "FRAGMENT_SPREAD | INLINE_FRAGMENT | VARIABLE_DEFINITION | SCHEMA | SCALAR | OBJECT | " ++
+    "FIELD_DEFINITION | ARGUMENT_DEFINITION | INTERFACE | UNION | ENUM | ENUM_VALUE | " ++
+    "INPUT_OBJECT | INPUT_FIELD_DEFINITION | DIRECTIVE_DEFINITION"
+  let schema ← parseSource "a directive definition with applications and all twenty locations"
+    source
+  let allLocations ← requireDirectiveDefinition schema "allLocations"
+  expectBEq "the allLocations directive definition's applications" allLocations.directives
+    [ { name := "tag", arguments := [{ name := "code", value := .string "first" }] }
+    , { name := "tag", arguments := [{ name := "code", value := .string "second" }] } ]
+  expectEq "the allLocations directive definition's locations" allLocations.locations
+    [ .query, .mutation, .subscription, .field, .fragmentDefinition, .fragmentSpread
+    , .inlineFragment, .variableDefinition, .schema, .scalar, .object, .fieldDefinition
+    , .argumentDefinition, .interface, .union, .enum, .enumValue, .inputObject
+    , .inputFieldDefinition, .directiveDefinition ]
+  let printed := SDL.print schema
+  let reparsed ← parseSource "the text printed from the directive-definition source" printed
+  expectBEq "the schema reparsed from its printed text" reparsed schema
+  expectEq "the printed form of the reparsed schema" (SDL.print reparsed) printed
+
 def main : IO Unit := do
   let serviceNeutralSource ← IO.FS.readFile serviceNeutralFixturePath
   let checks : List (String × Except String Unit) :=
@@ -1132,6 +1161,8 @@ def main : IO Unit := do
         checkEmptyScalarExtensionNextTokenPosition)
     , ("C9-ROUNDTRIP — a parsed snapshot prints to a canonical fixed point",
         checkRoundTrip serviceNeutralSource)
+    , ("C9-DIRECTIVE-DEFINITION-ROUNDTRIP — a directive definition with applications prints to
+        a canonical fixed point", checkDirectiveDefinitionRoundTrip)
     ]
   let mut failures := 0
   for (label, result) in checks do
