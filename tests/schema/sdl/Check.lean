@@ -7,13 +7,102 @@ Actor: a downstream Lean consumer parsing SDL.
 
 Boundary: the public `GraphQL.Schema.SDL.parse`.
 
-The check gives `parse` the grammar-valid, non-empty source
-`schema { query: RootQuery mutation: RootMutation subscription: RootSubscription }` and observes
-that the returned model binds each declared root operation type name to its corresponding field.
-The parser is pure and deterministic; no clock, network, or file is involved.
+Each case supplies grammar-valid SDL to `parse` and observes the returned `Schema`: explicit and
+defaulted root operation types, every base type definition, descriptions, nested type
+references, default literals, attached directive applications, declared order, and built-in
+scalar references. The empty document is refused, because a document holds at least one
+definition, and the built-in scalar and directive definitions the source omits are absent from
+the returned model. The parser is pure and deterministic; no clock, network, or file is
+involved. Every case runs, and the process exits nonzero only after all of them have reported.
 -/
 
 open GraphQL.Schema
+open GraphQL.Language (Directive TypeRef Value)
+
+/-! ## Shared helpers -/
+
+/-- Parse a source and report the route's refusal as the case's failure. -/
+private def parseSource (what source : String) : Except String Schema :=
+  match SDL.parse source with
+  | .error error =>
+      .error s!"{what}: SDL.parse refused the source: {error.message} at \
+        line {error.position.line}, column {error.position.column}"
+  | .ok schema => .ok schema
+
+/-- Assert equality for a type with decidable equality. -/
+private def expectEq {α : Type} [DecidableEq α] [Repr α]
+    (what : String) (actual expected : α) : Except String Unit :=
+  if actual = expected then .ok ()
+  else .error s!"{what}: observed {repr actual}, expected {repr expected}"
+
+/-- Assert equality for a type with boolean equality. -/
+private def expectBEq {α : Type} [BEq α] [Repr α]
+    (what : String) (actual expected : α) : Except String Unit :=
+  if actual == expected then .ok ()
+  else .error s!"{what}: observed {repr actual}, expected {repr expected}"
+
+/-- Retrieve a declared type definition, failing when the name is absent. -/
+private def requireType (schema : Schema) (name : String) : Except String TypeDefinition :=
+  match schema.findType name with
+  | some definition => .ok definition
+  | none => .error s!"the parsed schema declares no type named {name}"
+
+/-- Retrieve a declared field definition, failing when the name is absent. -/
+private def findField (fields : List FieldDefinition) (name : String) :
+    Except String FieldDefinition :=
+  match fields.find? (fun field => field.name == name) with
+  | some field => .ok field
+  | none => .error s!"the definition declares no field named {name}"
+
+/-- Retrieve a declared input value definition, failing when the name is absent. -/
+private def findInputValue (values : List InputValueDefinition) (name : String) :
+    Except String InputValueDefinition :=
+  match values.find? (fun value => value.name == name) with
+  | some value => .ok value
+  | none => .error s!"the definition declares no input value named {name}"
+
+/-- Retrieve a declared enum value definition, failing when the name is absent. -/
+private def findEnumValue (values : List EnumValueDefinition) (name : String) :
+    Except String EnumValueDefinition :=
+  match values.find? (fun value => value.name == name) with
+  | some value => .ok value
+  | none => .error s!"the enum declares no value named {name}"
+
+/-- Retrieve a declared directive definition, failing when the name is absent. -/
+private def requireDirectiveDefinition (schema : Schema) (name : String) :
+    Except String DirectiveDefinition :=
+  match schema.findDirectiveDefinition name with
+  | some definition => .ok definition
+  | none => .error s!"the parsed schema declares no directive definition named {name}"
+
+/-- Assert that a type definition is present. -/
+private def expectPresent (schema : Schema) (name : String) : Except String Unit :=
+  match schema.findType name with
+  | some _ => .ok ()
+  | none => .error s!"the parsed schema does not declare the source type {name}"
+
+/-- Assert that no type definition is declared under a built-in name. -/
+private def expectTypeAbsent (schema : Schema) (name : String) : Except String Unit :=
+  match schema.findType name with
+  | none => .ok ()
+  | some definition =>
+      .error s!"the parsed schema declares {repr definition}, but the source declares no {name}"
+
+/-- Assert that no directive definition is declared under a built-in name. -/
+private def expectDirectiveDefinitionAbsent (schema : Schema) (name : String) :
+    Except String Unit :=
+  match schema.findDirectiveDefinition name with
+  | none => .ok ()
+  | some definition =>
+      .error s!"the parsed schema declares the directive definition {repr definition}, \
+        but the source declares no {name}"
+
+/-- Assert that a declaration carries the source description. -/
+private def expectDescription (what : String) (actual : Option String) (expected : String) :
+    Except String Unit :=
+  expectEq what actual (some expected)
+
+/-! ## Roots -/
 
 /-- The grammar-valid schema definition naming every root operation type. -/
 private def explicitRootSource : String :=
@@ -31,11 +120,359 @@ private def checkExplicitRoots : Except String Unit :=
       if actual == expected then .ok ()
       else .error s!"the parsed schema binds the roots to {repr actual}, expected {repr expected}"
 
+/-- The consumer parses the empty source and observes a refusal. -/
+private def checkEmptyDocument : Except String Unit :=
+  match SDL.parse "" with
+  | .error _ => .ok ()
+  | .ok _ => .error "SDL.parse accepted the empty document, expected a ParseError"
+
+/-- The consumer parses source with no schema definition and observes the inferred roots. -/
+private def checkDefaultRoots : Except String Unit := do
+  let schema ← parseSource "a document with no schema definition"
+    "type Query { read: String } type Mutation { write: String } type Subscription { events: String }"
+  let actual := (schema.queryRoot, schema.mutationRoot, schema.subscriptionRoot)
+  expectBEq "the roots inferred from the object definitions" actual
+    (some "Query", some "Mutation", some "Subscription")
+
+/-! ## Base definitions -/
+
+/-- The consumer parses a scalar definition and observes the scalar type. -/
+private def checkScalar : Except String Unit := do
+  let schema ← parseSource "a scalar definition" "scalar DateTime"
+  let definition ← requireType schema "DateTime"
+  match definition with
+  | .scalar scalar => do
+      expectEq "the scalar's name" scalar.name "DateTime"
+      expectEq "the declared type count" schema.types.length 1
+  | other => .error s!"the DateTime type is {repr other}, expected a scalar type definition"
+
+/-- The consumer parses an object definition and observes its interfaces and field. -/
+private def checkObject : Except String Unit := do
+  let schema ← parseSource "an object definition"
+    "type User implements & Node { id: Identifier }"
+  let definition ← requireType schema "User"
+  match definition with
+  | .object user => do
+      expectEq "the implemented interface names" user.interfaces ["Node"]
+      let field ← findField user.fields "id"
+      expectEq "the id field's type reference" field.typeRef (.named "Identifier")
+  | other => .error s!"the User type is {repr other}, expected an object type definition"
+
+/-- The consumer parses an interface definition and observes its field. -/
+private def checkInterface : Except String Unit := do
+  let schema ← parseSource "an interface definition" "interface Node { id: Identifier }"
+  let definition ← requireType schema "Node"
+  match definition with
+  | .interface node => do
+      let field ← findField node.fields "id"
+      expectEq "the id field's type reference" field.typeRef (.named "Identifier")
+  | other => .error s!"the Node type is {repr other}, expected an interface type definition"
+
+/-- The consumer parses a union definition and observes its members. -/
+private def checkUnion : Except String Unit := do
+  let schema ← parseSource "a union definition" "union SearchResult = | User | Photo"
+  let definition ← requireType schema "SearchResult"
+  match definition with
+  | .union union =>
+      expectEq "the union's member names" union.members ["User", "Photo"]
+  | other => .error s!"the SearchResult type is {repr other}, expected a union type definition"
+
+/-- The consumer parses an enum definition and observes its values. -/
+private def checkEnum : Except String Unit := do
+  let schema ← parseSource "an enum definition" "enum Color { RED GREEN }"
+  let definition ← requireType schema "Color"
+  match definition with
+  | .enum color =>
+      expectEq "the enum's value names" (color.values.map (fun value => value.name))
+        ["RED", "GREEN"]
+  | other => .error s!"the Color type is {repr other}, expected an enum type definition"
+
+/-- The consumer parses an input-object definition and observes its input field. -/
+private def checkInput : Except String Unit := do
+  let schema ← parseSource "an input-object definition" "input Filter { term: SearchText }"
+  let definition ← requireType schema "Filter"
+  match definition with
+  | .inputObject filter => do
+      let field ← findInputValue filter.inputFields "term"
+      expectEq "the term input field's type reference" field.typeRef (.named "SearchText")
+  | other => .error s!"the Filter type is {repr other}, expected an input-object type definition"
+
+/-- The consumer parses a directive definition and observes all of its locations. -/
+private def checkDirectiveDefinition : Except String Unit := do
+  let schema ← parseSource "a directive definition"
+    "directive @allLocations on QUERY | MUTATION | SUBSCRIPTION | FIELD | FRAGMENT_DEFINITION | \
+     FRAGMENT_SPREAD | INLINE_FRAGMENT | VARIABLE_DEFINITION | SCHEMA | SCALAR | OBJECT | \
+     FIELD_DEFINITION | ARGUMENT_DEFINITION | INTERFACE | UNION | ENUM | ENUM_VALUE | \
+     INPUT_OBJECT | INPUT_FIELD_DEFINITION | DIRECTIVE_DEFINITION"
+  expectEq "the declared directive-definition count" schema.directiveDefinitions.length 1
+  let definition ← requireDirectiveDefinition schema "allLocations"
+  expectEq "the directive's name" definition.name "allLocations"
+  expectEq "the declared locations" definition.locations
+    [ .query, .mutation, .subscription, .field, .fragmentDefinition, .fragmentSpread
+    , .inlineFragment, .variableDefinition, .schema, .scalar, .object, .fieldDefinition
+    , .argumentDefinition, .interface, .union, .enum, .enumValue, .inputObject
+    , .inputFieldDefinition, .directiveDefinition ]
+
+/-! ## Preservation -/
+
+/-- The consumer parses described declarations and observes each description in its field. -/
+private def checkDescriptions : Except String Unit := do
+  let schema ← parseSource "descriptions on every declaration" "\"scalar docs\" scalar LocalScalar \"interface docs\" interface Node { id: Identifier } \"union docs\" union SearchResult = User | Photo \"schema docs\" schema { query: Root } \"root docs\" type Root { \"field docs\" lookup(\"argument docs\" limit: Int): Result } \"input docs\" input Params { \"input field docs\" token: Text } \"enum docs\" enum Mode { \"enum value docs\" QUICK } \"directive docs\" directive @mark(\"directive argument docs\" label: String) on FIELD_DEFINITION"
+  expectDescription "the schema's description" schema.description "schema docs"
+  let scalarDefinition ← requireType schema "LocalScalar"
+  match scalarDefinition with
+  | .scalar scalar =>
+      expectDescription "the LocalScalar scalar's description" scalar.description "scalar docs"
+  | other => .error s!"LocalScalar is {repr other}, expected a scalar type definition"
+  let interfaceDefinition ← requireType schema "Node"
+  match interfaceDefinition with
+  | .interface node =>
+      expectDescription "the Node interface's description" node.description "interface docs"
+  | other => .error s!"Node is {repr other}, expected an interface type definition"
+  let unionDefinition ← requireType schema "SearchResult"
+  match unionDefinition with
+  | .union union =>
+      expectDescription "the SearchResult union's description" union.description "union docs"
+  | other => .error s!"SearchResult is {repr other}, expected a union type definition"
+  let rootDefinition ← requireType schema "Root"
+  match rootDefinition with
+  | .object root => do
+      expectDescription "the Root type's description" root.description "root docs"
+      let field ← findField root.fields "lookup"
+      expectDescription "the lookup field's description" field.description "field docs"
+      let argument ← findInputValue field.arguments "limit"
+      expectDescription "the limit argument's description" argument.description "argument docs"
+  | other => .error s!"Root is {repr other}, expected an object type definition"
+  let paramsDefinition ← requireType schema "Params"
+  match paramsDefinition with
+  | .inputObject params => do
+      expectDescription "the Params type's description" params.description "input docs"
+      let field ← findInputValue params.inputFields "token"
+      expectDescription "the token input field's description" field.description "input field docs"
+  | other => .error s!"Params is {repr other}, expected an input-object type definition"
+  let modeDefinition ← requireType schema "Mode"
+  match modeDefinition with
+  | .enum mode => do
+      expectDescription "the Mode type's description" mode.description "enum docs"
+      let value ← findEnumValue mode.values "QUICK"
+      expectDescription "the QUICK enum value's description" value.description "enum value docs"
+  | other => .error s!"Mode is {repr other}, expected an enum type definition"
+  let mark ← requireDirectiveDefinition schema "mark"
+  expectDescription "the mark directive's description" mark.description "directive docs"
+  let label ← findInputValue mark.arguments "label"
+  expectDescription "the label argument's description" label.description "directive argument docs"
+
+/-- The consumer parses nested type references and observes each wrapper. -/
+private def checkTypeRefs : Except String Unit := do
+  let schema ← parseSource "nested type references"
+    "type Lookup { hits(filter: [Key!]!): [Record!]! } input Criteria { key: Key! }"
+  let lookupDefinition ← requireType schema "Lookup"
+  match lookupDefinition with
+  | .object lookup => do
+      let hits ← findField lookup.fields "hits"
+      expectEq "the hits field's return type" hits.typeRef
+        (.nonNull (.list (.nonNull (.named "Record"))))
+      let filter ← findInputValue hits.arguments "filter"
+      expectEq "the filter argument's type" filter.typeRef
+        (.nonNull (.list (.nonNull (.named "Key"))))
+  | other => .error s!"Lookup is {repr other}, expected an object type definition"
+  let criteriaDefinition ← requireType schema "Criteria"
+  match criteriaDefinition with
+  | .inputObject criteria => do
+      let key ← findInputValue criteria.inputFields "key"
+      expectEq "the key input field's type" key.typeRef (.nonNull (.named "Key"))
+  | other => .error s!"Criteria is {repr other}, expected an input-object type definition"
+
+/-- The consumer parses defaults at each input-value site and observes each literal. -/
+private def checkDefaults : Except String Unit := do
+  let schema ← parseSource "default literals at each input-value site"
+    "directive @limit(count: Int = 5) on FIELD_DEFINITION input Options { enabled: Boolean = true } type Query { items(count: Int = 2): [Item!]! }"
+  let limit ← requireDirectiveDefinition schema "limit"
+  let count ← findInputValue limit.arguments "count"
+  expectBEq "the limit directive's count default" count.defaultValue (some (.int "5"))
+  let optionsDefinition ← requireType schema "Options"
+  match optionsDefinition with
+  | .inputObject options => do
+      let enabled ← findInputValue options.inputFields "enabled"
+      expectBEq "the enabled input field's default" enabled.defaultValue (some (.boolean true))
+  | other => .error s!"Options is {repr other}, expected an input-object type definition"
+  let queryDefinition ← requireType schema "Query"
+  match queryDefinition with
+  | .object query => do
+      let items ← findField query.fields "items"
+      let count ← findInputValue items.arguments "count"
+      expectBEq "the items field's count default" count.defaultValue (some (.int "2"))
+  | other => .error s!"Query is {repr other}, expected an object type definition"
+
+/-- The consumer parses a field application and observes it bound to that field. -/
+private def checkFieldDirective : Except String Unit := do
+  let schema ← parseSource "an ordinary directive application"
+    "type Query { item: Item @tag(code: \"from-field\") }"
+  let queryDefinition ← requireType schema "Query"
+  match queryDefinition with
+  | .object query => do
+      let item ← findField query.fields "item"
+      expectBEq "the item field's applications" item.directives
+        [{ name := "tag", arguments := [{ name := "code", value := .string "from-field" }] }]
+  | other => .error s!"Query is {repr other}, expected an object type definition"
+
+/-- The consumer parses applications on a directive definition and observes them in order. -/
+private def checkDirectiveDefinitionApplications : Except String Unit := do
+  let schema ← parseSource "applications attached to a directive definition"
+    "directive @guard @tag(code: \"first\") @tag(code: \"second\") repeatable on FIELD_DEFINITION"
+  let guard ← requireDirectiveDefinition schema "guard"
+  expectBEq "the guard directive definition's applications" guard.directives
+    [ { name := "tag", arguments := [{ name := "code", value := .string "first" }] }
+    , { name := "tag", arguments := [{ name := "code", value := .string "second" }] } ]
+
+/-- The consumer parses mixed definitions and observes the declared order of each list. -/
+private def checkOrder : Except String Unit := do
+  let schema ← parseSource "declared order in model lists" "scalar First scalar Second type Query { first(a: Int, b: Int): Int second: Int } input Options { first: Int second: Int } enum Rank { LOW HIGH } union Result = First | Second directive @alpha on OBJECT directive @beta on OBJECT"
+  expectEq "the type order" (schema.types.map (fun definition => definition.name))
+    ["First", "Second", "Query", "Options", "Rank", "Result"]
+  let queryDefinition ← requireType schema "Query"
+  match queryDefinition with
+  | .object query => do
+      expectEq "the field order" (query.fields.map (fun field => field.name))
+        ["first", "second"]
+      let first ← findField query.fields "first"
+      expectEq "the first field's argument order" (first.arguments.map (fun argument => argument.name))
+        ["a", "b"]
+  | other => .error s!"Query is {repr other}, expected an object type definition"
+  let optionsDefinition ← requireType schema "Options"
+  match optionsDefinition with
+  | .inputObject options =>
+      expectEq "the input-field order" (options.inputFields.map (fun field => field.name))
+        ["first", "second"]
+  | other => .error s!"Options is {repr other}, expected an input-object type definition"
+  let rankDefinition ← requireType schema "Rank"
+  match rankDefinition with
+  | .enum rank =>
+      expectEq "the enum value order" (rank.values.map (fun value => value.name)) ["LOW", "HIGH"]
+  | other => .error s!"Rank is {repr other}, expected an enum type definition"
+  let resultDefinition ← requireType schema "Result"
+  match resultDefinition with
+  | .union result =>
+      expectEq "the union member order" result.members ["First", "Second"]
+  | other => .error s!"Result is {repr other}, expected a union type definition"
+  expectEq "the directive-definition order"
+    (schema.directiveDefinitions.map (fun definition => definition.name)) ["alpha", "beta"]
+
+/-! ## Built-in scalars -/
+
+/-- The source that references every built-in scalar in output and input positions. -/
+private def builtinScalarSource : String :=
+  "scalar Local type Data { s: String i: Int f: Float b: Boolean id: ID } input Filter { s: String i: Int f: Float b: Boolean id: ID }"
+
+/-- The consumer parses built-in scalar references and observes each named reference. -/
+private def checkReferences : Except String Unit := do
+  let schema ← parseSource "built-in scalar references" builtinScalarSource
+  let dataDefinition ← requireType schema "Data"
+  match dataDefinition with
+  | .object data => do
+      let s ← findField data.fields "s"
+      expectEq "the Data.s field's type reference" s.typeRef (.named "String")
+      let i ← findField data.fields "i"
+      expectEq "the Data.i field's type reference" i.typeRef (.named "Int")
+      let f ← findField data.fields "f"
+      expectEq "the Data.f field's type reference" f.typeRef (.named "Float")
+      let b ← findField data.fields "b"
+      expectEq "the Data.b field's type reference" b.typeRef (.named "Boolean")
+      let id ← findField data.fields "id"
+      expectEq "the Data.id field's type reference" id.typeRef (.named "ID")
+  | other => .error s!"Data is {repr other}, expected an object type definition"
+  let filterDefinition ← requireType schema "Filter"
+  match filterDefinition with
+  | .inputObject filter => do
+      let s ← findInputValue filter.inputFields "s"
+      expectEq "the Filter.s input field's type reference" s.typeRef (.named "String")
+      let i ← findInputValue filter.inputFields "i"
+      expectEq "the Filter.i input field's type reference" i.typeRef (.named "Int")
+      let f ← findInputValue filter.inputFields "f"
+      expectEq "the Filter.f input field's type reference" f.typeRef (.named "Float")
+      let b ← findInputValue filter.inputFields "b"
+      expectEq "the Filter.b input field's type reference" b.typeRef (.named "Boolean")
+      let id ← findInputValue filter.inputFields "id"
+      expectEq "the Filter.id input field's type reference" id.typeRef (.named "ID")
+  | other => .error s!"Filter is {repr other}, expected an input-object type definition"
+
+/-- The consumer observes that the built-in scalar references add no type definitions. -/
+private def checkNoSyntheticTypes : Except String Unit := do
+  let schema ← parseSource "absence of undeclared built-in scalar definitions" builtinScalarSource
+  expectPresent schema "Local"
+  expectTypeAbsent schema "String"
+  expectTypeAbsent schema "Int"
+  expectTypeAbsent schema "Float"
+  expectTypeAbsent schema "Boolean"
+  expectTypeAbsent schema "ID"
+  expectEq "the declared type count" schema.types.length 3
+  expectPresent schema "Data"
+  expectPresent schema "Filter"
+
+/-! ## Built-in directives -/
+
+/-- The consumer parses a built-in directive application and observes it on the field. -/
+private def checkApplication : Except String Unit := do
+  let schema ← parseSource "a built-in directive application"
+    "type Query { deprecated: String @deprecated(reason: \"Use current\") }"
+  let queryDefinition ← requireType schema "Query"
+  match queryDefinition with
+  | .object query => do
+      let field ← findField query.fields "deprecated"
+      expectBEq "the deprecated field's applications" field.directives
+        [{ name := "deprecated"
+           arguments := [{ name := "reason", value := .string "Use current" }] }]
+  | other => .error s!"Query is {repr other}, expected an object type definition"
+
+/-- The consumer observes that omitted built-in directive definitions stay absent. -/
+private def checkNoSyntheticDirectiveDefinitions : Except String Unit := do
+  let schema ← parseSource "omitted built-in directive definitions"
+    "directive @local on FIELD_DEFINITION"
+  let definition ← requireDirectiveDefinition schema "local"
+  expectEq "the local directive's name" definition.name "local"
+  expectDirectiveDefinitionAbsent schema "deprecated"
+  expectDirectiveDefinitionAbsent schema "specifiedBy"
+  expectDirectiveDefinitionAbsent schema "oneOf"
+
 def main : IO Unit := do
-  IO.println "-- A downstream consumer parses explicit schema root operation types"
-  match checkExplicitRoots with
-  | .ok () => IO.println "ok   the parsed schema binds each declared root operation type"
-  | .error message =>
-      IO.println s!"FAIL the parsed schema binds each declared root operation type: {message}"
-      IO.Process.exit 1
-  IO.println "all schema SDL checks passed"
+  let checks : List (String × Except String Unit) :=
+    [ ("An explicit schema definition binds every declared root operation type name",
+        checkExplicitRoots)
+    , ("An empty document is refused", checkEmptyDocument)
+    , ("A document without a schema definition infers its roots from the object definitions",
+        checkDefaultRoots)
+    , ("A scalar definition parses into a scalar type", checkScalar)
+    , ("An object definition parses into an object type with its interfaces and field",
+        checkObject)
+    , ("An interface definition parses into an interface type with its field", checkInterface)
+    , ("A union definition parses into a union type with its members", checkUnion)
+    , ("An enum definition parses into an enum type with its values", checkEnum)
+    , ("An input-object definition parses into an input-object type with its input field",
+        checkInput)
+    , ("A directive definition parses with all twenty locations", checkDirectiveDefinition)
+    , ("Descriptions bind to their declarations", checkDescriptions)
+    , ("Nested type references preserve their wrappers", checkTypeRefs)
+    , ("Default literals bind at each input-value site", checkDefaults)
+    , ("A field-bound directive application is preserved", checkFieldDirective)
+    , ("Applications on a directive definition are preserved in order",
+        checkDirectiveDefinitionApplications)
+    , ("Declared order is preserved in every model list", checkOrder)
+    , ("Built-in scalar references remain usable in output and input positions",
+        checkReferences)
+    , ("Built-in scalar references add no type definitions", checkNoSyntheticTypes)
+    , ("A built-in directive application is preserved on its field", checkApplication)
+    , ("Omitted built-in directive definitions stay absent",
+        checkNoSyntheticDirectiveDefinitions)
+    ]
+  let mut failures := 0
+  for (label, result) in checks do
+    match result with
+    | .ok () => IO.println s!"ok   {label}"
+    | .error message =>
+        failures := failures + 1
+        IO.println s!"FAIL {label}: {message}"
+  if failures == 0 then
+    IO.println "all schema SDL checks passed"
+  else
+    IO.println s!"{failures} schema SDL check(s) failed"
+    IO.Process.exit 1
