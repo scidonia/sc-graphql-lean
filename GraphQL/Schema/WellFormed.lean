@@ -13,7 +13,10 @@ a field or directive-definition argument, or an input-object field — may name 
 enum, or input-object type. A field return type may name only a scalar, object, interface,
 union, or enum type. An interface named by an `implements` clause must name an interface
 definition, and a union member must name an object definition. An undeclared name and a
-declared type of the wrong kind are both refused.
+declared type of the wrong kind are both refused, except that the five built-in scalar names —
+`Int`, `Float`, `String`, `Boolean`, and `ID` — resolve as scalars in input and output positions
+without a declaration. A built-in name is still refused where the position does not accept a
+scalar.
 
 A schema default must be a constant. Every default-bearing input value — a field argument, an
 input-object field, or a directive-definition argument — is refused when its default contains a
@@ -133,27 +136,43 @@ private def referenceName : TypeRef → String
   | .list element => referenceName element
   | .nonNull inner => referenceName inner
 
+/-- Whether a reference's position accepts a scalar type. -/
+private def acceptsScalar : ReferencePosition → Bool
+  | .inputValue => true
+  | .fieldOutput => true
+  | .interfaceImplementation => false
+  | .unionMember => false
+
 /-- Whether a definition may occupy a reference's position. -/
 private def acceptsPosition (position : ReferencePosition) (definition : TypeDefinition) : Bool :=
-  match position, definition with
-  | .inputValue, .scalar _ => true
-  | .inputValue, .enum _ => true
-  | .inputValue, .inputObject _ => true
-  | .fieldOutput, .scalar _ => true
-  | .fieldOutput, .object _ => true
-  | .fieldOutput, .interface _ => true
-  | .fieldOutput, .union _ => true
-  | .fieldOutput, .enum _ => true
-  | .interfaceImplementation, .interface _ => true
-  | .unionMember, .object _ => true
-  | _, _ => false
+  match definition with
+  | .scalar _ => acceptsScalar position
+  | .enum _ => position == .inputValue || position == .fieldOutput
+  | .inputObject _ => position == .inputValue
+  | .object _ => position == .fieldOutput || position == .unionMember
+  | .interface _ => position == .fieldOutput || position == .interfaceImplementation
+  | .union _ => position == .fieldOutput
+
+/-- Whether `name` is one of the specification's built-in scalar type names. -/
+private def isBuiltinScalarName (name : String) : Bool :=
+  name == "Int" || name == "Float" || name == "String" || name == "Boolean" || name == "ID"
 
 /-- The error for `name` used in `position`, if any: an undeclared name, or a declared type of a
-kind the position does not accept. -/
+kind the position does not accept. A built-in scalar name is a scalar reference without a
+declaration, so it is accepted exactly where a scalar is, and refused as a wrong position
+elsewhere rather than as an undeclared name. An explicit declaration of the same name still
+resolves through `Schema.findType` and is checked as the declared kind. -/
 private def nameError
     (schema : Schema) (position : ReferencePosition) (name : String) : Option SchemaError :=
   match schema.findType name with
-  | none => some (.unknownType name)
+  | none =>
+    if isBuiltinScalarName name then
+      if acceptsScalar position then
+        none
+      else
+        some (.typeInWrongPosition position name)
+    else
+      some (.unknownType name)
   | some definition =>
     if acceptsPosition position definition then
       none
@@ -215,7 +234,7 @@ def Schema.typeReferenceErrors (schema : Schema) : List SchemaError :=
     schema.directiveDefinitions.flatMap (directiveDefinitionErrors schema)
 
 /-- Whether every type reference a schema declares resolves to a declared type of a kind its
-position accepts. -/
+position accepts, or to a built-in scalar in a position that accepts a scalar. -/
 def Schema.typeReferencesWellFormed (schema : Schema) : Bool :=
   schema.typeReferenceErrors.isEmpty
 

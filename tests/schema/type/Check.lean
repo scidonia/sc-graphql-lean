@@ -25,7 +25,9 @@ refuses non-object and repeated roots. It
 then observes that well-formedness resolves every type reference and enforces its position: input
 values accept scalar, enum, and input-object types; field returns accept scalar, object,
 interface, union, and enum types; interfaces name interfaces; union members name objects; and
-unknown or wrong-kind references are refused through list and non-null wrappers alike. It also
+unknown or wrong-kind references are refused through list and non-null wrappers alike. The five
+built-in scalar names resolve as scalars in input and output positions without a declaration,
+remain absent from type lookup, and are refused in interface, union, and root positions. It also
 observes that a schema default must be constant: a variable is refused at the top level and
 inside list and object values in object and interface field arguments, input-object fields, and
 directive-definition arguments, while constant defaults are accepted and an applied directive's
@@ -642,6 +644,87 @@ private def directiveArgumentUnknown : Except String Unit :=
            arguments := [{ name := "a", typeRef := .list (.named "Missing") }] }] }
   expectTypeReferenceErrors schema [.unknownType "Missing"]
 
+/-- A schema that names every built-in scalar as an input and output reference without declaring
+any of them, and declares one object for type lookup. -/
+private def builtinReferenceSchema : Schema :=
+  { queryRoot := some "Scalars",
+    types :=
+      [ .object
+          { name := "Scalars",
+            fields :=
+              [ { name := "int", typeRef := .named "Int" }
+              , { name := "float", typeRef := .named "Float" }
+              , { name := "string", typeRef := .named "String" }
+              , { name := "boolean", typeRef := .named "Boolean" }
+              , { name := "id", typeRef := .named "ID" }
+              , { name := "wrapped",
+                  typeRef := .nonNull (.list (.nonNull (.named "Boolean"))),
+                  arguments :=
+                    [ { name := "int", typeRef := .named "Int" }
+                    , { name := "float", typeRef := .named "Float" }
+                    , { name := "string", typeRef := .named "String" }
+                    , { name := "boolean", typeRef := .named "Boolean" }
+                    , { name := "id", typeRef := .named "ID" } ] } ] }
+      , .inputObject
+          { name := "Filter",
+            inputFields :=
+              [ { name := "int", typeRef := .named "Int" }
+              , { name := "float", typeRef := .named "Float" }
+              , { name := "string", typeRef := .named "String" }
+              , { name := "boolean", typeRef := .named "Boolean" }
+              , { name := "id", typeRef := .named "ID" } ] } ]
+    directiveDefinitions :=
+      [ { name := "d",
+          arguments :=
+            [ { name := "int", typeRef := .named "Int" }
+            , { name := "float", typeRef := .named "Float" }
+            , { name := "string", typeRef := .named "String" }
+            , { name := "boolean", typeRef := .named "Boolean" }
+            , { name := "id", typeRef := .named "ID" } ] } ] }
+
+private def builtinScalarReferencesAccepted : Except String Unit :=
+  if builtinReferenceSchema.wellFormed then .ok ()
+  else
+    .error s!"the schema reports reference errors \
+      {repr builtinReferenceSchema.typeReferenceErrors} and errors \
+      {repr builtinReferenceSchema.errors}, expected none"
+
+private def builtinScalarsStayUndeclared : Except String Unit :=
+  match builtinReferenceSchema.findType "Int", builtinReferenceSchema.findType "Scalars" with
+  | none, some (.object _) => .ok ()
+  | found, declared =>
+    .error s!"type lookup returns {repr found} for `Int` and {repr declared} for `Scalars`, \
+      expected nothing for the built-in and the declared object"
+
+private def builtinScalarsInWrongPositions : Except String Unit :=
+  let schema : Schema :=
+    { types :=
+        [ .interface { name := "Iface", interfaces := ["Int", "ID"] }
+        , .union { name := "Results", members := ["Float", "Boolean"] }
+        , .object { name := "Obj", interfaces := ["String"] } ] }
+  expectTypeReferenceErrors schema
+    [ .typeInWrongPosition .interfaceImplementation "Int"
+    , .typeInWrongPosition .interfaceImplementation "ID"
+    , .typeInWrongPosition .unionMember "Float"
+    , .typeInWrongPosition .unionMember "Boolean"
+    , .typeInWrongPosition .interfaceImplementation "String" ]
+
+private def builtinScalarRootIsNotObject : Except String Unit :=
+  let schema : Schema :=
+    { queryRoot := some "ID", types := [.object { name := "Query" }] }
+  if schema.errors == [.rootIsNotObject .query "ID"] && !schema.wellFormed then .ok ()
+  else
+    .error s!"the schema reports errors {repr schema.errors} and well-formedness \
+      {repr schema.wellFormed}, expected only a non-object `ID` query root"
+
+private def builtinScalarLookalikeUnknown : Except String Unit :=
+  let schema : Schema :=
+    { types :=
+        [ .inputObject
+            { name := "In",
+              inputFields := [{ name := "f", typeRef := .named "Integer" }] } ] }
+  expectTypeReferenceErrors schema [.unknownType "Integer"]
+
 private def rootsRemainChecked : Except String Unit :=
   let schema : Schema := { queryRoot := some "Role", types := [.enum referenceRole] }
   if schema.errors == [.rootIsNotObject .query "Role"] && !schema.wellFormed then .ok ()
@@ -676,6 +759,14 @@ private def checkTypeReferences : List (String × Except String Unit) :=
   , ("union members must name objects", unionMemberWrongKinds)
   , ("a directive argument of the wrong kind is refused", directiveArgumentWrongKind)
   , ("an unknown directive argument reference is refused", directiveArgumentUnknown)
+  , ("all five built-in scalar names are accepted as input and output references",
+      builtinScalarReferencesAccepted)
+  , ("built-in scalar names remain absent from type lookup", builtinScalarsStayUndeclared)
+  , ("built-in scalar names are refused as interface and union references",
+      builtinScalarsInWrongPositions)
+  , ("a built-in scalar name used as a root is refused as a non-object",
+      builtinScalarRootIsNotObject)
+  , ("a name resembling a built-in scalar is still unknown", builtinScalarLookalikeUnknown)
   , ("the combined checks still refuse a non-object operation root", rootsRemainChecked)
   , ("the combined errors report roots before references", errorsCombineRootsAndReferences)
   ]
