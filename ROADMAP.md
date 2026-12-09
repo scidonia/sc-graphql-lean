@@ -1,7 +1,7 @@
 # A GraphQL client for Lean — feasibility, layering, and where the loops live
 
-Status: early implementation. The language, response, and pagination layers are landed; the
-schema, validation, HTTP mapping, and code generation layers are in progress. The verified
+Status: early implementation. The language, response, pagination, and HTTP mapping layers are
+landed; the schema, validation, and code generation layers are in progress. The verified
 core has two landed proofs and more in progress. This note records what the library has to
 contain, what it can borrow, what it must not own, and the order in which the risky parts
 should be proved.
@@ -221,8 +221,11 @@ loading to elaboration and is not the right first move.
 `Header`, `Status`, `Url`, `Query`, and the `Request`/`Response` values — with the raw query
 component preserved for GET. They use the pure `Http.Value` vocabulary; the `Http.Wire`
 surface is permitted where a codec's constants are needed, but the mappings perform no HTTP
-wire framing. They import no `Http.Session`, `Http.Engine`, or transport adapter. A server adapter converts its received request and
-streaming response to these values; a client adapter converts them to its transport's request.
+wire framing. They import no `Http.Session`, `Http.Engine`, or transport adapter. A client
+adapter converts its GraphQL request to the `Http.Request` these mappings produce and runs a
+received `Http.Response` through `classifyResponse`; a server adapter builds an `Http.Response`
+through `responseFor`. Turning a received `Http.Request` back into a GraphQL request is a
+separate item, not part of this module.
 Using the pure HTTP core here is deliberate: it is already the shared HTTP model, and naming it
 does not imply a transport.
 
@@ -455,7 +458,7 @@ adds an executor; it does not get a second model.
 | `Schema` | codegen input | validation and execution input |
 | `Validation` | fail the codegen build | validate each request |
 | `Response` | decode | produce |
-| `Protocol.Http` | encode request, decode response | decode request, encode response |
+| `Protocol.Http` | encode request, classify response | build response (encode); request decode is a separate item |
 | `Protocol.WebSocket` | client side of the messages | server side of the same messages |
 | value coercion | encode variables | coerce variables, arguments, and inputs |
 
@@ -469,8 +472,10 @@ Rules that keep the door open:
 
 - Name by the protocol, not the actor: `GraphQL.Response`, `Protocol.Http`, and one WebSocket
   `Message` vocabulary with direction validation, not `ClientMessage` / `ServerMessage`.
-- The HTTP codec is four pure functions over the shared JSON shapes. The client transport calls
-  two of them; a server handler calls the other two. Do not build a client-only request builder.
+- The HTTP codec is request encoding (POST/GET), response encoding, and response
+  classification. The client transport calls the request encoder and the response classifier;
+  a server handler builds the response through `responseFor`. Decoding a received `Http.Request`
+  into a GraphQL request is a separate item, not built here.
 - The subscription machine's effects stay abstract (`send Message`, `close`, `deliver`,
   `armAckDeadline`), so a server driver sends `next` and `complete` through the same vocabulary.
   No client handle in the machine.
@@ -677,10 +682,11 @@ cheaper first step: it is an `Http.Server.Handler` with a streaming body, not a 
 - Should operations be authored as GraphQL text and generated, or built with a Lean DSL and
   printed? Text plus generation is cheaper and keeps the schema as the source of truth; a DSL
   is more pleasant for small dynamic queries. Pick one for v1 and do not maintain both.
-- Does the protocol layer assume `application/graphql-response+json` on the first response, or
-  fall back to inspecting the body whenever the media type is absent? A legacy server may answer
-  `application/json`, so classification should be driven by the response's media type rather
-  than by optimism.
+- ~~Does the protocol layer assume `application/graphql-response+json` on the first response, or
+  fall back to inspecting the body whenever the media type is absent?~~ Resolved (L5):
+  classification is driven by the response's declared media type. An absent or unsupported
+  `Content-Type` is an HTTP failure with no body sniffing, and only a declared
+  `application/json` at 200 is decoded.
 - Is the LeanIn driver first-class and the std driver maintained only for the operations it
   advertises, or are both held at parity? The core does not care; only the adapter does.
 - Where does a downstream consumer's concurrency governor live? A service-wide budget is not a
