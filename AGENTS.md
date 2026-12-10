@@ -27,9 +27,11 @@
 - The codegen check is the exception: build `codegen` (`lake -d codegen build`), compile
   `fixtures/codegen/Generated.lean` into a directory on `LEAN_PATH`, then run the check, which
   invokes `codegen/.lake/build/bin/codegen`. The stock command above cannot resolve `Generated`.
-- The integration check is its own Lake package: run it as
-  `nix develop "path:$PWD" -c lake -d tests/integration exe integration-check`. The stock
-  single-file form above cannot resolve the package's dependencies.
+- The integration check is a second exception: `tests/integration` is its own Lake package whose
+  default target is the `integration-check` executable. Build it with
+  `nix develop "path:$PWD" -c lake -d tests/integration build`, then run
+  `tests/integration/.lake/build/bin/integration-check` from the repository root, because the
+  check reads its fixtures by relative path.
 - A check names the actor, the boundary, and the observable outcome. It exits nonzero on a
   mismatch and prints one result per case.
 - A public route is proved by an executed check over its public entry point. A build or a type
