@@ -550,8 +550,14 @@ well-understood and small.
 
 ### 7.1 How code generation works in Lean
 
+Status: the bounded slice has landed - the `codegen` executable (its own Lake package), the
+checked-in `GetUser` fixture with its generated types, response decoder, and variables encoder,
+and the `tests/codegen/Check.lean` check. The broader design in this section is the intended
+full-generator direction, not all landed fact; the slice deliberately refuses abstract types,
+enums, custom scalars, input objects, and transports.
+
 Generation is an ordinary Lean program, not a macro. A Lake executable in its own package
-(`graphql-codegen`) imports the core's parser, schema model, and validator, reads the pinned SDL
+(`codegen`) imports the core's parser, schema model, and validator, reads the pinned SDL
 and the authored operations, and writes Lean source. The generated files are checked in; the
 runtime client never parses GraphQL, never sees the schema, and does not depend on the generator.
 
@@ -574,7 +580,9 @@ Why not a type-level schema: a large service schema is cyclic; indexing selectio
 names would make inference and compile times worse, and mutation inputs are deep. Generated
 ordinary types give the same field-level checking with none of that.
 
-What one operation generates:
+What one operation generates (target design; the landed slice emits `namespace Generated_GetUser`
+with `GqlObject_<n>`, `GqlVariables_GetUser`, `GqlDecode_GetUser`, and
+`GqlEncodeVariables_GetUser` types and no `document` binding):
 
 ```lean
 namespace GraphQL.Generated.GetOrder
@@ -609,7 +617,8 @@ Lean-specific decisions:
 - GraphQL names are ASCII, but Lean identifiers collide. `«type»` works, including as a field
   (verified on 4.35.0), but `«mk»` collides with the generated constructor. Keep an explicit
   wire-key-to-field mapping per structure, reserve `mk`, and resolve any remaining collision
-  deterministically rather than relying on escaping alone.
+  deterministically rather than relying on escaping alone. (The landed slice instead uses a
+  uniform `gql_` prefix; the escaping discussion is design rationale for the full generator.)
 - Nullability is a total mapping: `T!` → `T`, `T` → `Option T`, `[T!]!` → `Array T`,
   `[T]!` → `Array (Option T)`, `[T!]` → `Option (Array T)`,
   `[T]` → `Option (Array (Option T))`.
@@ -634,8 +643,9 @@ Lean-specific decisions:
 - The document text is embedded as canonical printed text. The printer's stability is therefore
   part of the contract.
 
-Generated code is checked in with the schema snapshot and the generator configuration, and CI
-runs the generator and fails on a diff. A schema change becomes a reviewable patch.
+Generated code is checked in with the schema snapshot and the generator configuration; the
+intended check runs the generator and fails on a diff (no CI workflow is tracked yet). A schema
+change becomes a reviewable patch.
 
 ## 8. Staged delivery
 

@@ -24,6 +24,9 @@
 
 - A check lives under `tests/<area>/` and is run with
   `nix develop "path:$PWD" -c lake env lean --run tests/<area>/Check.lean`.
+- The codegen check is the exception: build `codegen` (`lake -d codegen build`), compile
+  `fixtures/codegen/Generated.lean` into a directory on `LEAN_PATH`, then run the check, which
+  invokes `codegen/.lake/build/bin/codegen`. The stock command above cannot resolve `Generated`.
 - A check names the actor, the boundary, and the observable outcome. It exits nonzero on a
   mismatch and prints one result per case.
 - A public route is proved by an executed check over its public entry point. A build or a type
