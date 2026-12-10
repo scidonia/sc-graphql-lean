@@ -1,0 +1,24 @@
+query GetUser($id: ID!, $withNickname: Boolean!, $limit: Int! = 10, $status: String) {
+  user(id: $id) {
+    id
+    displayName: name
+    nickname @include(if: $withNickname)
+    friends {
+      id
+    }
+    ...UserDetail
+  }
+  users(first: $limit, status: $status) {
+    id
+  }
+}
+
+fragment UserDetail on User {
+  displayName: name
+  friends {
+    displayName: name
+  }
+  pal: bestFriend {
+    id
+  }
+}

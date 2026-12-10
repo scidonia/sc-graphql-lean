@@ -1,0 +1,449 @@
+import GraphQL.Language
+import GraphQL.Schema.Type
+
+/-!
+# `Codegen.Model`
+
+The code-generation model: one selected query operation is normalized into an ordered tree of
+output shapes and a list of typed variables, and only then rendered as Lean source.
+
+The model keeps the facts the generated code needs:
+
+* an output field records its GraphQL response key, its output shape, and whether a
+  variable-controlled `@include`/`@skip` can omit it;
+* an output shape records the built-in scalar kind, the id of a nested object shape, a list
+  element, or nullability, so the renderer can emit `Option`/`Array` types and decoders without
+  looking at the schema again;
+* a variable records its name, its built-in scalar kind, whether it is required, and whether its
+  declared type is nullable, so a required variable, an omittable non-null variable, and an
+  omittable nullable variable stay three different states.
+
+The supported first-slice boundary is one named query, concrete object selections, the built-in
+scalars `String`, `ID`, `Boolean`, `Int`, and `Float`, nested nullable and list output, response
+aliases, compatible same-type named-fragment merges, and one variable-controlled `@include` or
+`@skip` on a field. Everything outside that boundary is refused with a diagnostic rather than
+modelled approximately: multiple or anonymous operations, mutations and subscriptions, inline
+fragments, fragments on another type, abstract interface and union selections, enum, custom
+scalar, and input-object types, directives other than a field-level variable-controlled
+`@include`/`@skip`, list or nested variable types, and a field selected both unconditionally
+and under a variable condition with different child selections.
+
+Every generated field and variable projection carries a `gql_` category prefix in front of its
+unchanged GraphQL spelling, so the generated name is injective and cannot coincide with a Lean
+keyword or a declaration the renderer generates; the rendered declarations are scoped to a
+namespace named after the operation.
+
+Object shape ids are assigned in preorder from the operation's root selection set, and the
+object list is kept in dependency order (a nested object's definition precedes the definition
+that names it), so the renderer emits structures in an order Lean accepts without `mutual`.
+
+Traversal and merge are functions of the source order of the operation and its reachable
+fragments; no hash map, clock, or absolute path takes part, so the same inputs always produce
+the same model.
+-/
+
+namespace Codegen
+
+open GraphQL.Language
+open GraphQL.Schema
+
+/-! ## Scalars and names -/
+
+/-- A built-in GraphQL scalar that the model maps to a Lean type. -/
+inductive ScalarKind where
+  /-- The `String` scalar. -/
+  | string
+  /-- The `ID` scalar, carried as `String`. -/
+  | id
+  /-- The `Boolean` scalar. -/
+  | boolean
+  /-- The `Int` scalar. -/
+  | int
+  /-- The `Float` scalar. -/
+  | float
+deriving Repr, BEq, DecidableEq
+
+/-- The built-in scalar a GraphQL type name denotes, if it denotes one. -/
+def ScalarKind.ofTypeName? (name : String) : Option ScalarKind :=
+  if name == "String" then some .string
+  else if name == "ID" then some .id
+  else if name == "Boolean" then some .boolean
+  else if name == "Int" then some .int
+  else if name == "Float" then some .float
+  else none
+
+/-- The Lean type of a built-in scalar in a generated structure field. -/
+def ScalarKind.leanType : ScalarKind → String
+  | .string => "String"
+  | .id => "String"
+  | .boolean => "Bool"
+  | .int => "Int"
+  | .float => "Float"
+
+/-! ## Model -/
+
+/-- An output shape: a scalar leaf, a nested object shape, a list, or a nullable wrapper. -/
+inductive OutputShape where
+  /-- A built-in scalar leaf. -/
+  | scalar (kind : ScalarKind)
+  /-- A nested object shape, named by its preorder id. -/
+  | object (id : Nat)
+  /-- A list whose element has its own shape. -/
+  | array (element : OutputShape)
+  /-- A nullable value. -/
+  | nullable (inner : OutputShape)
+deriving Repr, BEq
+
+/-- One output field of an object shape. -/
+structure OutputField where
+  /-- The GraphQL response key: the alias when one was written, otherwise the field name. -/
+  key : String
+  /-- The field's output shape. -/
+  shape : OutputShape
+  /-- Whether a variable-controlled `@include`/`@skip` can omit the field. -/
+  conditional : Bool
+deriving Repr, BEq
+
+/-- One object shape: its preorder id and its fields in first-seen response-key order. -/
+structure OutputObject where
+  /-- The preorder id, rendered as the suffix of `GqlObject_<id>`. -/
+  id : Nat
+  /-- The object's fields. -/
+  fields : Array OutputField
+deriving Repr, BEq
+
+/-- One operation variable. -/
+structure InputVariable where
+  /-- The variable name, without the leading `$`. -/
+  name : String
+  /-- The built-in scalar kind. -/
+  scalar : ScalarKind
+  /-- Whether a value must be supplied: a non-null type with no default. -/
+  required : Bool
+  /-- Whether the declared type is nullable. -/
+  nullable : Bool
+deriving Repr, BEq
+
+/-- A supported operation: its name, its root object id, its object shapes in dependency order,
+and its variables in declaration order. -/
+structure TypedOperation where
+  /-- The operation name. -/
+  name : String
+  /-- The id of the root (query object) shape. -/
+  root : Nat
+  /-- The object shapes, each nested shape before the shape that names it. -/
+  objects : Array OutputObject
+  /-- The variables in declaration order. -/
+  variables : Array InputVariable
+deriving Repr, BEq
+
+/-! ## Merge state -/
+
+/-- The runtime presence condition of one field occurrence. -/
+inductive PresenceCondition where
+  /-- The occurrence is unconditional. -/
+  | always
+  /-- The occurrence is guarded by `@include` or `@skip` on one Boolean variable. -/
+  | conditional (directive : String) (conditionVariable : String)
+deriving Repr, BEq
+
+/-- Whether a presence condition is conditional. -/
+def PresenceCondition.isConditional : PresenceCondition → Bool
+  | .always => false
+  | .conditional _ _ => true
+
+/-- One response key's occurrences, merged. -/
+structure MergedField where
+  /-- The response key. -/
+  key : String
+  /-- The field name, which every occurrence of the key must share. -/
+  fieldName : String
+  /-- The merged presence condition. -/
+  condition : PresenceCondition
+  /-- The merged child selections, in first-seen order. -/
+  children : List Selection
+deriving Repr, BEq
+
+/-- The state threaded through object construction. -/
+structure BuildState where
+  /-- The next preorder id. -/
+  nextId : Nat := 0
+  /-- The object shapes built so far, in dependency order. -/
+  objects : Array OutputObject := #[]
+
+/-- The schema and fragment environment a build reads. -/
+structure Context where
+  /-- The schema the operation is checked against. -/
+  schema : Schema
+  /-- Every fragment the document declares. -/
+  fragments : List FragmentDefinition
+
+/-! ## Errors -/
+
+/-- Append a diagnostic to a failing computation. -/
+private def ensure (condition : Bool) (message : String) : Except String Unit :=
+  if condition then .ok () else .error message
+
+/-! ## Selection normalization -/
+
+/-- The presence condition a field occurrence's directives state, or a diagnostic when the
+directives are outside the supported boundary. -/
+private def presenceCondition (key : String) (directives : List Directive) :
+    Except String PresenceCondition :=
+  match directives with
+  | [] => .ok .always
+  | [directive] =>
+    if directive.name == "include" || directive.name == "skip" then
+      match directive.arguments with
+      | [argument] =>
+        if argument.name == "if" then
+          match argument.value with
+          | .variable conditionVariable => .ok (.conditional directive.name conditionVariable)
+          | _ => .error s!"directive @{directive.name} on {key} must be controlled by a variable"
+        else .error s!"directive @{directive.name} on {key} supports only the argument `if`"
+      | _ => .error s!"directive @{directive.name} on {key} must carry exactly one `if` argument"
+    else
+      .error s!"directive @{directive.name} on {key} is not supported; only a variable-controlled @include or @skip is supported"
+  | _ =>
+    .error s!"response key {key} carries more than one directive; only one variable-controlled @include or @skip is supported"
+
+/-- Merge two occurrences of one response key. An unconditional occurrence makes the field
+unconditional; two conditional occurrences merge only when they state the same directive and
+variable. -/
+private def mergeCondition (key : String) (existing incoming : PresenceCondition) :
+    Except String PresenceCondition :=
+  match existing, incoming with
+  | .always, _ => .ok .always
+  | _, .always => .ok .always
+  | .conditional directive conditionVariable, .conditional directive' conditionVariable' =>
+    if directive == directive' && conditionVariable == conditionVariable' then
+      .ok (.conditional directive conditionVariable)
+    else
+      .error s!"response key {key} is selected under incompatible @{directive}(if: ${conditionVariable}) and @{directive'}(if: ${conditionVariable'}) conditions"
+
+/-- Merge one occurrence into the accumulated fields, keeping first-seen response-key order. -/
+private def mergeOne : List MergedField → MergedField → Except String (List MergedField)
+  | [], field => .ok [field]
+  | existing :: rest, field =>
+    if existing.key == field.key then do
+      ensure (existing.fieldName == field.fieldName)
+        s!"response key {field.key} names both {existing.fieldName} and {field.fieldName}"
+      let condition ← mergeCondition field.key existing.condition field.condition
+      if existing.condition == field.condition then
+        .ok ({ existing with children := existing.children ++ field.children } :: rest)
+      else do
+        ensure (existing.children == field.children)
+          s!"response key {field.key} is selected both unconditionally and under a variable condition with different child selections; the conditional children cannot be decoded as required"
+        .ok ({ existing with condition := condition } :: rest)
+    else do
+      let rest ← mergeOne rest field
+      .ok (existing :: rest)
+
+/-- The single fragment definition a name denotes, or a diagnostic when the document declares
+none or more than one. -/
+private def resolveFragment (fragments : List FragmentDefinition) (name : String) :
+    Except String FragmentDefinition :=
+  match fragments.filter (fun fragment => fragment.name == name) with
+  | [fragment] => .ok fragment
+  | [] => .error s!"the document declares no fragment named {name}"
+  | _ => .error s!"the document declares more than one fragment named {name}"
+
+/-- Expand a selection set into merged fields, following same-type named fragments. `stack` holds
+the fragments currently being expanded, so a document with a cycle is refused instead of
+recursing without bound. -/
+private partial def expandSelections (fragments : List FragmentDefinition) (stack : List String)
+    (parentType : String) (accumulated : List MergedField) (selections : List Selection) :
+    Except String (List MergedField) :=
+  match selections with
+  | [] => .ok accumulated
+  | selection :: rest =>
+    match selection with
+    | .field alias name _arguments directives children => do
+      let key := alias.getD name
+      let condition ← presenceCondition key directives
+      let accumulated ← mergeOne accumulated
+        { key := key
+          fieldName := name
+          condition := condition
+          children := children.getD [] }
+      expandSelections fragments stack parentType accumulated rest
+    | .inlineFragment _ _ _ =>
+      .error "an inline fragment is not supported; use a named fragment spread"
+    | .fragmentSpread spread => do
+      ensure spread.directives.isEmpty
+        s!"fragment spread {spread.name} carries a directive; directives on a spread are not supported"
+      ensure (!stack.contains spread.name)
+        s!"fragment {spread.name} is spread recursively; a fragment cycle is not supported"
+      let fragment ← resolveFragment fragments spread.name
+      ensure fragment.directives.isEmpty
+        s!"fragment {fragment.name} carries a directive; directives on a fragment definition are not supported"
+      ensure (fragment.typeCondition == parentType)
+        s!"fragment {fragment.name} is on {fragment.typeCondition} but is spread under {parentType}; only a same-type fragment is supported"
+      let accumulated ← expandSelections fragments (spread.name :: stack) parentType accumulated
+        fragment.selectionSet
+      expandSelections fragments stack parentType accumulated rest
+
+/-! ## Shape construction -/
+
+/-- The object definition a schema declares under a name, if it declares one. -/
+private def objectDefinition? (schema : Schema) (typeName : String) :
+    Option ObjectTypeDefinition :=
+  match schema.findType typeName with
+  | some (.object definition) => some definition
+  | _ => none
+
+/-- The field definition a merged field names on its parent object type. -/
+private def requireField (schema : Schema) (typeName : String) (field : MergedField) :
+    Except String FieldDefinition :=
+  match objectDefinition? schema typeName with
+  | none => .error s!"{typeName} is not an object type the schema declares"
+  | some definition =>
+    match definition.fields.find? (fun candidate => candidate.name == field.fieldName) with
+    | some fieldDefinition => .ok fieldDefinition
+    | none => .error s!"field {field.fieldName} is not declared on {typeName}"
+
+mutual
+
+/-- The shape of a declared field type, with the field's merged child selections for each
+composite type inside the wrappers. -/
+private partial def buildShape (context : Context) (state : BuildState) (typeRef : TypeRef)
+    (children : List Selection) : Except String (BuildState × OutputShape) :=
+  match typeRef with
+  | .named name => buildNamed context state name children true
+  | .list element => do
+    let (state, elementShape) ← buildShape context state element children
+    .ok (state, .nullable (.array elementShape))
+  | .nonNull inner =>
+    match inner with
+    | .named name => buildNamed context state name children false
+    | .list element => do
+      let (state, elementShape) ← buildShape context state element children
+      .ok (state, .array elementShape)
+    | .nonNull _ => .error "a non-null type cannot wrap a non-null type"
+
+/-- The shape of a named type, with a nullable wrapper when the reference at this level is
+nullable. -/
+private partial def buildNamed (context : Context) (state : BuildState) (name : String)
+    (children : List Selection) (nullable : Bool) :
+    Except String (BuildState × OutputShape) :=
+  match ScalarKind.ofTypeName? name with
+  | some kind => do
+    ensure children.isEmpty s!"scalar type {name} is selected with a selection set"
+    .ok (state, if nullable then .nullable (.scalar kind) else .scalar kind)
+  | none =>
+    match context.schema.findType name with
+    | some (.object _) => do
+      ensure (!children.isEmpty) s!"object type {name} is selected without a selection set"
+      let (state, id) ← buildObject context state name children
+      .ok (state, if nullable then .nullable (.object id) else .object id)
+    | some (.interface _) => .error s!"interface type {name} is not supported in a response shape"
+    | some (.union _) => .error s!"union type {name} is not supported in a response shape"
+    | some (.enum _) =>
+      .error s!"enum type {name} is not supported in a response shape; only the built-in scalars are mapped"
+    | some (.scalar _) =>
+      .error s!"custom scalar type {name} is not supported in a response shape; only the built-in scalars are mapped"
+    | some (.inputObject _) => .error s!"input object {name} is not an output type"
+    | none => .error s!"type {name} is not declared by the schema"
+
+/-- The fields of one merged selection list, in first-seen response-key order. -/
+private partial def buildFields (context : Context) (state : BuildState) (typeName : String)
+    (fields : List MergedField) (accumulated : Array OutputField) :
+    Except String (BuildState × Array OutputField) :=
+  match fields with
+  | [] => .ok (state, accumulated)
+  | field :: rest => do
+    let definition ← requireField context.schema typeName field
+    let (state, shape) ← buildShape context state definition.typeRef field.children
+    buildFields context state typeName rest
+      (accumulated.push { key := field.key, shape, conditional := field.condition.isConditional })
+
+/-- Build one object shape: assign its preorder id, build its fields, then append its definition
+after the definitions its fields need. -/
+private partial def buildObject (context : Context) (state : BuildState) (typeName : String)
+    (selections : List Selection) : Except String (BuildState × Nat) := do
+  let merged ← expandSelections context.fragments [] typeName [] selections
+  ensure (!merged.isEmpty) s!"{typeName} is selected with an empty selection set"
+  let id := state.nextId
+  let (state, fields) ← buildFields context { state with nextId := state.nextId + 1 }
+    typeName merged #[]
+  .ok ({ state with objects := state.objects.push { id, fields } }, id)
+
+end
+
+/-! ## Operation and variables -/
+
+/-- The query root type name a schema declares, or the default root name it implies. -/
+private def queryRoot (schema : Schema) : Except String String :=
+  match schema.queryRoot with
+  | some name => .ok name
+  | none =>
+    match schema.defaultRootOperationTypes with
+    | some roots => .ok roots.query
+    | none => .error "the schema declares no query root"
+
+/-- The built-in scalar a variable's named type denotes, or a diagnostic when the type is
+outside the supported boundary. -/
+private def requireScalar (name : String) : Except String ScalarKind :=
+  match ScalarKind.ofTypeName? name with
+  | some scalar => .ok scalar
+  | none =>
+    .error s!"variable type {name} is not a supported built-in scalar; enums, input objects, custom scalars, and lists are not supported"
+
+/-- One variable's model, or a diagnostic when its declared type or directives are outside the
+supported boundary. -/
+private def buildVariable (definition : VariableDefinition) : Except String InputVariable := do
+  ensure definition.directives.isEmpty
+    s!"variable ${definition.name} carries a directive; directives on variable definitions are not supported"
+  match definition.typeRef with
+  | .named typeName => do
+    let scalar ← requireScalar typeName
+    .ok { name := definition.name, scalar, required := false, nullable := true }
+  | .nonNull (.named typeName) => do
+    let scalar ← requireScalar typeName
+    .ok { name := definition.name
+          scalar
+          required := definition.defaultValue.isNone
+          nullable := false }
+  | .nonNull (.list _) =>
+    .error s!"variable ${definition.name} has a list type; only built-in scalar variables are supported"
+  | .nonNull (.nonNull _) =>
+    .error s!"variable ${definition.name} has a nested non-null type"
+  | .list _ =>
+    .error s!"variable ${definition.name} has a list type; only built-in scalar variables are supported"
+
+/-- Build the model of the named operation in a parsed document. -/
+def buildOperation (schema : Schema) (document : Document) (name : String) :
+    Except String TypedOperation := do
+  let operations := document.definitions.filterMap fun definition =>
+    match definition with
+    | .operation operation => some operation
+    | .fragment _ => none
+  let fragments := document.definitions.filterMap fun definition =>
+    match definition with
+    | .fragment fragment => some fragment
+    | .operation _ => none
+  let operation ← match operations with
+    | [operation] => .ok operation
+    | [] => .error "the document declares no operation"
+    | _ => .error "the document declares more than one operation; one named query is supported"
+  ensure (operation.operationType == OperationType.query)
+    "only a query operation is supported; mutations and subscriptions are not"
+  let operationName ← match operation.name with
+    | some operationName => .ok operationName
+    | none => .error "the operation is anonymous; a named query is supported"
+  ensure (operationName == name) s!"the operation is named {operationName}, not {name}"
+  ensure operation.directives.isEmpty
+    "the operation carries a directive; operation-level directives are not supported"
+  let fragmentNames := fragments.map (fun fragment => fragment.name)
+  ensure (fragmentNames.eraseDups.length == fragmentNames.length)
+    "the document declares a fragment name more than once"
+  let variables ← operation.variableDefinitions.mapM buildVariable
+  let variableNames := variables.map (fun input => input.name)
+  ensure (variableNames.eraseDups.length == variableNames.length)
+    "the operation declares a variable name more than once"
+  let rootName ← queryRoot schema
+  let context : Context := { schema, fragments }
+  let (state, root) ← buildObject context {} rootName operation.selectionSet
+  .ok { name := operationName, root, objects := state.objects, variables := variables.toArray }
+
+end Codegen
