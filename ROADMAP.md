@@ -1319,9 +1319,7 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "id": "V3a",
       "title": "Field-existence invariant",
       "outcome": "A validated operation selects only fields declared on its parent type.",
-      "dependsOn": [
-        "L3a"
-      ],
+      "dependsOn": ["L3a", "L3d"],
       "consumes": [
         "LANG",
         "SCHEMA-TYPES",
