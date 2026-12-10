@@ -982,4 +982,649 @@ def validateFields (schema : Schema) (located : LocatedDocument) :
   let errors ← validateDefinitions context (8 * size + 8) 0 document.definitions
   .ok (dedupeErrors errors).toArray
 
+/-! ## Proof-facing interface -/
+
+/-- Whether a field occurrence with the given name resolves on its static parent type.
+
+An occurrence whose static parent is an object or interface type resolves when the type
+declares the field; `__typename` resolves on every composite type and a union declares no
+other field. An occurrence without a static parent, or whose static parent is not a
+composite type, carries no existence requirement. -/
+def fieldResolvesOnParent (schema : Schema) (parent : Option String) (name : String) : Prop :=
+  match parent with
+  | none => True
+  | some parentName =>
+    isCompositeTypeName schema parentName = true →
+      (fieldDefinitionFor schema parentName name).isSome
+
+/-- The static parent type of a field occurrence's nested selection set, derived from the
+occurrence itself: the declared output type of the field it resolves to, the enclosing
+parent when that parent is not composite, and no parent when the field does not resolve. -/
+def nestedFieldParent (schema : Schema) (parent : Option String) (name : String) : Option String :=
+  match parent with
+  | none => none
+  | some parentName =>
+    if isCompositeTypeName schema parentName then
+      match fieldDefinitionFor schema parentName name with
+      | some definition => some (namedTypeOf definition.typeRef)
+      | none => none
+    else
+      some parentName
+
+mutual
+
+/-- Every field occurrence in a selection set, statically contained in `parent`, resolves on
+the composite type that contains it. -/
+def selectionSetDeclaresFieldsOnParents
+    (schema : Schema) (parent : Option String) (selectionSet : List Selection) : Prop :=
+  match selectionSet with
+  | [] => True
+  | selection :: rest =>
+    selectionDeclaresFieldsOnParents schema parent selection ∧
+      selectionSetDeclaresFieldsOnParents schema parent rest
+
+/-- A selection's field occurrences resolve on the composite types that statically contain
+them. A field's own nested selections are checked against the static parent derived from the
+field occurrence; an inline fragment's selections are checked against its type condition,
+or against the enclosing parent when it carries none; a fragment spread contributes no
+occurrence of its own, because the fragment body is checked at its own definition. -/
+def selectionDeclaresFieldsOnParents
+    (schema : Schema) (parent : Option String) (selection : Selection) : Prop :=
+  match selection with
+  | .field _ name _ _ selectionSet =>
+    fieldResolvesOnParent schema parent name ∧
+      (match selectionSet with
+       | none => True
+       | some inner =>
+         selectionSetDeclaresFieldsOnParents schema (nestedFieldParent schema parent name)
+           inner)
+  | .inlineFragment typeCondition _ selectionSet =>
+    selectionSetDeclaresFieldsOnParents schema
+      (match typeCondition with
+       | some name => some name
+       | none => parent)
+      selectionSet
+  | .fragmentSpread _ => True
+
+end
+
+/-- The declared name of an object type serving as the schema's root for the given root
+operation, when the schema supplies one. -/
+def objectRootOperationName (schema : Schema) (operation : RootOperation) : Option String :=
+  match schema.rootOperation? operation with
+  | some name =>
+    match schema.findType name with
+    | some (.object _) => some name
+    | _ => none
+  | none => none
+
+/-- The static parent type of an operation's root selections: the object type the schema
+supplies at that operation's root, when it supplies one. -/
+def operationRootParent (schema : Schema) : OperationType → Option String
+  | .query => objectRootOperationName schema .query
+  | .mutation => objectRootOperationName schema .mutation
+  | .subscription => objectRootOperationName schema .subscription
+
+/-- A definition's field occurrences resolve on the composite types that statically contain
+them: an operation's selections are checked against the object type the schema supplies as
+that operation's root, and a fragment's selections against the fragment's type condition. -/
+def definitionDeclaresFieldsOnParents (schema : Schema) : Definition → Prop
+  | .operation operation =>
+    selectionSetDeclaresFieldsOnParents schema
+      (operationRootParent schema operation.operationType) operation.selectionSet
+  | .fragment fragment =>
+    selectionSetDeclaresFieldsOnParents schema (some fragment.typeCondition)
+      fragment.selectionSet
+
+/-- Every field occurrence in an executable document resolves on the composite type that
+statically contains it.
+
+The static parent of an operation's selections is the object type the schema supplies as
+that operation's root; an operation without such a root carries no existence requirement.
+The static parent of a fragment body is the fragment's type condition. A field occurrence
+resolves on its parent when the parent is an object or interface type that declares the
+field, or when the occurrence is `__typename` on any composite type; a union declares only
+`__typename`. A field occurrence's nested selections are checked against its declared output
+composite type, and an inline fragment's selections against its type condition, inheriting
+the enclosing parent when it carries none. -/
+def SelectedFieldsDeclaredOnParents (schema : Schema) (document : Document) : Prop :=
+  ∀ definition, definition ∈ document.definitions →
+    definitionDeclaresFieldsOnParents schema definition
+
+
+/-! ## Soundness of the field layer -/
+
+/-- The selection count of one selection: one plus the count of its nested set. -/
+private def selectionSize (selection : Selection) : Nat :=
+  selectionCount [selection]
+
+/-- The count of the selection set shape a field carries: one plus the count of a written
+set. -/
+private def fieldSize (selectionSet : Option (List Selection)) : Nat :=
+  match selectionSet with
+  | none => 1
+  | some inner => 1 + selectionCount inner
+
+/-- The selection count of a definition list, summed over its definitions. -/
+private def definitionsSelectionCount : List Definition → Nat
+  | [] => 0
+  | definition :: rest =>
+    definitionSelectionCount definition + definitionsSelectionCount rest
+
+/-- Folding the selection count over a definition list adds the accumulated count to the
+list's own sum. -/
+private theorem foldl_definitionSelectionCount (definitions : List Definition) (acc : Nat) :
+    definitions.foldl (fun total definition => total + definitionSelectionCount definition) acc =
+      acc + definitionsSelectionCount definitions := by
+  induction definitions generalizing acc with
+  | nil => simp [definitionsSelectionCount]
+  | cons definition rest ih =>
+    simp only [List.foldl_cons, definitionsSelectionCount]
+    rw [ih]
+    omega
+
+/-- The document's selection count is the sum of its definitions' counts. -/
+private theorem documentSelectionCount_eq_definitionsSelectionCount (document : Document) :
+    documentSelectionCount document = definitionsSelectionCount document.definitions := by
+  simp only [documentSelectionCount]
+  rw [foldl_definitionSelectionCount]
+  omega
+
+/-- The `pure` of `Except` is its success constructor. -/
+private theorem pureOk {ε α : Type} (a : α) : (pure a : Except ε α) = .ok a := rfl
+
+/-- Decompose a successful `Except` bind: the left computation succeeded with a value that
+the continuation maps to the observed success. -/
+private theorem except_bind_eq_ok {ε α β : Type} (x : Except ε α) (f : α → Except ε β)
+    (b : β) : (x >>= f) = .ok b ↔ ∃ a, x = .ok a ∧ f a = .ok b := by
+  cases x with
+  | ok a =>
+    have h : (Except.ok a >>= f) = f a := rfl
+    rw [h]
+    simp
+  | error e =>
+    have h : (Except.error e >>= f) = Except.error e := rfl
+    rw [h]
+    simp
+
+/-- The selection count of a cons is the head selection's count plus the tail's. -/
+private theorem selectionCount_cons (selection : Selection) (rest : List Selection) :
+    selectionCount (selection :: rest) = selectionSize selection + selectionCount rest := by
+  cases selection with
+  | field alias name arguments directives selectionSet =>
+    cases selectionSet with
+    | none => simp [selectionSize, selectionCount]
+    | some inner => simp [selectionSize, selectionCount]
+  | inlineFragment typeCondition directives selectionSet =>
+    simp [selectionSize, selectionCount]
+  | fragmentSpread spread => simp [selectionSize, selectionCount]
+
+/-- A field selection's count is the count of its own selection set shape. -/
+private theorem selectionSize_field (alias : Option String) (name : String)
+    (arguments : List Argument) (directives : List Directive)
+    (selectionSet : Option (List Selection)) :
+    selectionSize (.field alias name arguments directives selectionSet) =
+      fieldSize selectionSet := by
+  cases selectionSet with
+  | none => simp [selectionSize, fieldSize, selectionCount]
+  | some inner => simp [selectionSize, fieldSize, selectionCount]
+
+/-- An inline fragment's count is one plus the count of its selection set. -/
+private theorem selectionSize_inlineFragment (typeCondition : Option String)
+    (directives : List Directive) (selectionSet : List Selection) :
+    selectionSize (.inlineFragment typeCondition directives selectionSet) =
+      1 + selectionCount selectionSet := by
+  simp [selectionSize, selectionCount]
+
+/-- A selection's count is positive. -/
+private theorem one_le_selectionSize (selection : Selection) : 1 ≤ selectionSize selection := by
+  cases selection with
+  | field alias name arguments directives selectionSet =>
+    cases selectionSet with
+    | none => simp [selectionSize, selectionCount]
+    | some inner => simp [selectionSize, selectionCount]
+  | inlineFragment typeCondition directives selectionSet =>
+    simp [selectionSize, selectionCount]
+  | fragmentSpread spread => simp [selectionSize, selectionCount]
+
+/-- Removing later duplicates never empties a non-empty error list. -/
+private theorem dedupeErrors_cons_ne_nil (error : FieldError) (rest : List FieldError) :
+    dedupeErrors (error :: rest) ≠ [] := by
+  unfold dedupeErrors
+  simp only [dedupeErrors.go]
+  simp
+
+/-- An empty deduplicated array means the original error list was empty. -/
+private theorem eq_nil_of_dedupeErrors_toArray_eq_empty (errors : List FieldError)
+    (h : (dedupeErrors errors).toArray = #[]) : errors = [] := by
+  cases errors with
+  | nil => rfl
+  | cons error rest =>
+    have hne := dedupeErrors_cons_ne_nil error rest
+    have hnil : dedupeErrors (error :: rest) = [] := by
+      have := congrArg Array.toList h
+      simpa using this
+    exact absurd hnil hne
+
+/-- A leaf output type rejects any written selection set: the shape check reports an error
+rather than succeeding with no errors. -/
+private theorem selectionShape_leaf_not_ok_nil
+    (schema : Schema) (located : LocatedDocument) (path : List LocationStep)
+    (fieldName : String) (typeRef : TypeRef) (selectionSet : List Selection)
+    (hshape : outputShape schema typeRef = .leaf) :
+    validateSelectionShape schema located path fieldName typeRef (some selectionSet) ≠ .ok [] := by
+  intro h
+  unfold validateSelectionShape at h
+  rw [hshape] at h
+  simp only [Option.isSome_some, ite_true] at h
+  rw [except_bind_eq_ok] at h
+  obtain ⟨position, _hposition, hnil⟩ := h
+  simp at hnil
+
+/-- The bounded traversal reports no error exactly when every field occurrence it reaches
+resolves on the composite type that statically contains it. Each component carries the fuel
+its structure needs, so running out of budget cannot silently skip an occurrence. -/
+private theorem validateFields_sound_core (context : Context) (fuel : Nat) :
+    (∀ (index : Nat) (definitions : List Definition),
+      validateDefinitions context fuel index definitions = .ok [] →
+      4 * definitionsSelectionCount definitions + definitions.length + 13 ≤ fuel →
+      ∀ definition, definition ∈ definitions →
+        definitionDeclaresFieldsOnParents context.schema definition) ∧
+    (∀ (index : Nat) (definition : Definition),
+      validateDefinition context fuel index definition = .ok [] →
+      4 * definitionSelectionCount definition + 10 ≤ fuel →
+      definitionDeclaresFieldsOnParents context.schema definition) ∧
+    (∀ (parentType : Option String) (selectionSetPath : List LocationStep)
+        (selectionSet : List Selection),
+      validateSelections context fuel parentType selectionSetPath selectionSet = .ok [] →
+      4 * selectionCount selectionSet + 9 ≤ fuel →
+      selectionSetDeclaresFieldsOnParents context.schema parentType selectionSet) ∧
+    (∀ (parentType : Option String) (selectionSetPath : List LocationStep)
+        (selectionSet : List Selection) (index : Nat),
+      validateSelectionsAux context fuel parentType selectionSetPath selectionSet index = .ok [] →
+      4 * selectionCount selectionSet + 8 ≤ fuel →
+      selectionSetDeclaresFieldsOnParents context.schema parentType selectionSet) ∧
+    (∀ (parentType : Option String) (path : List LocationStep) (selection : Selection),
+      validateSelection context fuel parentType path selection = .ok [] →
+      4 * selectionSize selection + 7 ≤ fuel →
+      selectionDeclaresFieldsOnParents context.schema parentType selection) ∧
+    (∀ (parentType : Option String) (path : List LocationStep) (alias : Option String)
+        (name : String) (arguments : List Argument) (selectionSet : Option (List Selection)),
+      validateField context fuel parentType path alias name arguments selectionSet = .ok [] →
+      4 * fieldSize selectionSet + 6 ≤ fuel →
+      fieldResolvesOnParent context.schema parentType name ∧
+        (match selectionSet with
+         | none => True
+         | some inner =>
+           selectionSetDeclaresFieldsOnParents context.schema
+             (nestedFieldParent context.schema parentType name) inner)) := by
+  induction fuel using Nat.strongRecOn with
+  | ind n ih =>
+    cases n with
+    | zero =>
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> (intro; omega)
+    | succ m =>
+      obtain ⟨ihD1, ihD2, ihS1, ihS1aux, ihS2, ihS3⟩ := ih m (Nat.lt_succ_self m)
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+      · -- validateDefinitions
+        intro index definitions h hfuel
+        cases definitions with
+        | nil => intro definition hmem; exact absurd hmem (by simp)
+        | cons head rest =>
+          simp only [validateDefinitions] at h
+          simp only [except_bind_eq_ok, Except.ok.injEq] at h
+          obtain ⟨here, hhere, there, hthere, hnil⟩ := h
+          simp only [List.append_eq_nil_iff] at hnil
+          obtain ⟨hhereNil, hthereNil⟩ := hnil
+          rw [hhereNil] at hhere
+          rw [hthereNil] at hthere
+          intro d hmem
+          rcases List.mem_cons.mp hmem with hd | hmem
+          · rw [hd]
+            exact ihD2 index head hhere (by
+              simp only [definitionsSelectionCount, List.length_cons] at hfuel
+              omega)
+          · exact ihD1 (index + 1) rest hthere (by
+              simp only [definitionsSelectionCount, List.length_cons] at hfuel
+              omega) d hmem
+      · -- validateDefinition
+        intro index definition h hfuel
+        cases definition with
+        | operation operation =>
+          rcases operation with
+            ⟨operationType, name, variableDefinitions, directives, selectionSet⟩
+          cases operationType with
+          | query =>
+            simp only [validateDefinition] at h
+            simp only [except_bind_eq_ok] at h
+            obtain ⟨directiveErrors, _hdir, variableErrors, _hvar, h⟩ := h
+            split at h
+            · rename_i rootName heqRoot
+              split at h
+              · rename_i objectDefinition heqType
+                simp only [except_bind_eq_ok] at h
+                obtain ⟨__x, hx, hfinal⟩ := h
+                simp only [pureOk, Except.ok.injEq] at hx
+                cases hx
+                simp only [except_bind_eq_ok, Except.ok.injEq] at hfinal
+                obtain ⟨fieldErrors, hfield, hnil⟩ := hfinal
+                simp only [List.nil_append, List.append_eq_nil_iff] at hnil
+                obtain ⟨⟨_, _⟩, hfieldNil⟩ := hnil
+                rw [hfieldNil] at hfield
+                have hparentEq : operationRootParent context.schema .query = some rootName := by
+                  simp [operationRootParent, objectRootOperationName, heqRoot, heqType]
+                have hsound := ihS1 (some rootName) ([.definition index] ++ [.selectionSet])
+                  selectionSet hfield (by
+                    simp only [definitionSelectionCount] at hfuel
+                    omega)
+                simpa only [definitionDeclaresFieldsOnParents, hparentEq] using hsound
+              · rename_i heqType
+                simp only [except_bind_eq_ok] at h
+                obtain ⟨position, _hposition, h⟩ := h
+                obtain ⟨__x, hx, hfinal⟩ := h
+                simp only [pureOk, Except.ok.injEq] at hx
+                cases hx
+                simp only [except_bind_eq_ok, Except.ok.injEq] at hfinal
+                obtain ⟨fieldErrors, _hfield, hnil⟩ := hfinal
+                simp at hnil
+            · rename_i heqRoot
+              simp only [except_bind_eq_ok] at h
+              obtain ⟨position, _hposition, h⟩ := h
+              obtain ⟨__x, hx, hfinal⟩ := h
+              simp only [pureOk, Except.ok.injEq] at hx
+              cases hx
+              simp only [except_bind_eq_ok, Except.ok.injEq] at hfinal
+              obtain ⟨fieldErrors, _hfield, hnil⟩ := hfinal
+              simp at hnil
+          | mutation =>
+            simp only [validateDefinition] at h
+            simp only [except_bind_eq_ok] at h
+            obtain ⟨directiveErrors, _hdir, variableErrors, _hvar, h⟩ := h
+            split at h
+            · rename_i rootName heqRoot
+              split at h
+              · rename_i objectDefinition heqType
+                simp only [except_bind_eq_ok] at h
+                obtain ⟨__x, hx, hfinal⟩ := h
+                simp only [pureOk, Except.ok.injEq] at hx
+                cases hx
+                simp only [except_bind_eq_ok, Except.ok.injEq] at hfinal
+                obtain ⟨fieldErrors, hfield, hnil⟩ := hfinal
+                simp only [List.nil_append, List.append_eq_nil_iff] at hnil
+                obtain ⟨⟨_, _⟩, hfieldNil⟩ := hnil
+                rw [hfieldNil] at hfield
+                have hparentEq : operationRootParent context.schema .mutation = some rootName := by
+                  simp [operationRootParent, objectRootOperationName, heqRoot, heqType]
+                have hsound := ihS1 (some rootName) ([.definition index] ++ [.selectionSet])
+                  selectionSet hfield (by
+                    simp only [definitionSelectionCount] at hfuel
+                    omega)
+                simpa only [definitionDeclaresFieldsOnParents, hparentEq] using hsound
+              · rename_i heqType
+                simp only [except_bind_eq_ok] at h
+                obtain ⟨position, _hposition, h⟩ := h
+                obtain ⟨__x, hx, hfinal⟩ := h
+                simp only [pureOk, Except.ok.injEq] at hx
+                cases hx
+                simp only [except_bind_eq_ok, Except.ok.injEq] at hfinal
+                obtain ⟨fieldErrors, _hfield, hnil⟩ := hfinal
+                simp at hnil
+            · rename_i heqRoot
+              simp only [except_bind_eq_ok] at h
+              obtain ⟨position, _hposition, h⟩ := h
+              obtain ⟨__x, hx, hfinal⟩ := h
+              simp only [pureOk, Except.ok.injEq] at hx
+              cases hx
+              simp only [except_bind_eq_ok, Except.ok.injEq] at hfinal
+              obtain ⟨fieldErrors, _hfield, hnil⟩ := hfinal
+              simp at hnil
+          | subscription =>
+            simp only [validateDefinition] at h
+            simp only [except_bind_eq_ok] at h
+            obtain ⟨directiveErrors, _hdir, variableErrors, _hvar, h⟩ := h
+            split at h
+            · rename_i rootName heqRoot
+              split at h
+              · rename_i objectDefinition heqType
+                simp only [except_bind_eq_ok] at h
+                obtain ⟨__x, hx, hfinal⟩ := h
+                simp only [pureOk, Except.ok.injEq] at hx
+                cases hx
+                simp only [except_bind_eq_ok, Except.ok.injEq] at hfinal
+                obtain ⟨fieldErrors, hfield, hnil⟩ := hfinal
+                simp only [List.nil_append, List.append_eq_nil_iff] at hnil
+                obtain ⟨⟨_, _⟩, hfieldNil⟩ := hnil
+                rw [hfieldNil] at hfield
+                have hparentEq : operationRootParent context.schema .subscription = some rootName := by
+                  simp [operationRootParent, objectRootOperationName, heqRoot, heqType]
+                have hsound := ihS1 (some rootName) ([.definition index] ++ [.selectionSet])
+                  selectionSet hfield (by
+                    simp only [definitionSelectionCount] at hfuel
+                    omega)
+                simpa only [definitionDeclaresFieldsOnParents, hparentEq] using hsound
+              · rename_i heqType
+                simp only [except_bind_eq_ok] at h
+                obtain ⟨position, _hposition, h⟩ := h
+                obtain ⟨__x, hx, hfinal⟩ := h
+                simp only [pureOk, Except.ok.injEq] at hx
+                cases hx
+                simp only [except_bind_eq_ok, Except.ok.injEq] at hfinal
+                obtain ⟨fieldErrors, _hfield, hnil⟩ := hfinal
+                simp at hnil
+            · rename_i heqRoot
+              simp only [except_bind_eq_ok] at h
+              obtain ⟨position, _hposition, h⟩ := h
+              obtain ⟨__x, hx, hfinal⟩ := h
+              simp only [pureOk, Except.ok.injEq] at hx
+              cases hx
+              simp only [except_bind_eq_ok, Except.ok.injEq] at hfinal
+              obtain ⟨fieldErrors, _hfield, hnil⟩ := hfinal
+              simp at hnil
+        | fragment fragment =>
+          simp only [validateDefinition] at h
+          simp only [except_bind_eq_ok, Except.ok.injEq] at h
+          obtain ⟨directiveErrors, _hdir, fieldErrors, hfield, hnil⟩ := h
+          simp only [List.append_eq_nil_iff] at hnil
+          obtain ⟨_hdirNil, hfieldNil⟩ := hnil
+          rw [hfieldNil] at hfield
+          have hselect := ihS1 (some fragment.typeCondition)
+            ([.definition index] ++ [.selectionSet]) fragment.selectionSet hfield (by
+              simp only [definitionSelectionCount] at hfuel
+              omega)
+          simpa only [definitionDeclaresFieldsOnParents] using hselect
+      · -- validateSelections
+        intro parentType selectionSetPath selectionSet h hfuel
+        simp only [validateSelections] at h
+        simp only [except_bind_eq_ok, Except.ok.injEq] at h
+        obtain ⟨merges, _hmerges, fieldErrors, haux, hnil⟩ := h
+        simp only [List.append_eq_nil_iff] at hnil
+        obtain ⟨_, fieldErrorsNil⟩ := hnil
+        rw [fieldErrorsNil] at haux
+        exact ihS1aux parentType selectionSetPath selectionSet 0 haux (by omega)
+      · -- validateSelectionsAux
+        intro parentType selectionSetPath selectionSet index h hfuel
+        cases selectionSet with
+        | nil => trivial
+        | cons selection rest =>
+          simp only [validateSelectionsAux] at h
+          simp only [except_bind_eq_ok, Except.ok.injEq] at h
+          obtain ⟨here, hhere, there, hthere, hnil⟩ := h
+          simp only [List.append_eq_nil_iff] at hnil
+          obtain ⟨hereNil, thereNil⟩ := hnil
+          rw [hereNil] at hhere
+          rw [thereNil] at hthere
+          constructor
+          · refine ihS2 parentType (selectionSetPath ++ [.selection index]) selection hhere ?_
+            rw [selectionCount_cons] at hfuel
+            have hone := one_le_selectionSize selection
+            omega
+          · refine ihS1aux parentType selectionSetPath rest (index + 1) hthere ?_
+            rw [selectionCount_cons] at hfuel
+            have hone := one_le_selectionSize selection
+            omega
+      · -- validateSelection
+        intro parentType path selection h hfuel
+        cases selection with
+        | field alias name arguments directives selectionSet =>
+          cases selectionSet with
+          | none =>
+            simp only [validateSelection] at h
+            simp only [except_bind_eq_ok, Except.ok.injEq] at h
+            obtain ⟨directiveErrors, _hdir, fieldErrors, hfield, hnil⟩ := h
+            simp only [List.append_eq_nil_iff] at hnil
+            obtain ⟨_, fieldErrorsNil⟩ := hnil
+            rw [fieldErrorsNil] at hfield
+            refine ihS3 parentType path alias name arguments none hfield ?_
+            rw [selectionSize_field] at hfuel
+            simp only [fieldSize] at hfuel ⊢
+            omega
+          | some inner =>
+            simp only [validateSelection] at h
+            simp only [except_bind_eq_ok, Except.ok.injEq] at h
+            obtain ⟨directiveErrors, _hdir, fieldErrors, hfield, hnil⟩ := h
+            simp only [List.append_eq_nil_iff] at hnil
+            obtain ⟨_, fieldErrorsNil⟩ := hnil
+            rw [fieldErrorsNil] at hfield
+            refine ihS3 parentType path alias name arguments (some inner) hfield ?_
+            rw [selectionSize_field] at hfuel
+            simp only [fieldSize] at hfuel ⊢
+            omega
+        | inlineFragment typeCondition directives selectionSet =>
+          cases typeCondition with
+          | none =>
+            simp only [validateSelection] at h
+            simp only [except_bind_eq_ok, Except.ok.injEq] at h
+            obtain ⟨directiveErrors, _hdir, nestedErrors, hnested, hnil⟩ := h
+            simp only [List.append_eq_nil_iff] at hnil
+            obtain ⟨_, nestedErrorsNil⟩ := hnil
+            rw [nestedErrorsNil] at hnested
+            refine ihS1 parentType (path ++ [.selectionSet]) selectionSet hnested ?_
+            rw [selectionSize_inlineFragment] at hfuel
+            omega
+          | some condition =>
+            simp only [validateSelection] at h
+            simp only [except_bind_eq_ok, Except.ok.injEq] at h
+            obtain ⟨directiveErrors, _hdir, nestedErrors, hnested, hnil⟩ := h
+            simp only [List.append_eq_nil_iff] at hnil
+            obtain ⟨_, nestedErrorsNil⟩ := hnil
+            rw [nestedErrorsNil] at hnested
+            refine ihS1 (some condition) (path ++ [.selectionSet]) selectionSet hnested ?_
+            rw [selectionSize_inlineFragment] at hfuel
+            omega
+        | fragmentSpread spread => trivial
+      · -- validateField
+        intro parentType path alias name arguments selectionSet h hfuel
+        cases parentType with
+        | none =>
+          cases selectionSet with
+          | none => exact ⟨trivial, trivial⟩
+          | some inner =>
+            cases inner with
+            | nil => exact ⟨trivial, trivial⟩
+            | cons first rest =>
+              simp only [validateField] at h
+              refine ⟨trivial, ?_⟩
+              simp only [nestedFieldParent]
+              exact ihS1 none (path ++ [.selectionSet]) (first :: rest) h (by
+                simp only [fieldSize] at hfuel
+                omega)
+        | some parent =>
+          cases hcomp : isCompositeTypeName context.schema parent with
+          | false =>
+            cases selectionSet with
+            | none => exact ⟨by simp [fieldResolvesOnParent, hcomp], trivial⟩
+            | some inner =>
+              cases inner with
+              | nil => exact ⟨by simp [fieldResolvesOnParent, hcomp], trivial⟩
+              | cons first rest =>
+                simp only [validateField, hcomp, Bool.false_eq_true, ite_false] at h
+                refine ⟨by simp [fieldResolvesOnParent, hcomp], ?_⟩
+                simp only [nestedFieldParent, hcomp, Bool.false_eq_true, ite_false]
+                exact ihS1 (some parent) (path ++ [.selectionSet]) (first :: rest) h (by
+                  simp only [fieldSize] at hfuel
+                  omega)
+          | true =>
+            cases hfield : fieldDefinitionFor context.schema parent name with
+            | none =>
+              simp only [validateField, hcomp, hfield, ite_true] at h
+              simp only [except_bind_eq_ok, Except.ok.injEq] at h
+              obtain ⟨position, _hposition, hnil⟩ := h
+              simp at hnil
+            | some definition =>
+              cases selectionSet with
+              | none =>
+                exact ⟨by simp [fieldResolvesOnParent, hcomp, hfield], trivial⟩
+              | some inner =>
+                cases inner with
+                | nil =>
+                  exact ⟨by simp [fieldResolvesOnParent, hcomp, hfield], trivial⟩
+                | cons first rest =>
+                  cases hshape : outputShape context.schema definition.typeRef with
+                  | leaf =>
+                    simp only [validateField, hcomp, hfield, hshape, ite_true] at h
+                    simp only [except_bind_eq_ok, Except.ok.injEq] at h
+                    obtain ⟨argumentErrors, _harg, shapeErrors, hshapeErrors, nestedErrors,
+                      _hnested, hnil⟩ := h
+                    simp only [List.append_eq_nil_iff] at hnil
+                    obtain ⟨⟨_hargNil, hshapeNil⟩, _hnestNil⟩ := hnil
+                    rw [hshapeNil] at hshapeErrors
+                    exact absurd hshapeErrors (selectionShape_leaf_not_ok_nil context.schema
+                      context.located path name definition.typeRef (first :: rest) hshape)
+                  | composite =>
+                    simp only [validateField, hcomp, hfield, hshape, ite_true] at h
+                    simp only [except_bind_eq_ok, Except.ok.injEq] at h
+                    obtain ⟨argumentErrors, _harg, shapeErrors, _hshapeErrors, nestedErrors,
+                      hnested, hnil⟩ := h
+                    simp only [List.append_eq_nil_iff] at hnil
+                    obtain ⟨⟨_hargNil, _hshapeNil⟩, hnestNil⟩ := hnil
+                    rw [hnestNil] at hnested
+                    refine ⟨by simp [fieldResolvesOnParent, hcomp, hfield], ?_⟩
+                    simp only [nestedFieldParent, hcomp, hfield]
+                    exact ihS1 (some (namedTypeOf definition.typeRef))
+                      (path ++ [.selectionSet]) (first :: rest) hnested (by
+                        simp only [fieldSize] at hfuel
+                        omega)
+                  | unknown =>
+                    simp only [validateField, hcomp, hfield, hshape, ite_true] at h
+                    simp only [except_bind_eq_ok, Except.ok.injEq] at h
+                    obtain ⟨argumentErrors, _harg, shapeErrors, _hshapeErrors, nestedErrors,
+                      hnested, hnil⟩ := h
+                    simp only [List.append_eq_nil_iff] at hnil
+                    obtain ⟨⟨_hargNil, _hshapeNil⟩, hnestNil⟩ := hnil
+                    rw [hnestNil] at hnested
+                    refine ⟨by simp [fieldResolvesOnParent, hcomp, hfield], ?_⟩
+                    simp only [nestedFieldParent, hcomp, hfield]
+                    exact ihS1 (some (namedTypeOf definition.typeRef))
+                      (path ++ [.selectionSet]) (first :: rest) hnested (by
+                        simp only [fieldSize] at hfuel
+                        omega)
+
+/-- The field layer is sound: when `validateFields` reports no error, every field occurrence
+in the document resolves on the composite type that statically contains it. -/
+theorem validateFields_sound (schema : Schema) (located : LocatedDocument)
+    (h : validateFields schema located = .ok #[]) :
+    SelectedFieldsDeclaredOnParents schema located.document := by
+  intro definition hmem
+  simp only [validateFields] at h
+  simp only [except_bind_eq_ok, Except.ok.injEq] at h
+  obtain ⟨errors, herrors, hdedupe⟩ := h
+  have herrorsNil : errors = [] := eq_nil_of_dedupeErrors_toArray_eq_empty errors hdedupe
+  rw [herrorsNil] at herrors
+  have hneed : 4 * definitionsSelectionCount located.document.definitions +
+      located.document.definitions.length + 13 ≤
+      8 * (located.document.definitions.length + documentSelectionCount located.document + 1) + 8 := by
+    rw [documentSelectionCount_eq_definitionsSelectionCount]
+    omega
+  have hall := validateFields_sound_core
+    { schema := schema
+      located := located
+      fragments := fragmentDefinitions located.document
+      mergeFuel := (located.document.definitions.length +
+          documentSelectionCount located.document + 1) *
+        (located.document.definitions.length + documentSelectionCount located.document + 1) *
+        (located.document.definitions.length + documentSelectionCount located.document + 1) *
+        (located.document.definitions.length + documentSelectionCount located.document + 1) + 1 }
+    (8 * (located.document.definitions.length + documentSelectionCount located.document + 1) + 8)
+  exact hall.1 0 located.document.definitions herrors hneed definition hmem
+
 end GraphQL.Validation

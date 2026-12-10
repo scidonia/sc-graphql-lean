@@ -979,4 +979,896 @@ def validateVariables (schema : Schema) (located : LocatedDocument) :
   let errors ← validateDefinitions context document.definitions
   .ok (dedupeErrors errors).toArray
 
+
+/-! ## Proof-facing interface -/
+
+mutual
+
+/-- Every variable occurrence in a value names a declared variable. A list literal's elements
+and an object literal's field values are checked; a literal without a variable reference
+carries no occurrence. -/
+def valueNamesDeclared (declared : List String) : Value → Prop
+  | .variable name => name ∈ declared
+  | .list values => valuesNamesDeclared declared values
+  | .object fields => objectFieldsNamesDeclared declared fields
+  | _ => True
+
+/-- Every variable occurrence in a list of values names a declared variable. -/
+def valuesNamesDeclared (declared : List String) : List Value → Prop
+  | [] => True
+  | value :: rest => valueNamesDeclared declared value ∧ valuesNamesDeclared declared rest
+
+/-- Every variable occurrence in an object literal's field values names a declared
+variable. -/
+def objectFieldsNamesDeclared (declared : List String) : List (String × Value) → Prop
+  | [] => True
+  | (_, value) :: rest =>
+    valueNamesDeclared declared value ∧ objectFieldsNamesDeclared declared rest
+
+end
+
+/-- Every variable occurrence in an argument list names a declared variable. -/
+def argumentsNamesDeclared (declared : List String) : List Argument → Prop
+  | [] => True
+  | argument :: rest =>
+    valueNamesDeclared declared argument.value ∧ argumentsNamesDeclared declared rest
+
+/-- Every variable occurrence in a directive application's arguments names a declared
+variable. -/
+def directivesNamesDeclared (declared : List String) : List Directive → Prop
+  | [] => True
+  | directive :: rest =>
+    argumentsNamesDeclared declared directive.arguments ∧
+      directivesNamesDeclared declared rest
+
+mutual
+
+/-- Every variable occurrence in a selection set names a declared variable. A fragment
+spread contributes only its directives; the fragment body is checked where the fragment is
+reachable from the operation. -/
+def selectionSetNamesDeclared (declared : List String) : List Selection → Prop
+  | [] => True
+  | selection :: rest =>
+    selectionNamesDeclared declared selection ∧ selectionSetNamesDeclared declared rest
+
+/-- A selection's variable occurrences name declared variables. A field contributes its
+arguments, its directives, and its nested selection set; an inline fragment contributes its
+directives and its nested selection set; a fragment spread contributes its directives. -/
+def selectionNamesDeclared (declared : List String) : Selection → Prop
+  | .field _ _ arguments directives selectionSet =>
+    argumentsNamesDeclared declared arguments ∧
+      directivesNamesDeclared declared directives ∧
+      (match selectionSet with
+       | none => True
+       | some inner => selectionSetNamesDeclared declared inner)
+  | .inlineFragment _ directives selectionSet =>
+    directivesNamesDeclared declared directives ∧
+      selectionSetNamesDeclared declared selectionSet
+  | .fragmentSpread spread =>
+    directivesNamesDeclared declared spread.directives
+
+end
+
+/-- Every variable occurrence an operation can reach names one of the operation's declared
+variables.
+
+The occurrences are an operation's directive applications, the arguments and directives of
+its selection tree, and the directive applications, arguments, and directive-bearing
+selection trees of the fragments the operation reaches transitively through fragment spreads.
+A fragment's body is reached when a spread of the operation's selection tree, or of another
+reached fragment's selection tree, names it; each fragment definition is used at its own
+declared type condition, and a fragment reused by several operations is checked against each
+operation's declarations. -/
+def operationVariableReferencesDeclared (document : Document) : Prop :=
+  ∀ operation : OperationDefinition, (.operation operation) ∈ document.definitions →
+    let declared := operation.variableDefinitions.map fun definition => definition.name
+    let reachable :=
+      reachableFragments (fragmentDefinitions document) (documentSelectionCount document + 1)
+        (collectSpreadNames (selectionCount operation.selectionSet + 1)
+          operation.selectionSet) [] []
+    directivesNamesDeclared declared operation.directives ∧
+      selectionSetNamesDeclared declared operation.selectionSet ∧
+      (∀ entry, entry ∈ reachable →
+        directivesNamesDeclared declared entry.2.directives ∧
+          selectionSetNamesDeclared declared entry.2.selectionSet)
+
+
+/-! ## Soundness of the variable layer -/
+
+/-- The selection count of one selection: one plus the count of its nested set. -/
+private def selectionSize (selection : Selection) : Nat :=
+  selectionCount [selection]
+
+/-- The selection count of a cons is the head selection's count plus the tail's. -/
+private theorem selectionCount_cons (selection : Selection) (rest : List Selection) :
+    selectionCount (selection :: rest) = selectionSize selection + selectionCount rest := by
+  cases selection with
+  | field alias name arguments directives selectionSet =>
+    cases selectionSet with
+    | none => simp [selectionSize, selectionCount]
+    | some inner => simp [selectionSize, selectionCount]
+  | inlineFragment typeCondition directives selectionSet =>
+    simp [selectionSize, selectionCount]
+  | fragmentSpread spread => simp [selectionSize, selectionCount]
+
+/-- A field selection's count is one plus the count of its written selection set. -/
+private theorem selectionSize_field (alias : Option String) (name : String)
+    (arguments : List Argument) (directives : List Directive)
+    (selectionSet : Option (List Selection)) :
+    selectionSize (.field alias name arguments directives selectionSet) =
+      match selectionSet with
+      | none => 1
+      | some inner => 1 + selectionCount inner := by
+  cases selectionSet with
+  | none => simp [selectionSize, selectionCount]
+  | some inner => simp [selectionSize, selectionCount]
+
+/-- An inline fragment's count is one plus the count of its selection set. -/
+private theorem selectionSize_inlineFragment (typeCondition : Option String)
+    (directives : List Directive) (selectionSet : List Selection) :
+    selectionSize (.inlineFragment typeCondition directives selectionSet) =
+      1 + selectionCount selectionSet := by
+  simp [selectionSize, selectionCount]
+
+/-- A selection's count is positive. -/
+private theorem one_le_selectionSize (selection : Selection) : 1 ≤ selectionSize selection := by
+  cases selection with
+  | field alias name arguments directives selectionSet =>
+    cases selectionSet with
+    | none => simp [selectionSize, selectionCount]
+    | some inner => simp [selectionSize, selectionCount]
+  | inlineFragment typeCondition directives selectionSet =>
+    simp [selectionSize, selectionCount]
+  | fragmentSpread spread => simp [selectionSize, selectionCount]
+
+/-- Every element of a value list contributes at most the list's total node count. -/
+private theorem valueNodeCount_le_valueListCount (values : List Value) (i : Nat)
+    (hi : i < values.length) : valueNodeCount values[i] ≤ valueListCount values := by
+  induction values generalizing i with
+  | nil => simp at hi
+  | cons value rest ih =>
+    cases i with
+    | zero =>
+      simp only [List.getElem_cons_zero, valueListCount]
+      exact Nat.le_add_right _ _
+    | succ j =>
+      simp only [List.getElem_cons_succ, valueListCount]
+      exact Nat.le_trans (ih j (by simpa using hi)) (Nat.le_add_left _ _)
+
+/-- Every object-literal field contributes at most the literal's total node count. -/
+private theorem valueNodeCount_le_objectFieldCount (fields : List (String × Value)) (i : Nat)
+    (hi : i < fields.length) : valueNodeCount fields[i].2 ≤ objectFieldCount fields := by
+  induction fields generalizing i with
+  | nil => simp at hi
+  | cons field rest ih =>
+    cases i with
+    | zero =>
+      simp only [List.getElem_cons_zero, objectFieldCount]
+      exact Nat.le_add_right _ _
+    | succ j =>
+      simp only [List.getElem_cons_succ, objectFieldCount]
+      exact Nat.le_trans (ih j (by simpa using hi)) (Nat.le_add_left _ _)
+
+/-- A value list satisfies the declaredness property when each of its elements does. -/
+private theorem valuesNamesDeclared_of_getElem {declared : List String} (values : List Value)
+    (h : ∀ (i : Nat) (hi : i < values.length), valueNamesDeclared declared values[i]) :
+    valuesNamesDeclared declared values := by
+  induction values with
+  | nil => trivial
+  | cons value rest ih =>
+    constructor
+    · exact h 0 (by simp)
+    · apply ih
+      intro i hi
+      have := h (i + 1) (by simp; omega)
+      simpa [List.getElem_cons_succ] using this
+
+/-- An object literal satisfies the declaredness property when each of its field values
+does. -/
+private theorem objectFieldsNamesDeclared_of_getElem {declared : List String}
+    (fields : List (String × Value))
+    (h : ∀ (i : Nat) (hi : i < fields.length), valueNamesDeclared declared fields[i].2) :
+    objectFieldsNamesDeclared declared fields := by
+  induction fields with
+  | nil => trivial
+  | cons field rest ih =>
+    constructor
+    · exact h 0 (by simp)
+    · apply ih
+      intro i hi
+      have := h (i + 1) (by simp; omega)
+      simpa [List.getElem_cons_succ] using this
+
+/-- A selection set satisfies the declaredness property when each of its selections does. -/
+private theorem selectionSetNamesDeclared_of_getElem {declared : List String}
+    (selections : List Selection)
+    (h : ∀ (i : Nat) (hi : i < selections.length), selectionNamesDeclared declared selections[i]) :
+    selectionSetNamesDeclared declared selections := by
+  induction selections with
+  | nil => trivial
+  | cons selection rest ih =>
+    constructor
+    · exact h 0 (by simp)
+    · apply ih
+      intro i hi
+      have := h (i + 1) (by simp; omega)
+      simpa [List.getElem_cons_succ] using this
+
+
+/-- Every variable occurrence collected from a value names a declared variable, provided the
+value's node count leaves room for the bounded traversal to reach it. -/
+private theorem valueNamesDeclared_of_uses (schema : Schema) (declared : List String) :
+    ∀ (fuel : Nat) (path : List LocationStep) (value : Value) (locationType : Option TypeRef)
+      (locationHasDefault oneOfField : Bool),
+      valueNodeCount value + 1 ≤ fuel →
+      (∀ use ∈ collectValueUses schema fuel path value locationType locationHasDefault oneOfField,
+        use.name ∈ declared) →
+      valueNamesDeclared declared value := by
+  intro fuel
+  induction fuel using Nat.strongRecOn with
+  | ind n ih =>
+    intro path value locationType locationHasDefault oneOfField hfuel huses
+    cases n with
+    | zero => omega
+    | succ m =>
+      cases value with
+      | «variable» name =>
+        simp only [collectValueUses] at huses
+        have h := huses ⟨name, path, locationType, locationHasDefault, oneOfField⟩ (by simp)
+        simpa [valueNamesDeclared] using h
+      | list values =>
+        simp only [collectValueUses] at huses
+        apply valuesNamesDeclared_of_getElem
+        intro i hi
+        apply ih m (by omega) (path ++ [.listItem i]) values[i] (listElementType locationType)
+          false false
+        · have hcount := valueNodeCount_le_valueListCount values i hi
+          simp only [valueNodeCount] at hfuel
+          omega
+        · intro use huse
+          apply huses
+          rw [List.mem_flatten]
+          exact ⟨_, List.mem_mapIdx.mpr ⟨i, hi, rfl⟩, huse⟩
+      | object fields =>
+        simp only [collectValueUses] at huses
+        apply objectFieldsNamesDeclared_of_getElem
+        intro i hi
+        apply ih m (by omega) (path ++ [.objectField i, .value]) fields[i].2 _ _ _
+        · have hcount := valueNodeCount_le_objectFieldCount fields i hi
+          simp only [valueNodeCount] at hfuel
+          omega
+        · intro use huse
+          apply huses
+          rw [List.mem_flatten]
+          exact ⟨_, List.mem_mapIdx.mpr ⟨i, hi, rfl⟩, huse⟩
+      | int text => trivial
+      | float text => trivial
+      | string text => trivial
+      | boolean flag => trivial
+      | null => trivial
+      | enum name => trivial
+
+
+/-- Every variable occurrence collected from an argument list names a declared variable. -/
+private theorem argumentsNamesDeclared_of_uses (schema : Schema) (declared : List String)
+    (basePath : List LocationStep) (declaredInputs : List InputValueDefinition) :
+    ∀ (index : Nat) (arguments : List Argument),
+      (∀ use ∈ collectArgumentUses.go schema basePath declaredInputs index arguments,
+        use.name ∈ declared) →
+      argumentsNamesDeclared declared arguments := by
+  intro index arguments
+  induction arguments generalizing index with
+  | nil => intro _; trivial
+  | cons argument rest ih =>
+    intro huses
+    simp only [collectArgumentUses.go] at huses
+    constructor
+    · apply valueNamesDeclared_of_uses schema declared (valueNodeCount argument.value + 1)
+        (basePath ++ [.argument index, .value]) argument.value _ _ false
+      · omega
+      · intro use huse
+        apply huses
+        rw [List.mem_append]
+        exact Or.inl huse
+    · apply ih (index + 1)
+      intro use huse
+      apply huses
+      rw [List.mem_append]
+      exact Or.inr huse
+
+/-- Every variable occurrence collected from a directive list names a declared variable. -/
+private theorem directivesNamesDeclared_of_uses (schema : Schema) (declared : List String)
+    (basePath : List LocationStep) :
+    ∀ (index : Nat) (directives : List Directive),
+      (∀ use ∈ collectDirectiveUses.go schema basePath index directives, use.name ∈ declared) →
+      directivesNamesDeclared declared directives := by
+  intro index directives
+  induction directives generalizing index with
+  | nil => intro _; trivial
+  | cons directive rest ih =>
+    intro huses
+    simp only [collectDirectiveUses.go] at huses
+    constructor
+    · apply argumentsNamesDeclared_of_uses schema declared
+        (basePath ++ [.directive index]) _ 0 directive.arguments
+      intro use huse
+      apply huses
+      rw [List.mem_append]
+      exact Or.inl huse
+    · apply ih (index + 1)
+      intro use huse
+      apply huses
+      rw [List.mem_append]
+      exact Or.inr huse
+
+
+/-- Flattening a `mapIdx` of lists commutes with mapping names, and the flattened name list
+depends on each element's collected names only. -/
+private theorem mapIdx_flatten_name_congr {α : Type} (values : List α)
+    (f g : Nat → α → List VariableUse)
+    (h : ∀ (i : Nat) (hi : i < values.length),
+      (f i values[i]).map (fun use => use.name) =
+        (g i values[i]).map (fun use => use.name)) :
+    (((values.mapIdx f).flatten).map (fun use => use.name)) =
+      (((values.mapIdx g).flatten).map (fun use => use.name)) := by
+  revert f g
+  induction values with
+  | nil => intro f g h; simp
+  | cons value rest ih =>
+    intro f g h
+    rw [List.mapIdx_cons, List.mapIdx_cons]
+    simp only [List.flatten_cons, List.map_append]
+    congr 1
+    · have := h 0 (by simp)
+      simpa using this
+    · exact ih (f := fun (j : Nat) (x : α) => f (j + 1) x) (g := fun (j : Nat) (x : α) => g (j + 1) x) (by
+        intro i hi
+        have := h (i + 1) (by simp; omega)
+        simpa [List.getElem_cons_succ] using this)
+
+/-- A value's collected variable names do not depend on the location type, the location
+default, or the `oneOf` marker: those affect the uses' metadata, not the occurrences. -/
+private theorem valueUses_name_indep (schema : Schema) :
+    ∀ (fuel : Nat) (path : List LocationStep) (value : Value)
+      (locA locB : Option TypeRef) (defaultA defaultB oneOfA oneOfB : Bool),
+      (collectValueUses schema fuel path value locA defaultA oneOfA).map
+          (fun use => use.name) =
+        (collectValueUses schema fuel path value locB defaultB oneOfB).map
+          (fun use => use.name) := by
+  intro fuel
+  induction fuel using Nat.strongRecOn with
+  | ind n ih =>
+    intro path value locA locB defaultA defaultB oneOfA oneOfB
+    cases n with
+    | zero => simp [collectValueUses]
+    | succ m =>
+      cases value with
+      | «variable» name => simp [collectValueUses]
+      | list values =>
+        simp only [collectValueUses]
+        exact mapIdx_flatten_name_congr values _ _ (by
+          intro i hi
+          exact ih m (Nat.lt_succ_self m) (path ++ [.listItem i]) values[i]
+            (listElementType locA) (listElementType locB) false false false false)
+      | object fields =>
+        simp only [collectValueUses]
+        exact mapIdx_flatten_name_congr fields _ _ (by
+          intro i hi
+          exact ih m (Nat.lt_succ_self m) (path ++ [.objectField i, .value]) fields[i].2
+            _ _ _ _ _ _)
+      | int text => simp [collectValueUses]
+      | float text => simp [collectValueUses]
+      | string text => simp [collectValueUses]
+      | boolean flag => simp [collectValueUses]
+      | null => simp [collectValueUses]
+      | enum name => simp [collectValueUses]
+
+/-- An argument list's collected variable names do not depend on the field's declared
+argument definitions. -/
+private theorem argumentUses_name_indep (schema : Schema) (path : List LocationStep) :
+    ∀ (index : Nat) (arguments : List Argument) (declaredA declaredB : List InputValueDefinition),
+      (collectArgumentUses.go schema path declaredA index arguments).map
+          (fun use => use.name) =
+        (collectArgumentUses.go schema path declaredB index arguments).map
+          (fun use => use.name) := by
+  intro index arguments
+  induction arguments generalizing index with
+  | nil =>
+    intro declaredA declaredB
+    simp [collectArgumentUses.go]
+  | cons argument rest ih =>
+    intro declaredA declaredB
+    simp only [collectArgumentUses.go]
+    rw [List.map_append, List.map_append]
+    congr 1
+    · exact valueUses_name_indep schema (valueNodeCount argument.value + 1)
+        (path ++ [.argument index, .value]) argument.value _ _ _ _ _ _
+    · exact ih (index + 1) declaredA declaredB
+
+/-- The field definition a field occurrence resolves to under its static parent type, as the
+selection collector chooses it. -/
+private def fieldDefinitionChoice (schema : Schema) (parentType : Option String)
+    (name : String) : Option FieldDefinition :=
+  match parentType with
+  | some parent => fieldDefinitionFor schema parent name
+  | none => none
+
+/-- The static parent type of a field occurrence's nested selection set, as the selection
+collector chooses it. -/
+private def fieldChildParent (schema : Schema) (parentType : Option String)
+    (name : String) : Option String :=
+  match fieldDefinitionChoice schema parentType name with
+  | some definition =>
+    if isCompositeTypeRef schema definition.typeRef then some (namedTypeOf definition.typeRef)
+    else none
+  | none => none
+
+/-- The collected variable uses of a field's supplied arguments, under the field's resolved
+declaration when one exists. -/
+private def fieldArgumentUses (schema : Schema) (path : List LocationStep)
+    (arguments : List Argument) (definition? : Option FieldDefinition) : List VariableUse :=
+  match definition? with
+  | some definition => collectArgumentUses schema path arguments definition.arguments
+  | none => collectArgumentUses schema path arguments []
+
+/-- The collected argument names are the same whichever declared-argument branch the field
+resolution takes. -/
+private theorem argumentUses_match_names (schema : Schema) (path : List LocationStep)
+    (arguments : List Argument) :
+    ∀ (definition? : Option FieldDefinition),
+      (fieldArgumentUses schema path arguments definition?).map (fun use => use.name) =
+      (collectArgumentUses schema path arguments []).map (fun use => use.name) := by
+  intro definition?
+  cases definition? with
+  | none => rfl
+  | some definition =>
+    simpa [fieldArgumentUses, collectArgumentUses] using
+      argumentUses_name_indep schema path 0 arguments definition.arguments []
+
+/-- Every variable occurrence collected from an argument list names a declared variable,
+stated over the collected names. -/
+private theorem argumentsNamesDeclared_of_names (schema : Schema) (declared : List String)
+    (path : List LocationStep) (arguments : List Argument) :
+    (∀ name ∈ (collectArgumentUses schema path arguments []).map (fun use => use.name),
+      name ∈ declared) →
+    argumentsNamesDeclared declared arguments := by
+  intro h
+  apply argumentsNamesDeclared_of_uses schema declared path [] 0 arguments
+  intro use huse
+  exact h use.name (List.mem_map.mpr ⟨(use : VariableUse), by simpa [collectArgumentUses] using huse, rfl⟩)
+
+/-- A selection's count is at most the count of the set that contains it. -/
+private theorem selectionSize_le_selectionCount (selections : List Selection) (i : Nat)
+    (hi : i < selections.length) : selectionSize selections[i] ≤ selectionCount selections := by
+  induction selections generalizing i with
+  | nil => simp at hi
+  | cons selection rest ih =>
+    cases i with
+    | zero =>
+      simp only [List.getElem_cons_zero]
+      rw [selectionCount_cons]
+      exact Nat.le_add_right _ _
+    | succ j =>
+      simp only [List.getElem_cons_succ]
+      rw [selectionCount_cons]
+      exact Nat.le_trans (ih j (by simpa using hi)) (Nat.le_add_left _ _)
+
+/-- The variable uses one selection contributes, with the structural path the enclosing
+selection set assigns it. -/
+private def collectSelectionUsesOne (schema : Schema) (fuel : Nat) (parentType : Option String)
+    (path : List LocationStep) (selection : Selection) : List VariableUse :=
+  match selection with
+  | .field _alias name arguments directives selectionSet =>
+    let definition? :=
+      match parentType with
+      | some parent => fieldDefinitionFor schema parent name
+      | none => none
+    let argumentUses :=
+      match definition? with
+      | some definition => collectArgumentUses schema path arguments definition.arguments
+      | none => collectArgumentUses schema path arguments []
+    let directiveUses := collectDirectiveUses schema path directives
+    let childUses :=
+      match selectionSet with
+      | none => []
+      | some inner =>
+        let childParent :=
+          match definition? with
+          | some definition =>
+            if isCompositeTypeRef schema definition.typeRef = true then
+              some (namedTypeOf definition.typeRef)
+            else
+              none
+          | none => none
+        collectSelectionUses schema fuel childParent (path ++ [.selectionSet]) inner
+    argumentUses ++ directiveUses ++ childUses
+  | .inlineFragment typeCondition directives inner =>
+    let nestedParent :=
+      match typeCondition with
+      | some name => some name
+      | none => parentType
+    collectDirectiveUses schema path directives
+      ++ collectSelectionUses schema fuel nestedParent (path ++ [.selectionSet]) inner
+  | .fragmentSpread spread =>
+    collectDirectiveUses schema path spread.directives
+
+/-- A selection set's collected uses are the flattening of its selections' per-selection
+uses. -/
+private theorem collectSelectionUses_eq (schema : Schema) (fuel : Nat)
+    (parentType : Option String) (path : List LocationStep) (selections : List Selection) :
+    collectSelectionUses schema (fuel + 1) parentType path selections =
+      (selections.mapIdx fun index selection =>
+        collectSelectionUsesOne schema fuel parentType (path ++ [.selection index])
+          selection).flatten := rfl
+
+/-- A selection set resolves to declared variables when every use the bounded traversal
+collects does; the per-selection statement carries the selection's own size, so a nested
+selection set inherits the room its enclosing selection leaves. -/
+private theorem selectionSetNamesDeclared_aux (schema : Schema) (declared : List String) :
+    ∀ (fuel : Nat),
+      (∀ (parentType : Option String) (path : List LocationStep) (selections : List Selection),
+        selectionCount selections + 1 ≤ fuel →
+        (∀ use ∈ collectSelectionUses schema fuel parentType path selections,
+          use.name ∈ declared) →
+        selectionSetNamesDeclared declared selections) ∧
+      (∀ (parentType : Option String) (path : List LocationStep) (selection : Selection),
+        selectionSize selection ≤ fuel →
+        (∀ use ∈ collectSelectionUsesOne schema fuel parentType path selection,
+          use.name ∈ declared) →
+        selectionNamesDeclared declared selection) := by
+  intro fuel
+  induction fuel using Nat.strongRecOn with
+  | ind n ih =>
+    cases n with
+    | zero =>
+      refine ⟨?_, ?_⟩
+      · intro parentType path selections hfuel _
+        omega
+      · intro parentType path selection hsize _
+        have := one_le_selectionSize selection
+        omega
+    | succ m =>
+      obtain ⟨ihSet, ihOne⟩ := ih m (Nat.lt_succ_self m)
+      have hSet : ∀ (parentType : Option String) (path : List LocationStep)
+          (selections : List Selection),
+          selectionCount selections + 1 ≤ m + 1 →
+          (∀ use ∈ collectSelectionUses schema (m + 1) parentType path selections,
+            use.name ∈ declared) →
+          selectionSetNamesDeclared declared selections := by
+        intro parentType path selections hfuel huses
+        rw [collectSelectionUses_eq] at huses
+        apply selectionSetNamesDeclared_of_getElem
+        intro i hi
+        apply ihOne parentType (path ++ [.selection i]) selections[i] (by
+          have hcount := selectionSize_le_selectionCount selections i hi
+          omega)
+        intro use huse
+        apply huses
+        rw [List.mem_flatten]
+        exact ⟨_, List.mem_mapIdx.mpr ⟨i, hi, rfl⟩, huse⟩
+      refine ⟨hSet, ?_⟩
+      intro parentType path selection hsize huses
+      match selection with
+      | Selection.field alias name arguments directives inner =>
+        simp only [selectionNamesDeclared.eq_def]
+        simp only [collectSelectionUsesOne] at huses
+        constructor
+        · apply argumentsNamesDeclared_of_names schema declared path arguments
+          intro name' hname'
+          have hbody : name' ∈ (fieldArgumentUses schema path arguments
+              (fieldDefinitionChoice schema parentType name)).map (fun use => use.name) := by
+            rw [argumentUses_match_names schema path arguments
+              (fieldDefinitionChoice schema parentType name)]
+            exact hname'
+          obtain ⟨use, huse, hnameEq⟩ := List.mem_map.mp hbody
+          have hdeclared : use.name ∈ declared := huses use (by
+            rw [List.mem_append, List.mem_append]
+            exact Or.inl (Or.inl huse))
+          rw [← hnameEq]
+          exact hdeclared
+        · constructor
+          · apply directivesNamesDeclared_of_uses schema declared path 0 directives
+            intro use huse
+            apply huses
+            rw [List.mem_append, List.mem_append]
+            exact Or.inl (Or.inr huse)
+          · cases inner with
+            | none => trivial
+            | some innerSet =>
+              dsimp only at huses
+              refine hSet (fieldChildParent schema parentType name)
+                (path ++ [.selectionSet]) innerSet ?_ ?_
+              · have hcount := hsize
+                rw [selectionSize_field] at hcount
+                dsimp only at hcount
+                omega
+              · intro use huse
+                apply huses
+                rw [List.mem_append, List.mem_append]
+                exact Or.inr huse
+
+      | Selection.inlineFragment typeCondition directives innerSet =>
+        simp only [selectionNamesDeclared.eq_def]
+        simp only [collectSelectionUsesOne] at huses
+        cases typeCondition with
+        | none =>
+          constructor
+          · apply directivesNamesDeclared_of_uses schema declared path 0 directives
+            intro use huse
+            apply huses
+            rw [List.mem_append]
+            exact Or.inl huse
+          · dsimp only at huses
+            apply hSet parentType (path ++ [.selectionSet]) innerSet ?_ ?_
+            · have hcount := hsize
+              rw [selectionSize_inlineFragment] at hcount
+              omega
+            · intro use huse
+              apply huses
+              rw [List.mem_append]
+              exact Or.inr huse
+        | some condition =>
+          constructor
+          · apply directivesNamesDeclared_of_uses schema declared path 0 directives
+            intro use huse
+            apply huses
+            rw [List.mem_append]
+            exact Or.inl huse
+          · dsimp only at huses
+            apply hSet (some condition) (path ++ [.selectionSet]) innerSet ?_ ?_
+            · have hcount := hsize
+              rw [selectionSize_inlineFragment] at hcount
+              omega
+            · intro use huse
+              apply huses
+              rw [List.mem_append]
+              exact Or.inr huse
+      | Selection.fragmentSpread spread =>
+        simp only [selectionNamesDeclared.eq_def]
+        simp only [collectSelectionUsesOne] at huses
+        apply directivesNamesDeclared_of_uses schema declared path 0 spread.directives
+        intro use huse
+        exact huses use huse
+
+/-- The `pure` of `Except` is its success constructor. -/
+private theorem except_pure_ok {ε α : Type} (a : α) : (pure a : Except ε α) = .ok a := rfl
+
+/-- Decompose a successful `Except` bind: the left computation succeeded with a value that
+the continuation maps to the observed success. -/
+private theorem except_bind_eq_ok {ε α β : Type} (x : Except ε α) (f : α → Except ε β)
+    (b : β) : (x >>= f) = .ok b ↔ ∃ a, x = .ok a ∧ f a = .ok b := by
+  cases x with
+  | ok a =>
+    have h : (Except.ok a >>= f) = f a := rfl
+    rw [h]
+    simp
+  | error e =>
+    have h : (Except.error e >>= f) = Except.error e := rfl
+    rw [h]
+    simp
+
+/-- The collected uses of one operation are declared exactly when its directives, its
+selection tree, and the directives and selection trees of its reachable fragments are. -/
+private theorem operationNamesDeclared_of_uses (schema : Schema)
+    (fragments : List (Nat × FragmentDefinition)) (spreadFuel : Nat) (index : Nat)
+    (operation : OperationDefinition) (declared : List String)
+    (huses : ∀ use ∈ operationUses schema fragments spreadFuel [.definition index] operation,
+      use.name ∈ declared) :
+    directivesNamesDeclared declared operation.directives ∧
+      selectionSetNamesDeclared declared operation.selectionSet ∧
+      (∀ entry, entry ∈ reachableFragments fragments spreadFuel
+          (collectSpreadNames (selectionCount operation.selectionSet + 1)
+            operation.selectionSet) [] [] →
+        directivesNamesDeclared declared entry.2.directives ∧
+          selectionSetNamesDeclared declared entry.2.selectionSet) := by
+  unfold operationUses at huses
+  constructor
+  · apply directivesNamesDeclared_of_uses schema declared [.definition index] 0
+    intro use huse
+    apply huses
+    rw [List.mem_append]
+    exact Or.inl (List.mem_append_left _ huse)
+  constructor
+  · exact (selectionSetNamesDeclared_aux schema declared
+      (selectionCount operation.selectionSet + 1)).1
+      (rootParentType schema operation.operationType) ([.definition index] ++ [.selectionSet])
+      operation.selectionSet (Nat.le_refl _) (by
+        intro use huse
+        apply huses
+        rw [List.mem_append]
+        exact Or.inl (List.mem_append_right _ huse))
+  · intro entry hentry
+    have hentryUses := huses
+    constructor
+    · apply directivesNamesDeclared_of_uses schema declared [.definition entry.1] 0
+      intro use huse
+      apply hentryUses
+      rw [List.mem_append]
+      right
+      rw [List.mem_flatMap]
+      exact ⟨entry, hentry, List.mem_append_left _ huse⟩
+    · exact (selectionSetNamesDeclared_aux schema declared
+        (selectionCount entry.2.selectionSet + 1)).1
+        (some entry.2.typeCondition) ([.definition entry.1] ++ [.selectionSet])
+        entry.2.selectionSet (Nat.le_refl _) (by
+          intro use huse
+          apply hentryUses
+          rw [List.mem_append]
+          right
+          rw [List.mem_flatMap]
+          exact ⟨entry, hentry, List.mem_append_right _ huse⟩)
+
+/-- A usage error occurs exactly when a collected use names no declaration of its
+operation; a successful run therefore declares every collected use. -/
+private theorem usageErrors_sound (context : Context) (definitions : List VariableDefinition) :
+    ∀ (uses : List VariableUse),
+      usageErrors context definitions uses = .ok [] →
+      ∀ use ∈ uses, (findDeclaration definitions use.name).isSome := by
+  intro uses
+  induction uses with
+  | nil => intro _ use hmem; cases hmem
+  | cons use rest ih =>
+    intro h
+    simp only [usageErrors, usageErrors.go] at h
+    split at h
+    · rename_i hrule
+      -- no invalid usage: every use names a declaration
+      simp only [except_bind_eq_ok, Except.ok.injEq] at h
+      obtain ⟨here, hhere, tail, htail, hnil⟩ := h
+      simp only [except_pure_ok, Except.ok.injEq] at hhere
+      rw [← hhere] at hnil
+      simp only [List.nil_append] at hnil
+      rw [hnil] at htail
+      intro use' hmem
+      rcases List.mem_cons.mp hmem with rfl | hmem
+      · cases hfind : findDeclaration definitions use'.name with
+        | none =>
+          rw [hfind] at hrule
+          simp at hrule
+        | some definition => rfl
+      · exact ih htail use' hmem
+    · rename_i rule hrule
+      -- an invalid usage: the emitted error contradicts the empty result
+      simp only [except_bind_eq_ok, Except.ok.injEq] at h
+      obtain ⟨position, _hposition, here, hhere, _tail, _htail, hnil⟩ := h
+      simp only [except_pure_ok, Except.ok.injEq] at hhere
+      rw [← hhere] at hnil
+      simp at hnil
+
+/-- A successful operation validation leaves no usage error. -/
+private theorem validateOperation_usages_nil (context : Context) (index : Nat)
+    (operation : OperationDefinition) :
+    validateOperation context index operation = .ok [] →
+      usageErrors context operation.variableDefinitions
+        (operationUses context.schema context.fragments context.spreadFuel
+          [.definition index] operation) = .ok [] := by
+  intro h
+  simp only [validateOperation, except_bind_eq_ok, Except.ok.injEq] at h
+  obtain ⟨declarations, _hdeclarations, usages, husages, unused, _hunused, hnil⟩ := h
+  simp only [List.append_eq_nil_iff] at hnil
+  obtain ⟨⟨_hdeclarationsNil, husagesNil⟩, _hunusedNil⟩ := hnil
+  rw [husagesNil] at husages
+  exact husages
+
+/-- A successful document validation leaves no usage error on any operation it holds. -/
+private theorem validateDefinitions_usages_nil (context : Context) :
+    ∀ (start : Nat) (definitions : List Definition),
+      validateDefinitions.go context start definitions = .ok [] →
+      ∀ (i : Nat) (operation : OperationDefinition),
+        definitions[i]? = some (Definition.operation operation) →
+        usageErrors context operation.variableDefinitions
+          (operationUses context.schema context.fragments context.spreadFuel
+            [.definition (start + i)] operation) = .ok [] := by
+  intro start definitions
+  induction definitions generalizing start with
+  | nil => intro _ i operation hmem; cases hmem
+  | cons definition rest ih =>
+    intro h i operation hmem
+    simp only [validateDefinitions.go] at h
+    split at h
+    · -- operation definition
+      simp only [except_bind_eq_ok, Except.ok.injEq] at h
+      obtain ⟨here, hhere, there, hthere, hnil⟩ := h
+      simp only [List.append_eq_nil_iff] at hnil
+      obtain ⟨hhereNil, hthereNil⟩ := hnil
+      rw [hhereNil] at hhere
+      rw [hthereNil] at hthere
+      cases i with
+      | zero =>
+        simp only [List.getElem?_cons_zero, Option.some.injEq] at hmem
+        cases hmem
+        simpa using validateOperation_usages_nil context start operation hhere
+      | succ j =>
+        simp only [List.getElem?_cons_succ] at hmem
+        have := ih (start + 1) hthere j operation hmem
+        simpa [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using this
+    · -- fragment definition
+      simp only [except_bind_eq_ok, Except.ok.injEq] at h
+      obtain ⟨here, hhere, there, hthere, hnil⟩ := h
+      simp only [except_pure_ok, Except.ok.injEq] at hhere
+      simp only [List.append_eq_nil_iff] at hnil
+      obtain ⟨_, hthereNil⟩ := hnil
+      rw [hthereNil] at hthere
+      cases i with
+      | zero =>
+        simp only [List.getElem?_cons_zero] at hmem
+        cases hmem
+      | succ j =>
+        simp only [List.getElem?_cons_succ] at hmem
+        have := ih (start + 1) hthere j operation hmem
+        simpa [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using this
+
+/-- A deduplicated error array is empty exactly when the original list was. -/
+private theorem dedupeErrors_cons_ne_nil (error : VariableError) (rest : List VariableError) :
+    dedupeErrors (error :: rest) ≠ [] := by
+  unfold dedupeErrors
+  simp only [dedupeErrors.go]
+  simp
+
+private theorem eq_nil_of_dedupeErrors_toArray_eq_empty (errors : List VariableError)
+    (h : (dedupeErrors errors).toArray = #[]) : errors = [] := by
+  cases errors with
+  | nil => rfl
+  | cons error rest =>
+    have hne := dedupeErrors_cons_ne_nil error rest
+    have hnil : dedupeErrors (error :: rest) = [] := by
+      have := congrArg Array.toList h
+      simpa using this
+    exact absurd hnil hne
+
+/-- An operation that occurs in a definition list has an index at which it appears. -/
+private theorem exists_operation_index {definitions : List Definition}
+    {operation : OperationDefinition} (hmem : Definition.operation operation ∈ definitions) :
+    ∃ (index : Nat), definitions[index]? = some (Definition.operation operation) := by
+  induction definitions with
+  | nil => cases hmem
+  | cons definition rest ih =>
+    rcases List.mem_cons.mp hmem with hd | hmem
+    · subst hd
+      exact ⟨0, by simp⟩
+    · rcases ih hmem with ⟨j, hj⟩
+      exact ⟨j + 1, by simpa using hj⟩
+
+/-- Variable validation is sound: when `validateVariables` reports no error, every variable
+occurrence an operation can reach names one of that operation's declarations. -/
+theorem validateVariablesSound (schema : Schema) (located : LocatedDocument)
+    (h : validateVariables schema located = .ok #[]) :
+    operationVariableReferencesDeclared located.document := by
+  intro operation hmem
+  simp only [validateVariables, except_bind_eq_ok, Except.ok.injEq] at h
+  obtain ⟨errors, herrors, hdedupe⟩ := h
+  have herrorsNil : errors = [] := eq_nil_of_dedupeErrors_toArray_eq_empty errors hdedupe
+  rw [herrorsNil] at herrors
+  -- locate the operation's index in the definition list
+  obtain ⟨index, hindex⟩ := exists_operation_index hmem
+  let context : Context :=
+    { schema := schema
+      located := located
+      fragments := fragmentDefinitions located.document
+      spreadFuel := documentSelectionCount located.document + 1 }
+  have husages := validateDefinitions_usages_nil context
+    0 located.document.definitions herrors index operation hindex
+  have hdeclared : ∀ use ∈ operationUses context.schema context.fragments context.spreadFuel
+      [.definition (0 + index)] operation,
+      use.name ∈ operation.variableDefinitions.map (fun definition => definition.name) := by
+    intro use huse
+    have hsome := usageErrors_sound context
+      operation.variableDefinitions _ husages use huse
+    cases hfind : findDeclaration operation.variableDefinitions use.name with
+    | none => rw [hfind] at hsome; simp at hsome
+    | some definition =>
+      apply List.mem_map.mpr
+      refine ⟨definition, ?_, ?_⟩
+      · exact List.mem_of_find?_eq_some hfind
+      · have hfind' := hfind
+        simp only [findDeclaration] at hfind'
+        simpa using List.find?_some hfind' 
+  have hdeclared' : ∀ use ∈ operationUses context.schema context.fragments context.spreadFuel
+      [.definition index] operation,
+      use.name ∈ operation.variableDefinitions.map (fun definition => definition.name) := by
+    simpa using hdeclared
+  exact operationNamesDeclared_of_uses context.schema context.fragments context.spreadFuel
+    index operation (operation.variableDefinitions.map fun definition => definition.name)
+    hdeclared' 
+
 end GraphQL.Validation
