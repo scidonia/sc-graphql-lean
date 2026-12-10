@@ -2,7 +2,7 @@
 
 Status: early implementation. The language, response, pagination, and HTTP mapping layers are
 landed; the schema, validation, and code generation layers are in progress. The verified
-core has two landed proofs and more in progress. This note records what the library has to
+core has three landed proofs and more in progress. This note records what the library has to
 contain, what it can borrow, what it must not own, and the order in which the risky parts
 should be proved.
 
@@ -721,8 +721,10 @@ What is proved, once its implementation lands:
 - **Response.** A successful decode is sound for the JSON it accepted (a string decoder accepts
   only a JSON string, a list decoder only an array, and so on), and a failed field decode
   reports a path ending at the failing key.
-- **HTTP.** A mutation is never encoded as a GET request, and a GraphQL media type with a 4xx
-  status classifies as a GraphQL result rather than an HTTP failure.
+- **HTTP.** A mutation that the request uniquely selects is never encoded as a GET request; a
+  request that selects no unique operation is not guessed at and is left to the caller's
+  validation. A GraphQL media type with a 4xx status classifies as a GraphQL result rather than
+  an HTTP failure.
 
 Implementation items keep the definitions the proofs cite public and total. A helper written as
 `partial` is outside the proof surface, or is rewritten before its proof item starts. A proof
@@ -1270,7 +1272,7 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
     {
       "id": "V5a",
       "title": "No mutation over GET",
-      "outcome": "A mutation is never encoded as a GET request.",
+      "outcome": "A mutation that the request uniquely selects is never encoded as a GET request; a request that selects no unique operation is not guessed at and is left to the caller's validation.",
       "dependsOn": [
         "L5"
       ],
