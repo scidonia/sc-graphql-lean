@@ -2,7 +2,7 @@
 
 Status: implementation continuing. The language, schema, validation, response, pagination,
 HTTP mapping, code generation, and the pure SSE and incremental protocol cores are landed; the
-WebSocket protocol core and the transport packages are in progress. The verified core has five
+WebSocket protocol core and the transport packages are in progress. The verified core has six
 landed proofs and more in progress. This note records what the library has to
 contain, what it can borrow, what it must not own, and the order in which the risky parts
 should be proved.
