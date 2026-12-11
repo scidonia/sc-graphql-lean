@@ -1138,7 +1138,7 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "id": "T4",
       "title": "LeanIn service-model client",
       "outcome": "A GraphQL client that runs as a LeanIn service: operations accepted as service requests with handlers performing the exchange, cancellation and drain through the service's stop handles, and subscriptions exposed as service handles - no custom loop in the library.",
-      "dependsOn": ["T2", "T3a", "T3b", "L5"],
+      "dependsOn": ["T2", "T3b", "L5"],
       "consumes": ["LANG", "RESP"],
       "ownedPaths": ["packages/client-service-leanin/", "tests/service/", "fixtures/service/"],
       "profile": "Standard",
