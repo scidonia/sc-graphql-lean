@@ -64,8 +64,12 @@ The cases:
   `Session.receive` reports that clean carrier end as `Inbound.ended`, and the phase read from the
   same returned session's connection is `closed`.
 
-The clock is read only by the transport's own read bounds and by the compile wait. A correct
-exchange finishes well inside the carrier reads established at connect. Every case's peer is
+The clock is read only by the harness's own watchdog and compile waits and by the transport's own
+read bounds. A correct exchange finishes well inside the carrier reads established at connect and
+inside the watchdog's peer-output budget. A peer-output read that does not finish inside its
+operation's watchdog is a setup failure: the peer is stopped and reaped, the blocked read task is
+joined within a bounded settle window, the temporary directory is removed, and the run stops
+before any later case. Every case's peer is
 stopped and reaped and its temporary directory removed, whether the case passed or failed; a
 step that cannot be confirmed is reported and the run stops there instead of starting another
 case, so a miss cannot leave a process behind or race a later case.
@@ -83,14 +87,28 @@ abbrev CheckExecutor := LeanIn.Runtime.Executor 256
 
 /-! ## Reporting -/
 
+/-- The phrase every peer-output setup timeout carries, so the suite can tell an unrunnable
+harness from a case whose assertion failed. -/
+private def setupTimeoutMarker : String := "harness/setup timeout"
+
+/-- A setup timeout is thrown as `IO.Error.timeExpired` and carries the marker, so `runCase`
+re-raises it instead of reporting it as a case assertion failure. -/
+private def isSetupTimeout (error : IO.Error) : Bool :=
+  match error with
+  | .timeExpired _ details => details.contains setupTimeoutMarker
+  | _ => false
+
 /-- Run one case body and print exactly one `PASS` or `FAIL` row. The body stops at its own first
-failed assertion, so a `FAIL` row names the assertion that did not hold. -/
+failed assertion, so a `FAIL` row names the assertion that did not hold. A setup timeout is not an
+assertion failure: it is re-raised so the run stops before a later case can start. -/
 private def runCase (name : String) (body : IO Unit) : IO Bool := do
   try
     body
     IO.println s!"PASS {name}"
     pure true
   catch error => do
+    if isSetupTimeout error then
+      throw error
     IO.println s!"FAIL {name}: {error}"
     pure false
 
@@ -237,6 +255,52 @@ private def awaitTask {α : Type} (millis : Nat) (task : Task α) : IO (Option �
   else
     pure none
 
+/-- The peer-output watchdog budget for an ordinary check operation. One deadline spans the
+initial `PORT` row and every later peer row of that operation, never resetting per byte or read;
+a correct local exchange finishes well inside it. -/
+private def peerOperationMillis : Nat := 10000
+
+/-- The shorter budget the hidden timeout self-check uses, so its expected expiry is quick. -/
+private def timeoutReadMillis : Nat := 2000
+
+/-- The distinct failure the peer-output watchdog reports. It names the confirmed peer cleanup and
+the read task's settlement, and `runCase` re-raises it as a setup failure rather than a case
+assertion red. -/
+private def peerReadTimeout (label : String) (millis : Nat)
+    (cleanup settle : String) : IO.Error :=
+  .timeExpired 0 s!"{label}: {setupTimeoutMarker}: the peer-output read did not finish within \
+    {millis} ms; {cleanup}; {settle}"
+
+/-- Run one peer-output line read under a shared monotonic deadline. The read runs in a task so the
+calling thread, which owns the carrier loop, can stop the peer when the deadline expires; the task
+is then joined within `settleBound`, and the setup failure reports whether the peer was stopped and
+reaped and whether the blocked read settled. -/
+private def boundedReadLine (label : String) (millis : Nat) (deadline : Nat)
+    (stop : IO (Array String)) (onTimeout : IO Unit) (handle : IO.FS.Handle) (limit : Nat) :
+    IO String := do
+  let task ← IO.asTask (readLineFrom handle limit)
+  let mut finished := false
+  while !finished && (← IO.monoMsNow) < deadline do
+    match ← IO.getTaskState task with
+    | .finished => finished := true
+    | _ => IO.sleep 5
+  if finished then
+    match ← IO.wait task with
+    | .ok row => pure row
+    | .error error => throw error
+  else do
+    onTimeout
+    let failures ← stop
+    let cleanup :=
+      if failures.isEmpty then "the peer was stopped and reaped"
+      else s!"the peer cleanup could not be confirmed ({describeFailures failures})"
+    let settle ←
+      match ← awaitTask settleBound task with
+      | some (.ok _) => pure "the blocked read task settled"
+      | some (.error error) => pure s!"the blocked read task failed: {error}"
+      | none => pure s!"the blocked read task did not settle within {settleBound} ms"
+    throw (peerReadTimeout label millis cleanup settle)
+
 /-- Compile the tracked peer into a temporary directory, run `body` with the executable, and
 remove the directory when the body is done. `cc` runs in its own process group so a stop also
 terminates a stalled compiler rather than leaving it holding the stderr pipe. A compile failure
@@ -244,9 +308,15 @@ reports the compiler's own output, and a temporary directory that cannot be remo
 run rather than leaving residue behind. `injectCleanupFailure` lets the abort self-check report a
 failed removal after the real removal has run. -/
 private def withPeerProgram (millis : Nat) (label : String)
-    (body : System.FilePath → IO Unit) (injectCleanupFailure : Bool := false) : IO Unit := do
+    (body : System.FilePath → IO Unit) (injectCleanupFailure : Bool := false)
+    (observeTemp : System.FilePath → IO Unit := fun _ => pure ()) : IO Unit := do
   let source ← locatePeerSource
   let tempDir ← IO.FS.createTempDir
+  try
+    observeTemp tempDir
+  catch error => do
+    requireCleanup label (← removeTempReporting tempDir)
+    throw error
   let executable := tempDir / "graphql-ws-leanin-peer"
   let cc ←
     try
@@ -311,10 +381,13 @@ private structure Peer where
 /-- Start one fresh peer process in `mode` for `body`, and stop and reap it when the body is
 done, whether it succeeded or failed. The peer binds only `127.0.0.1`. The body runs on the
 calling thread, which is the thread that owns the carrier loop the session's operations are
-driven on. A stop or reap that cannot be confirmed aborts the run instead of leaving a process
-behind to race a later case. -/
+driven on. One `millis` watchdog deadline spans the initial `PORT` row and every later row the
+body reads, so a peer that stops writing cannot hold the case open; on expiry the peer is stopped
+and reaped, the blocked read task is joined within `settleBound`, and the distinct setup timeout
+is raised for the suite to report after the outer temporary-directory cleanup. A stop or reap that
+cannot be confirmed aborts the run instead of leaving a process behind to race a later case. -/
 private def withPeer (label : String) (executable : System.FilePath)
-    (mode : String) (body : Peer → IO Unit) : IO Unit := do
+    (mode : String) (body : Peer → IO Unit) (millis : Nat := peerOperationMillis) : IO Unit := do
   let child ←
     try
       IO.Process.spawn {
@@ -325,9 +398,20 @@ private def withPeer (label : String) (executable : System.FilePath)
         stderr := .null }
     catch error =>
       throw (IO.userError s!"{label}: the loopback peer could not be started: {error}")
-  let stopPeer : IO (Array String) := stopAndReap "the peer" child
+  let timeoutStarted ← IO.mkRef false
+  let stopped ← IO.mkRef (none : Option (Array String))
+  let stopPeer : IO (Array String) := do
+    match ← stopped.get with
+    | some failures => pure failures
+    | none => do
+        let failures ← stopAndReap "the peer" child
+        stopped.set (some failures)
+        pure failures
+  let deadline := (← IO.monoMsNow) + millis
+  let readRow (limit : Nat) : IO String :=
+    boundedReadLine label millis deadline stopPeer (timeoutStarted.set true) child.stdout limit
   try
-    let portRow ← readLineFrom child.stdout 128
+    let portRow ← readRow 128
     let text := portRow.trimAscii.toString
     let port? : Option Nat :=
       if text.startsWith "PORT " then (text.drop 5).toString.toNat? else none
@@ -337,11 +421,17 @@ private def withPeer (label : String) (executable : System.FilePath)
         s!"{label}: the loopback peer printed {reprStr text} instead of a port row")
     | some port =>
       let nextLine : IO String := do
-        let row ← readLineFrom child.stdout 65536
+        let row ← readRow 65536
         pure row.trimAscii.toString
       body { port, nextLine }
   finally
-    requireCleanup label (← stopPeer)
+    let failures ← stopPeer
+    -- A timeout already stopped and reaped the peer and carries any cleanup failure in its own
+    -- diagnostic; the outer finalizer must remove the temporary directory before the run aborts,
+    -- so the exit-taking guard is left to that path. Every other failure keeps the established
+    -- fail-closed cleanup report.
+    unless (← timeoutStarted.get) do
+      requireCleanup label failures
 
 /-! ## Cleanup abort self-check -/
 
@@ -902,42 +992,138 @@ private def caseLi10 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : 
 
 /-! ## Entry point -/
 
-private def runSelected (cases : List (String × IO Bool)) (only? : Option String) : IO UInt32 := do
+/-- Run a list of case actions in order. A setup timeout thrown from one action propagates here,
+so no later action runs. -/
+private def runActions (actions : List (String × IO Bool)) : IO Bool := do
   let mut ok := true
-  for (name, action) in cases do
-    if only?.isNone || only? == some name then
-      ok := (← action) && ok
+  for (_, action) in actions do
+    ok := (← action) && ok
+  pure ok
+
+private def runSelected (cases : List (String × IO Bool)) (only? : Option String) : IO UInt32 := do
+  let selected :=
+    match only? with
+    | none => cases
+    | some name => cases.filter (fun entry => entry.1 == name)
+  let ok ← runActions selected
   LeanIn.Runtime.Io.stop
   pure (if ok then 0 else 1)
 
+/-- Deterministically exercise the peer-output watchdog. A normal `LI1` case and a later sentinel
+action run first in the same invocation, so the sentinel detector is affirmative on the healthy
+read path. Then a fresh `li1` peer prints `PORT` and waits for a handshake the body never begins,
+so `peer.nextLine` can only end when the watchdog stops the peer. The check requires body entry
+after the port row, the distinct bound diagnostic, a confirmed peer stop and reap, a settled read
+task, the recorded temporary directory gone after the outer finalizer, and the later sentinel
+action absent, so a passing check shows the setup abort stopped the run with no residue. -/
+private def timeoutReadCheck : IO Bool := do
+  let fail (detail : String) : IO Bool := do
+    IO.println s!"FAIL timeout-read: {detail}"
+    pure false
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let sentinel ← IO.mkRef false
+  let sentinelAction : IO Bool :=
+    runCase "timeout-read-sentinel" (sentinel.set true)
+  let controlAction : IO Bool :=
+    runCase "timeout-read-control"
+      (LeanIn.Runtime.withCarrierLoop fun lp => caseLi1 lp e)
+  let controlOk ←
+    runActions [("timeout-read-control", controlAction),
+      ("timeout-read-sentinel", sentinelAction)]
+  if !controlOk then
+    return ← fail "the normal peer-row control did not pass"
+  unless (← sentinel.get) do
+    return ← fail "the sentinel detector was absent in the normal peer-row control"
+  sentinel.set false
+  let enteredBody ← IO.mkRef false
+  let tempSeen ← IO.mkRef (none : Option System.FilePath)
+  let tempPresent ← IO.mkRef false
+  let started ← IO.monoMsNow
+  let timeoutAction : IO Bool :=
+    runCase "timeout-read" do
+      withPeerProgram 120000 "timeout-read" (fun executable => do
+          withPeer "timeout-read" executable "li1" (fun peer => do
+              enteredBody.set true
+              let _ ← peer.nextLine)
+            (millis := timeoutReadMillis))
+        (observeTemp := fun dir => do
+          tempSeen.set (some dir)
+          tempPresent.set (← System.FilePath.pathExists dir))
+  let outcome ←
+    try
+      let _ ← runActions [("timeout-read", timeoutAction),
+        ("timeout-read-sentinel", sentinelAction)]
+      pure none
+    catch error => pure (some error)
+  let elapsed := (← IO.monoMsNow) - started
+  if !(← enteredBody.get) then
+    return ← fail "the watchdog expired before the body read the port row"
+  match outcome with
+  | none => fail "the peer-output read did not report a setup timeout"
+  | some error =>
+      let message := toString error
+      if !isSetupTimeout error then
+        fail s!"the read reported {reprStr message} instead of a setup timeout"
+      else if !message.contains s!"did not finish within {timeoutReadMillis} ms" then
+        fail s!"the setup timeout did not report its bound: {reprStr message}"
+      else if !message.contains "the peer was stopped and reaped" then
+        fail s!"the setup timeout did not confirm the peer stop and reap: {reprStr message}"
+      else if !message.contains "the blocked read task settled" then
+        fail s!"the setup timeout did not confirm the blocked read settled: {reprStr message}"
+      else if ← sentinel.get then
+        fail "a later case ran after the timeout abort"
+      else
+        match ← tempSeen.get with
+        | none => fail "the temporary directory was not observed while the peer was active"
+        | some tempDir =>
+            if !(← tempPresent.get) then
+              fail s!"the temporary directory {tempDir} was absent while the peer was active"
+            else if ← System.FilePath.pathExists tempDir then
+              fail s!"the temporary directory {tempDir} survived the timeout cleanup"
+            else do
+              IO.println s!"PASS timeout-read: the body reached its peer row read, the watchdog \
+                stopped and reaped the peer and joined the blocked read task, the outer finalizer \
+                removed the temporary directory, and the later sentinel case did not run \
+                ({elapsed} ms)"
+              pure true
+
 def runCases (only? : Option String) : IO UInt32 := do
-  match only? with
-  | some "--cleanup-failure-abort-check" =>
-      -- Only reached when the run wrongly continued: the abort itself exits with a status of 1.
-      if ← cleanupFailureAbortCheck then pure 0 else pure 3
-  | _ => do
-    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-    let cases : List (String × IO Bool) := [
-      ("LI1", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI1" (caseLi1 lp e)),
-      ("LI2", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI2" (caseLi2 lp e)),
-      ("LI3", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI3" (caseLi3 lp e)),
-      ("LI4", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI4" (caseLi4 lp e)),
-      ("LI5", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI5" (caseLi5 lp e)),
-      ("LI6", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI6" (caseLi6 lp e)),
-      ("LI7", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI7" (caseLi7 lp e)),
-      ("LI8", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI8" (caseLi8 lp e)),
-      ("LI9", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI9" (caseLi9 lp e)),
-      ("LI10", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI10" (caseLi10 lp e))]
+  try
     match only? with
-    | some requested =>
-        if cases.any (fun entry => entry.1 == requested) then
-          runSelected cases only?
-        else do
-          let supported := String.intercalate ", " (cases.map (fun entry => entry.1))
-          IO.println s!"FAIL CASE: {reprStr requested} is not a supported case name; \
-            supported names are: {supported}"
-          pure 1
-    | none => runSelected cases none
+    | some "--timeout-read-check" =>
+        if ← timeoutReadCheck then pure 0 else pure 1
+    | some "--cleanup-failure-abort-check" =>
+        -- Only reached when the run wrongly continued: the abort itself exits with a status of 1.
+        if ← cleanupFailureAbortCheck then pure 0 else pure 3
+    | _ => do
+      let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let cases : List (String × IO Bool) := [
+        ("LI1", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI1" (caseLi1 lp e)),
+        ("LI2", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI2" (caseLi2 lp e)),
+        ("LI3", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI3" (caseLi3 lp e)),
+        ("LI4", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI4" (caseLi4 lp e)),
+        ("LI5", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI5" (caseLi5 lp e)),
+        ("LI6", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI6" (caseLi6 lp e)),
+        ("LI7", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI7" (caseLi7 lp e)),
+        ("LI8", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI8" (caseLi8 lp e)),
+        ("LI9", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI9" (caseLi9 lp e)),
+        ("LI10", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI10" (caseLi10 lp e))]
+      match only? with
+      | some requested =>
+          if cases.any (fun entry => entry.1 == requested) then
+            runSelected cases only?
+          else do
+            let supported := String.intercalate ", " (cases.map (fun entry => entry.1))
+            IO.println s!"FAIL CASE: {reprStr requested} is not a supported case name; \
+              supported names are: {supported}"
+            pure 1
+      | none => runSelected cases none
+  catch error =>
+    if isSetupTimeout error then
+      IO.eprintln s!"HARNESS {error}"
+      pure 1
+    else
+      throw error
 
 def run (args : List String) : IO UInt32 :=
   match args with
