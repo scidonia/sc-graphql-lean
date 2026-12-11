@@ -1,7 +1,8 @@
 # sc-graphql-lean
 
-A pure GraphQL library for Lean 4: the language, schema, validation, response decoding, and
-GraphQL-over-HTTP mapping, with transport seams separate from the core.
+A pure GraphQL library for Lean 4: the language, schema, validation, response decoding,
+GraphQL-over-HTTP mapping, and the loop-free SSE and incremental protocol cores, with transport
+seams separate from the core.
 
 The core has no runtime dependency. It models executable documents and the schema, validates an
 operation, decodes a response envelope, and maps a request and response over HTTP. Transport

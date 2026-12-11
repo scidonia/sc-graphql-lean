@@ -1,8 +1,9 @@
 # A GraphQL client for Lean — feasibility, layering, and where the loops live
 
-Status: early implementation. The language, response, pagination, and HTTP mapping layers are
-landed; the schema, validation, and code generation layers are in progress. The verified
-core has five landed proofs and more in progress. This note records what the library has to
+Status: implementation continuing. The language, schema, validation, response, pagination,
+HTTP mapping, code generation, and the pure SSE and incremental protocol cores are landed; the
+WebSocket protocol core and the transport packages are in progress. The verified core has five
+landed proofs and more in progress. This note records what the library has to
 contain, what it can borrow, what it must not own, and the order in which the risky parts
 should be proved.
 
@@ -158,8 +159,10 @@ adapter owns sockets, clocks, executors, and failure classes.
   error* (partial data with a propagated null).
 - `GraphQL.Protocol.Http`: request JSON, `Accept` and `Content-Type` selection, status
   classification, and the legacy-`application/json` fallback.
-- `GraphQL.Incremental`: the pure merge for `@defer` / `@stream` payloads. Optional, useful
-  later, and independent of any particular transport.
+- `GraphQL.Protocol.Sse`: the SSE subscription event payloads (`next`/`complete`/`error`), the
+  `text/event-stream` framing, and the SSE-specific POST mapping.
+- `GraphQL.Incremental`: the pure merge for `@defer` / `@stream` payloads, independent of any
+  particular transport.
 
 The response decoder must preserve partial data. A client that turns any `errors` array into a
 thrown failure loses the value GraphQL deliberately returns. The result type must also keep the
@@ -217,9 +220,10 @@ loading to elaboration and is not the right first move.
 
 ### 4.4 Protocol
 
-`GraphQL.Protocol.Http` is four pure mappings over the pure `Http.Value` vocabulary — `Method`,
-`Header`, `Status`, `Url`, `Query`, and the `Request`/`Response` values — with the raw query
-component preserved for GET. They use the pure `Http.Value` vocabulary; the `Http.Wire`
+`GraphQL.Protocol.Http` and `GraphQL.Protocol.Sse` are the pure mappings over the pure
+`Http.Value` vocabulary — `Method`, `Header`, `Status`, `Url`, `Query`, and the
+`Request`/`Response` values — with the raw query component preserved for GET, and the SSE mapping
+binding `Accept: text/event-stream` to its own POST request. They use the pure `Http.Value` vocabulary; the `Http.Wire`
 surface is permitted where a codec's constants are needed, but the mappings perform no HTTP
 wire framing. They import no `Http.Session`, `Http.Engine`, or transport adapter. A client
 adapter converts its GraphQL request to the `Http.Request` these mappings produce and runs a
@@ -346,8 +350,9 @@ progress for several subscriptions without that pump and an explicit queue polic
 deferred.
 
 Incremental delivery is the same shape: a stream of JSON payloads, each merged into the prior
-response tree. The merge is pure and testable; the read loop belongs to the adapter. Do not
-build either until a consumer needs it.
+response tree. The merge is pure and testable; the read loop belongs to the adapter. Both cores
+are built as items T2 (WebSocket) and T2b (SSE/incremental) over that pure-merge shape, with the
+transport adapters still to follow.
 
 ### 5.2.1 The transport choice is not an HTTP/2 question
 
@@ -376,10 +381,9 @@ standardised for GraphQL subscriptions; like `graphql-transport-ws` it is a comm
 so it stays behind the same transport seam. The HTTP primitive now exists in sc-http-lean
 (`Http.Sse`: the event-stream parser, serializer, and reconnection state, with
 `Carrier.exchangeStream` providing incremental response pieces on `transport-std` and
-`transport-leanin`, not `transport-curl`). The GraphQL SSE and incremental-delivery core is
-planned as item T2b over that seam, with the transport adapter to follow; keep the subscription
-machine's inbound generic enough that an SSE driver can feed it. No reader-facing advertisement
-until the staged contracts exist.
+`transport-leanin`, not `transport-curl`). The GraphQL SSE and incremental-delivery core
+landed as item T2b over that seam; the transport adapter follows. Keep the subscription machine's
+inbound generic enough that an SSE driver can feed it.
 
 ### 5.2.2 Capability differences are contract-visible
 
