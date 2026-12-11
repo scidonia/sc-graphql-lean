@@ -1080,6 +1080,31 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "commit": "protocol: add the SSE and incremental protocol core"
     },
     {
+      "id": "T3a",
+      "title": "WebSocket std transport adapter",
+      "outcome": "The pure subscription protocol core runs over sc-http-lean's websocket-std transport: connect, subscribe/next/complete, ping/pong, and close, on the caller-owned loop, with no transport logic in the core.",
+      "dependsOn": [
+        "T2"
+      ],
+      "consumes": [
+        "LANG",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "packages/transport-ws-std/",
+        "tests/transport/ws/",
+        "fixtures/transport/ws/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a loopback WebSocket peer runs subscribe/next/complete end to end through websocket-std",
+        "cancellation and close semantics with the handle shape from T2",
+        "connection-init/ack and ping/pong handling"
+      ],
+      "commit": "transport: add the websocket-std subscription adapter"
+    },
+    {
       "id": "L3a",
       "title": "Field and argument validation",
       "outcome": "Field and argument validation checks field existence, argument names and types, selection shape, and field merging; a rejection names the rule, field, and source position.",
