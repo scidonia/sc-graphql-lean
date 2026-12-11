@@ -38,6 +38,12 @@
   `tests/transport/ws/.lake/build/bin/transport-ws-check` from the repository root or from the
   package directory; each case compiles the tracked `fixtures/transport/ws/peer.c` with `cc` and
   starts it on `127.0.0.1`.
+- The LeanIn transport check is a fourth exception: `tests/transport/ws-leanin` is its own Lake
+  package whose default target is the `transport-ws-leanin-check` executable. Build it with
+  `nix develop "path:$PWD" -c lake -d tests/transport/ws-leanin build`, then run
+  `tests/transport/ws-leanin/.lake/build/bin/transport-ws-leanin-check` from the repository
+  root or from the package directory; each case compiles the tracked
+  `fixtures/transport/ws-leanin/peer.c` with `cc` and starts it on `127.0.0.1`.
 - A check names the actor, the boundary, and the observable outcome. It exits nonzero on a
   mismatch and prints one result per case.
 - A public route is proved by an executed check over its public entry point. A build or a type

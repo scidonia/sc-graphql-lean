@@ -2,18 +2,17 @@
 
 Status: implementation continuing. The language, schema, validation, response, pagination,
 HTTP mapping, code generation, and the pure SSE, incremental, and WebSocket protocol cores are
-landed, together with the `graphql-transport-ws` adapter over the `websocket-std` client; the
-LeanIn and SSE transport adapters are in progress. The verified core has six
+landed, together with the `graphql-transport-ws` adapters over the `websocket-std` and
+`websocket-leanin` clients; the SSE transport adapter is in progress. The verified core has six
 landed proofs and more in progress. This note records what the library has to
 contain, what it can borrow, what it must not own, and the order in which the risky parts
 should be proved.
 
 Revisions this note was measured against:
 
-- `sc-http-lean` `v0.13.0` (`c108a87`), Lean `v4.35.0`. The checkout has newer work on
+- `sc-http-lean` `v0.18.0` (`2039905`), Lean `v4.35.0`. The checkout has newer work on
   `dag/*` and `wi/*` branches, so the release tag is the boundary used here.
-- `transport-leanin` pins LeanIn `v0.9.1` and `sc-tls-lean` `v0.6.0`. LeanIn has `v0.9.2`
-  tagged and 0.10 work in worktrees, again not assumed here.
+- `transport-leanin` pins LeanIn `v0.12.0` and `sc-tls-lean` `v0.6.0`.
 - GraphQL specification, September 2026 edition; GraphQL over HTTP, September 2026 edition
   (the first edition of that specification).
 
@@ -318,8 +317,8 @@ peer's exact echo, and the `websocket-std` and `websocket-leanin` packages expos
 message and fragment bounds, automatic pong replies to WebSocket control pings, and a bounded,
 idempotent close handshake. The JSON message codec and the protocol state machine live in the pure
 `GraphQL.Protocol.Ws` core, and `packages/transport-ws-std` drives them over the `websocket-std`
-client on a caller-owned loop; what remains is the `websocket-leanin` driver, the queue-backed
-pull handle, and the SSE transport adapter.
+client and `packages/transport-ws-leanin` over the `websocket-leanin` client, each on a
+caller-owned loop; what remains is the queue-backed pull handle and the SSE transport adapter.
 
 Control-frame pings are answered inside the client and are not surfaced: the application-visible
 `Message` is text, binary, or close. That split is correct for this protocol. RFC 6455 requires
@@ -359,8 +358,8 @@ deferred.
 
 Incremental delivery is the same shape: a stream of JSON payloads, each merged into the prior
 response tree. The merge is pure and testable; the read loop belongs to the adapter. Both cores are built as items T2 (WebSocket) and T2b (SSE/incremental) over that pure-merge shape;
-the WebSocket adapter over `websocket-std` landed as item T3a, and the LeanIn and SSE transport
-adapters still follow.
+the WebSocket adapters over `websocket-std` (T3a) and `websocket-leanin` (T3b) landed, and the
+SSE transport adapter still follows.
 
 ### 5.2.1 The transport choice is not an HTTP/2 question
 
@@ -688,13 +687,13 @@ Then, in order:
 | L5 | GraphQL-over-HTTP request/response mapping | L1, L4, `sc-http-lean` |
 | L6 | Code generation for operation types and decoders | L2, L3, L4 |
 | L7 | Pagination helper and connection types | L4 |
-| L8 | Streaming: `graphql-transport-ws` state machine and handle, with the `websocket-std` adapter landed (the LeanIn driver and the queue-backed pull handle remain) | L1, L4, WebSocket transport |
+| L8 | Streaming: `graphql-transport-ws` state machine and handle, with the `websocket-std` and `websocket-leanin` adapters landed (the queue-backed pull handle remains) | L1, L4, WebSocket transport |
 | L9 | Incremental delivery merge (landed) and multipart reader | L4, streaming transport |
 
 L1–L7 are the library. A protocol-specific client is a separate repository on top of it, not a
 stage here. L8–L9 are optional.
 
-Deferred until there is demand: the second subscription driver, multiplexed queue policy,
+Deferred until there is demand: multiplexed queue policy,
 reconnect and resubscribe, incremental delivery, macros, pagination conventions, and the server
 WebSocket integration. None is needed to settle the core contracts.
 
