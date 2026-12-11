@@ -2,7 +2,7 @@
 
 Status: early implementation. The language, response, pagination, and HTTP mapping layers are
 landed; the schema, validation, and code generation layers are in progress. The verified
-core has four landed proofs and more in progress. This note records what the library has to
+core has five landed proofs and more in progress. This note records what the library has to
 contain, what it can borrow, what it must not own, and the order in which the risky parts
 should be proved.
 
