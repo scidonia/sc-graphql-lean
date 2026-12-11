@@ -170,8 +170,9 @@ def cancel (session : Session) (handle : SubscriptionHandle) :
 
 /-- Close the session: send the caller's close code and reason, wait for the peer's answering
 close frame under the controls `connect` was given, and release the carrier. The operation returns
-only once that handshake completes; a close failure keeps its typed cause. An omitted code is
-1000, and an omitted reason is empty. -/
+only once that handshake completes, so the returned session's connection is in the `.closed`
+phase; a close failure keeps its typed cause. An omitted code is 1000, and an omitted reason is
+empty. -/
 def close (session : Session) (code : Option Nat := some 1000) (reason : String := "") :
     EA Session := do
   -- The pure close transition is applied only once the carrier's close handshake has completed,
