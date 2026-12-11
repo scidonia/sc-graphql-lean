@@ -1023,6 +1023,33 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "commit": "pagination: add connection helpers"
     },
     {
+      "id": "T2",
+      "title": "Subscription protocol core",
+      "outcome": "A typed, loop-free graphql-transport-ws protocol core: the message model and JSON codec, the connection and per-operation state machine transitions, and the subscription handle shape - no transport and no loop.",
+      "dependsOn": [
+        "L1",
+        "L4"
+      ],
+      "consumes": [
+        "LANG",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "GraphQL/Protocol/Ws.lean",
+        "GraphQL/Protocol/Ws/",
+        "tests/protocol/ws/",
+        "fixtures/protocol/ws/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "message codec round-trip for every message kind, including the operation id and payload",
+        "connection and per-operation state transitions: init/ack, subscribe/next/complete/error, ping/pong, and refused transitions",
+        "subscription handle semantics: next, close, completion, with no I/O and no loop"
+      ],
+      "commit": "protocol: add the graphql-transport-ws protocol core"
+    },
+    {
       "id": "L3a",
       "title": "Field and argument validation",
       "outcome": "Field and argument validation checks field existence, argument names and types, selection shape, and field merging; a rejection names the rule, field, and source position.",
