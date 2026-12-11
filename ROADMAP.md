@@ -161,6 +161,8 @@ adapter owns sockets, clocks, executors, and failure classes.
   classification, and the legacy-`application/json` fallback.
 - `GraphQL.Protocol.Sse`: the SSE subscription event payloads (`next`/`complete`/`error`), the
   `text/event-stream` framing, and the SSE-specific POST mapping.
+- `GraphQL.Protocol.Ws`: the `graphql-transport-ws` message codec and the connection/operation
+  state machine, with the subscription handle; no transport and no loop.
 - `GraphQL.Incremental`: the pure merge for `@defer` / `@stream` payloads, independent of any
   particular transport.
 
@@ -223,7 +225,9 @@ loading to elaboration and is not the right first move.
 `GraphQL.Protocol.Http` and `GraphQL.Protocol.Sse` are the pure mappings over the pure
 `Http.Value` vocabulary — `Method`, `Header`, `Status`, `Url`, `Query`, and the
 `Request`/`Response` values — with the raw query component preserved for GET, and the SSE mapping
-binding `Accept: text/event-stream` to its own POST request. They use the pure `Http.Value` vocabulary; the `Http.Wire`
+binding `Accept: text/event-stream` to its own POST request; `GraphQL.Protocol.Ws` is the pure
+`graphql-transport-ws` message codec and connection state machine, with no transport and no loop.
+They use the pure `Http.Value` vocabulary; the `Http.Wire`
 surface is permitted where a codec's constants are needed, but the mappings perform no HTTP
 wire framing. They import no `Http.Session`, `Http.Engine`, or transport adapter. A client
 adapter converts its GraphQL request to the `Http.Request` these mappings produce and runs a
@@ -291,8 +295,9 @@ in, one value out, the adapter's own typed failure preserved, no runtime importe
 transport is the same thing one level up.
 
 For streaming, `Http.Session.StreamHandle` is the precedent: `streamId?`, `await`, `cancel`,
-`deadline`, and an `unprocessed?` predicate that binds evidence to the stream. A GraphQL
-subscription handle should have the same shape — `next`, `close`, `cancel`, `deadline` — so the
+`deadline`, and an `unprocessed?` predicate that binds evidence to the stream. The landed GraphQL
+subscription handle has the shape `next` and `close`, with cancellation and deadline left to the
+driver — so the
 caller drives it and the library never owns a thread, a timer, or an executor.
 
 ### 5.2 Streaming is the only genuinely loop-shaped protocol
@@ -310,8 +315,9 @@ machine over messages, and `sc-http-lean` already carries the whole WebSocket la
 peer's exact echo, and the `websocket-std` and `websocket-leanin` packages expose `connect`,
 `sendText`, `receive?`, and `close`, with subprotocol negotiation (`Config.subprotocol`),
 message and fragment bounds, automatic pong replies to WebSocket control pings, and a bounded,
-idempotent close handshake. What is missing for subscriptions is only the JSON message codec and
-the protocol state machine, not transport work.
+idempotent close handshake. The JSON message codec and the protocol state machine now exist in the pure
+`GraphQL.Protocol.Ws` core; what remains is the driver, the queue-backed pull handle, and the
+transport adapter.
 
 Control-frame pings are answered inside the client and are not surfaced: the application-visible
 `Message` is text, binary, or close. That split is correct for this protocol. RFC 6455 requires
@@ -321,9 +327,9 @@ control ping or observe inbound control frames; neither is needed here, and a tr
 keepalive independent of the GraphQL protocol would be a separate feature, not a gap in this one.
 
 Both clients expose the same application boundary, so one pure codec and transition function
-serves both: inbound is `Http.WebSocket.Message` (`text`, `binary`, `close`) plus a clean end or
-a driver-classified failure, and outbound is a rendered protocol `Message` through `sendText`,
-plus `close`. Both accept application close codes 3000–4999, so the protocol's 4400-series codes
+serves both: inbound is a `String` (text) or `Json` message plus a clean end or a driver-classified
+failure, and outbound is a rendered protocol `Message`; the driver maps these to its transport's
+frames. Both accept application close codes 3000–4999, so the protocol's 4400-series codes
 are available, and both answer control pings below the machine. The drivers are not identical,
 and the difference stops at the driver: `websocket-leanin` offers `receiveWith?` with a per-call
 stop token and deadline, while `websocket-std` exposes only `receive?`, with `Config.readDeadline`
@@ -680,8 +686,8 @@ Then, in order:
 | L5 | GraphQL-over-HTTP request/response mapping | L1, L4, `sc-http-lean` |
 | L6 | Code generation for operation types and decoders | L2, L3, L4 |
 | L7 | Pagination helper and connection types | L4 |
-| L8 | Streaming: `graphql-transport-ws` state machine, subscription handle | L1, L4, WebSocket transport |
-| L9 | Incremental delivery merge and multipart reader | L4, streaming transport |
+| L8 | Streaming: `graphql-transport-ws` state machine and handle (core landed; driver and adapter remain) | L1, L4, WebSocket transport |
+| L9 | Incremental delivery merge (landed) and multipart reader | L4, streaming transport |
 
 L1–L7 are the library. A protocol-specific client is a separate repository on top of it, not a
 stage here. L8–L9 are optional.

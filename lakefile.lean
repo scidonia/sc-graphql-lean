@@ -9,8 +9,9 @@ a plain `lake build` compiles the library and nothing else. The submodules arriv
 land, and the globs below pick a module up without a second list to maintain. A test module
 stays out of this target.
 
-The `http` dependency supplies the HTTP values and the WebSocket message type the protocol
-layers name. The pure core does not invoke it; an adapter package carries its effects.
+The `http` dependency supplies the HTTP values the protocol mappings name. The pure core does not
+invoke it; an adapter package carries its effects. The WebSocket protocol core imports only
+`Lean.Data.Json`, not the HTTP WebSocket message type.
 -/
 
 package graphql where
