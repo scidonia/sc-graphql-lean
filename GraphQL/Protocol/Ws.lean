@@ -22,6 +22,14 @@ The codec accepts the message shapes the protocol defines. A member the protocol
 name is ignored, and a message whose `type`, required `id`, or payload has the wrong shape is
 rejected with a typed `DecodeError` so the caller can answer with the protocol's invalid-message
 close.
+
+The transitions are pure as well. `Connection` records the side a machine speaks for, the
+handshake phase, and the operations the connection has seen. `Connection.send` applies a message
+this side transmits and `Connection.receive` one the peer sent; each returns the next state with
+any replies the protocol requires, or a `Refusal` naming the invalid transition. A closed
+connection is its own terminal state, and finishing an operation leaves the connection usable,
+so the two endings stay distinguishable. Neither function opens a socket, reads a clock, or owns
+a loop: the caller feeds it decoded messages and sends what it returns.
 -/
 
 namespace GraphQL.Protocol.Ws
@@ -320,5 +328,229 @@ def id? : Message → Option String
   | .pong _ => none
 
 end Message
+
+/-! ## Connection and operation transitions -/
+
+/-- The side of the protocol connection a state machine speaks for. -/
+inductive Role where
+  /-- The side that opens the connection and subscribes to operations. -/
+  | client
+  /-- The side that accepts the connection and executes operations. -/
+  | server
+deriving Repr, BEq, DecidableEq
+
+/-- The handshake phase of a protocol connection. `acknowledging` covers both sides of the
+exchange: the client has sent `connection_init` and awaits the ack, and the server has received
+the init and owes it. -/
+inductive Phase where
+  /-- Nothing has been exchanged. -/
+  | starting
+  /-- `connection_init` has been exchanged and `connection_ack` is pending. -/
+  | acknowledging
+  /-- The handshake completed and operations may run. -/
+  | ready
+  /-- The connection closed. -/
+  | closed
+deriving Repr, BEq, DecidableEq
+
+/-- The lifecycle of one operation. Finishing an operation leaves the connection in service. -/
+inductive OperationState where
+  /-- The operation is executing and may still deliver results. -/
+  | running
+  /-- The operation terminated through `complete` or `error`. -/
+  | finished
+deriving Repr, BEq, DecidableEq
+
+/-- An operation the connection has seen, by the id that links its messages. A finished
+operation is kept, so a later message for its id is refused as finished rather than unknown. -/
+structure Operation where
+  /-- The operation id shared by its `subscribe`, result, and completion messages. -/
+  id : String
+  /-- Whether the operation is still running. -/
+  state : OperationState := .running
+deriving Repr, BEq, DecidableEq
+
+/-- Why a transition is refused. A refusal names the condition the message violated, so the
+caller can answer with the protocol's close code or diagnostic. -/
+inductive Refusal where
+  /-- The connection has closed; no further message is accepted. -/
+  | connectionClosed
+  /-- A `connection_init` was applied after the handshake had started. -/
+  | duplicateConnectionInit
+  /-- A `connection_ack` was applied when the handshake was not waiting for it. -/
+  | misplacedConnectionAck
+  /-- An operation message was applied before the handshake completed. -/
+  | connectionNotReady
+  /-- A `subscribe` reused an operation id the connection had already seen. -/
+  | duplicateOperationId (id : String)
+  /-- An operation message named an id the connection had never seen. -/
+  | unknownOperationId (id : String)
+  /-- An operation message named an operation that had already finished. -/
+  | operationFinished (id : String)
+  /-- The message kind belongs to the other side of the protocol. -/
+  | unexpectedMessage (messageType : String)
+deriving Repr, BEq, DecidableEq
+
+/-- A protocol connection. `operations` keeps every operation id the connection has seen,
+including finished ones, in the order the operations were subscribed. -/
+structure Connection where
+  /-- The side this machine speaks for. -/
+  role : Role
+  /-- The handshake phase. -/
+  phase : Phase := .starting
+  /-- The operations seen under this connection. -/
+  operations : Array Operation := #[]
+deriving Repr, BEq
+
+/-- The result of applying one message. A refusal leaves the connection unchanged, so the caller
+may continue from the state it passed in. -/
+inductive Outcome where
+  /-- The message advanced the connection; `effects` are the messages the protocol requires this
+  side to send in response. -/
+  | accepted (connection : Connection) (effects : Array Message)
+  /-- The message was refused, the connection is unchanged, and `reason` names the condition. -/
+  | refused (connection : Connection) (reason : Refusal)
+deriving Repr, BEq
+
+namespace Outcome
+
+/-- The connection a step produced, whether it accepted or refused the message. -/
+def connection : Outcome → Connection
+  | .accepted connection _ => connection
+  | .refused connection _ => connection
+
+/-- The refusal a step produced, when it refused the message. -/
+def refusal? : Outcome → Option Refusal
+  | .accepted _ _ => none
+  | .refused _ reason => some reason
+
+end Outcome
+
+namespace Connection
+
+/-- A connection that has exchanged nothing yet, speaking for `role`. -/
+def start (role : Role) : Connection :=
+  { role := role }
+
+/-- Close the connection. Closing is idempotent and keeps the operations as they were, so a
+finished operation stays distinguishable from one that was still running at close. -/
+def close (connection : Connection) : Connection :=
+  { connection with phase := .closed }
+
+/-- The operation recorded under an id, if the connection has seen it. -/
+def operation? (connection : Connection) (id : String) : Option Operation :=
+  connection.operations.findSome? fun operation =>
+    if operation.id == id then some operation else none
+
+/-- Replace one operation's state, leaving the rest in place. -/
+private def withOperationState (connection : Connection) (id : String)
+    (state : OperationState) : Connection :=
+  { connection with
+    operations :=
+      connection.operations.map fun operation =>
+        if operation.id == id then { operation with state := state } else operation }
+
+/-- Check that an operation message may address `id`: the handshake completed and the operation
+is still running. -/
+private def checkOperation (connection : Connection) (id : String) : Except Refusal Unit :=
+  match connection.phase with
+  | .ready =>
+    match connection.operation? id with
+    | none => .error (.unknownOperationId id)
+    | some operation =>
+      match operation.state with
+      | .running => .ok ()
+      | .finished => .error (.operationFinished id)
+  | _ => .error .connectionNotReady
+
+/-- Accept a result delivered for a running operation. -/
+private def deliver (connection : Connection) (id : String) : Outcome :=
+  match checkOperation connection id with
+  | .ok _ => .accepted connection #[]
+  | .error reason => .refused connection reason
+
+/-- Terminate an operation through `complete` or `error`. Only the named operation finishes. -/
+private def finishOperation (connection : Connection) (id : String) : Outcome :=
+  match checkOperation connection id with
+  | .ok _ => .accepted (withOperationState connection id .finished) #[]
+  | .error reason => .refused connection reason
+
+/-- Apply a `connection_init`: the first one starts the handshake, a later one is a duplicate. -/
+private def beginHandshake (connection : Connection) : Outcome :=
+  match connection.phase with
+  | .starting => .accepted ({ connection with phase := .acknowledging }) #[]
+  | _ => .refused connection .duplicateConnectionInit
+
+/-- Apply a `connection_ack`: it completes the handshake only while one is pending. The ack
+payload is the sender's to choose, so the machine does not synthesize it. -/
+private def acknowledge (connection : Connection) : Outcome :=
+  match connection.phase with
+  | .acknowledging => .accepted ({ connection with phase := .ready }) #[]
+  | _ => .refused connection .misplacedConnectionAck
+
+/-- Apply a `subscribe` for a new operation id. The id stays recorded after the operation
+finishes, so it cannot be reused for the life of the connection. -/
+private def subscribeOperation (connection : Connection) (id : String) : Outcome :=
+  match connection.phase with
+  | .ready =>
+    match connection.operation? id with
+    | some _ => .refused connection (.duplicateOperationId id)
+    | none =>
+      .accepted
+        ({ connection with
+          operations := connection.operations.push { id := id } }) #[]
+  | _ => .refused connection .connectionNotReady
+
+/-- Apply a message the local side sends. `connection.role` decides which message kinds that side
+may transmit, and an operation message must address a running operation. A send produces no
+reply of its own: the peer's answer arrives through `receive`. -/
+def send (connection : Connection) (message : Message) : Outcome :=
+  match connection.phase with
+  | .closed => .refused connection .connectionClosed
+  | _ =>
+    match connection.role, message with
+    | .client, .connectionInit _ => beginHandshake connection
+    | .client, .subscribe id _ => subscribeOperation connection id
+    | .client, .complete id => finishOperation connection id
+    | .client, .ping _ => .accepted connection #[]
+    | .client, .pong _ => .accepted connection #[]
+    | .client, .connectionAck _ => .refused connection (.unexpectedMessage message.type)
+    | .client, .next _ _ => .refused connection (.unexpectedMessage message.type)
+    | .client, .error _ _ => .refused connection (.unexpectedMessage message.type)
+    | .server, .connectionAck _ => acknowledge connection
+    | .server, .next id _ => deliver connection id
+    | .server, .error id _ => finishOperation connection id
+    | .server, .complete id => finishOperation connection id
+    | .server, .ping _ => .accepted connection #[]
+    | .server, .pong _ => .accepted connection #[]
+    | .server, .connectionInit _ => .refused connection (.unexpectedMessage message.type)
+    | .server, .subscribe _ _ => .refused connection (.unexpectedMessage message.type)
+
+/-- Apply a message the peer sends. `connection.role` decides which message kinds the peer may
+transmit, and the only reply the machine produces on its own is the `pong` that a `ping`
+requires; the payload is echoed, and an unsolicited `pong` is accepted without effect. -/
+def receive (connection : Connection) (message : Message) : Outcome :=
+  match connection.phase with
+  | .closed => .refused connection .connectionClosed
+  | _ =>
+    match connection.role, message with
+    | .client, .connectionAck _ => acknowledge connection
+    | .client, .next id _ => deliver connection id
+    | .client, .error id _ => finishOperation connection id
+    | .client, .complete id => finishOperation connection id
+    | .client, .ping payload => .accepted connection #[Message.pong payload]
+    | .client, .pong _ => .accepted connection #[]
+    | .client, .connectionInit _ => .refused connection (.unexpectedMessage message.type)
+    | .client, .subscribe _ _ => .refused connection (.unexpectedMessage message.type)
+    | .server, .connectionInit _ => beginHandshake connection
+    | .server, .subscribe id _ => subscribeOperation connection id
+    | .server, .complete id => finishOperation connection id
+    | .server, .ping payload => .accepted connection #[Message.pong payload]
+    | .server, .pong _ => .accepted connection #[]
+    | .server, .connectionAck _ => .refused connection (.unexpectedMessage message.type)
+    | .server, .next _ _ => .refused connection (.unexpectedMessage message.type)
+    | .server, .error _ _ => .refused connection (.unexpectedMessage message.type)
+
+end Connection
 
 end GraphQL.Protocol.Ws

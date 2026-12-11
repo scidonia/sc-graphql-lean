@@ -4,16 +4,18 @@ import Lean
 /-!
 # WebSocket protocol codec checks
 
-Actor: a Lean package consumer constructing a `graphql-transport-ws` message and using the
-public JSON and text codec.
+Actor: a Lean package consumer constructing a `graphql-transport-ws` message, using the public
+JSON and text codec, and advancing one client- or server-role protocol connection.
 
 Boundary: `GraphQL.Protocol.Ws.Message.encode`, `Message.decode`, `Message.render`, and
-`Message.parse` for the message cases, and the compiler-resolved import closure of
+`Message.parse` for the codec cases; `Connection.start`, `Connection.close`,
+`Connection.send`, `Connection.receive`, `Connection.operation?`, and the returned
+`Outcome`/`Refusal` for the transition cases; and the compiler-resolved import closure of
 `GraphQL.Protocol.Ws` for the structure case.
 
-Each case prints one result and the run exits nonzero when any case does not hold. The messages
-are inline values of the shapes the protocol defines; no fixture, clock, network, or external
-service is involved.
+Each case prints one result and the run exits nonzero when any case does not hold. The messages,
+connections, and payloads are inline values of the shapes the protocol defines; no fixture,
+clock, network, or external service is involved.
 -/
 
 open Lean (Json)
@@ -245,6 +247,503 @@ private unsafe def checkImportClosure : IO (Except String Unit) := do
       s!"GraphQL.Protocol.Ws's closure contains forbidden modules: \
         {String.intercalate ", " (offending.toList.map fun name => name.toString)}"
 
+/-! ## Connection transitions -/
+
+/-- The payload the server's `connection_ack` carries. -/
+private def acceptancePayload : Json :=
+  Json.mkObj [("version", Json.str "1")]
+
+/-- The subscribing request the transition cases send. -/
+private def transitionSubscribe : SubscribePayload :=
+  { query := "subscription { ping }" }
+
+/-- One execution result delivered for an operation. -/
+private def transitionNextPayload : Json :=
+  Json.mkObj [("data", Json.mkObj [("ping", Json.str "pong")])]
+
+/-- One execution error delivered for an operation. -/
+private def transitionErrorPayload : Array Json :=
+  #[Json.mkObj [("message", Json.str "ping failed")]]
+
+/-- Fail unless `condition` holds, reporting `message` under `label`. -/
+private def requireCondition (label : String) (condition : Bool) (message : String) :
+    Except String Unit :=
+  if condition then .ok () else .error s!"{label}: {message}"
+
+/-- The step advanced the connection to exactly `expected` and produced exactly `effects`. -/
+private def expectAccepted (label : String) (outcome : Outcome) (expected : Connection)
+    (effects : Array Message := #[]) : Except String Unit :=
+  match outcome with
+  | .accepted actual actualEffects =>
+    if actual != expected then
+      .error s!"{label}: the accepted connection is {repr actual}, expected {repr expected}"
+    else if actualEffects != effects then
+      .error s!"{label}: the effects are {repr actualEffects}, expected {repr effects}"
+    else if Outcome.connection outcome != expected then
+      .error s!"{label}: Outcome.connection does not return the accepted connection"
+    else .ok ()
+  | .refused _ reason =>
+    .error s!"{label}: the step was refused with {repr reason}, expected an accepted transition"
+
+/-- The step refused the message with exactly `reason` and returned the input connection. -/
+private def expectRefused (label : String) (outcome : Outcome) (expected : Connection)
+    (reason : Refusal) : Except String Unit :=
+  match outcome with
+  | .accepted _ effects =>
+    .error s!"{label}: the step was accepted with {effects.size} effects, expected the refusal {repr reason}"
+  | .refused actual actualReason =>
+    if actualReason != reason then
+      .error s!"{label}: the refusal is {repr actualReason}, expected {repr reason}"
+    else if actual != expected then
+      .error s!"{label}: the refused outcome's connection is {repr actual}, expected the input {repr expected}"
+    else if Outcome.connection outcome != expected then
+      .error s!"{label}: Outcome.connection does not return the refused connection"
+    else .ok ()
+
+/-- The step was accepted and left the connection in exactly `phase`. -/
+private def expectAcceptedPhase (label : String) (outcome : Outcome) (phase : Phase) :
+    Except String Unit :=
+  match outcome with
+  | .accepted connection _ =>
+    if connection.phase != phase then
+      .error s!"{label}: the resulting phase is {repr connection.phase}, expected {repr phase}"
+    else .ok ()
+  | .refused _ reason =>
+    .error s!"{label}: the step was refused with {repr reason}, expected an accepted transition to {repr phase}"
+
+/-- The step produced exactly `effects`. -/
+private def expectEffects (label : String) (outcome : Outcome) (effects : Array Message) :
+    Except String Unit :=
+  match outcome with
+  | .accepted _ actual =>
+    if actual != effects then
+      .error s!"{label}: the effects are {repr actual}, expected {repr effects}"
+    else .ok ()
+  | .refused _ reason =>
+    .error s!"{label}: the step was refused with {repr reason}, expected the effects {repr effects}"
+
+/-- The connection records the operation under `id` in exactly `state`. -/
+private def expectOperationState (label : String) (connection : Connection) (id : String)
+    (state : OperationState) : Except String Unit :=
+  match Connection.operation? connection id with
+  | none => .error s!"{label}: the connection records no operation {id}"
+  | some operation =>
+    if operation.state != state then
+      .error s!"{label}: operation {id} is {repr operation.state}, expected {repr state}"
+    else .ok ()
+
+/-- The connection records no operation under `id`. -/
+private def expectNoOperation (label : String) (connection : Connection) (id : String) :
+    Except String Unit :=
+  match Connection.operation? connection id with
+  | none => .ok ()
+  | some operation =>
+    .error s!"{label}: the connection unexpectedly records operation {id} as {repr operation.state}"
+
+/-- A client connection that has sent `connection_init` and awaits the ack. -/
+private def clientAcknowledging (label : String) : Except String Connection :=
+  match Connection.send (Connection.start .client) (.connectionInit none) with
+  | .accepted connection #[] => .ok connection
+  | .accepted _ effects => .error s!"{label} setup: sending the init produced {effects.size} effects"
+  | .refused _ reason => .error s!"{label} setup: sending the init was refused with {repr reason}"
+
+/-- A client connection that has completed the handshake. -/
+private def clientReady (label : String) : Except String Connection :=
+  match clientAcknowledging label with
+  | .error message => .error message
+  | .ok acking =>
+    match Connection.receive acking (.connectionAck (some acceptancePayload)) with
+    | .accepted connection #[] => .ok connection
+    | .accepted _ effects => .error s!"{label} setup: receiving the ack produced {effects.size} effects"
+    | .refused _ reason => .error s!"{label} setup: receiving the ack was refused with {repr reason}"
+
+/-- A server connection that has completed the handshake. -/
+private def serverReady (label : String) : Except String Connection :=
+  match Connection.receive (Connection.start .server) (.connectionInit none) with
+  | .accepted acking #[] =>
+    match Connection.send acking (.connectionAck (some acceptancePayload)) with
+    | .accepted connection #[] => .ok connection
+    | .accepted _ effects => .error s!"{label} setup: sending the ack produced {effects.size} effects"
+    | .refused _ reason => .error s!"{label} setup: sending the ack was refused with {repr reason}"
+  | .accepted _ effects => .error s!"{label} setup: receiving the init produced {effects.size} effects"
+  | .refused _ reason => .error s!"{label} setup: receiving the init was refused with {repr reason}"
+
+/-- A client connection that has subscribed to each id in `ids`. -/
+private def clientWithOperations (label : String) (ids : List String) :
+    Except String Connection :=
+  match clientReady label with
+  | .error message => .error message
+  | .ok ready =>
+    ids.foldlM
+      (fun connection id =>
+        match Connection.send connection (.subscribe id transitionSubscribe) with
+        | .accepted next #[] => .ok next
+        | .accepted _ effects =>
+          .error s!"{label} setup: subscribing {id} produced {effects.size} effects"
+        | .refused _ reason =>
+          .error s!"{label} setup: subscribing {id} was refused with {repr reason}")
+      ready
+
+/-- A server connection that has accepted a subscription for each id in `ids`. -/
+private def serverWithOperations (label : String) (ids : List String) :
+    Except String Connection :=
+  match serverReady label with
+  | .error message => .error message
+  | .ok ready =>
+    ids.foldlM
+      (fun connection id =>
+        match Connection.receive connection (.subscribe id transitionSubscribe) with
+        | .accepted next #[] => .ok next
+        | .accepted _ effects =>
+          .error s!"{label} setup: receiving the subscribe for {id} produced {effects.size} effects"
+        | .refused _ reason =>
+          .error s!"{label} setup: receiving the subscribe for {id} was refused with {repr reason}")
+      ready
+
+/-- Apply a message this side sends and require an accepted transition with no effects. -/
+private def sendAccepted (label : String) (connection : Connection) (message : Message) :
+    Except String Connection :=
+  match Connection.send connection message with
+  | .accepted next #[] => .ok next
+  | .accepted _ effects => .error s!"{label} setup: the step produced {effects.size} effects"
+  | .refused _ reason => .error s!"{label} setup: the step was refused with {repr reason}"
+
+/-! ### Handshake -/
+
+/-- Case: the client's init moves the connection from starting to acknowledging and a received
+ack moves it to ready, each with no effects and no operation records. -/
+private def checkHandshakeClient : Except String Unit := do
+  let start := Connection.start .client
+  let acking : Connection := { start with phase := .acknowledging }
+  let initOutcome := Connection.send start (.connectionInit none)
+  let _ ← expectAcceptedPhase "HandshakeClient (init)" initOutcome .acknowledging
+  let _ ← expectAccepted "HandshakeClient (init)" initOutcome acking #[]
+  let ackOutcome := Connection.receive acking (.connectionAck (some acceptancePayload))
+  let ready : Connection := { acking with phase := .ready }
+  let _ ← expectAcceptedPhase "HandshakeClient (ack)" ackOutcome .ready
+  let _ ← expectAccepted "HandshakeClient (ack)" ackOutcome ready #[]
+
+/-- Case: a received init moves the server from starting to acknowledging and its sent ack moves
+it to ready, each with no effects and no operation records. -/
+private def checkHandshakeServer : Except String Unit := do
+  let start := Connection.start .server
+  let acking : Connection := { start with phase := .acknowledging }
+  let initOutcome := Connection.receive start (.connectionInit none)
+  let _ ← expectAcceptedPhase "HandshakeServer (init)" initOutcome .acknowledging
+  let _ ← expectAccepted "HandshakeServer (init)" initOutcome acking #[]
+  let ackOutcome := Connection.send acking (.connectionAck (some acceptancePayload))
+  let ready : Connection := { acking with phase := .ready }
+  let _ ← expectAcceptedPhase "HandshakeServer (ack)" ackOutcome .ready
+  let _ ← expectAccepted "HandshakeServer (ack)" ackOutcome ready #[]
+
+/-! ### Operation transitions -/
+
+/-- Case: a subscribe registers the exact id as a running operation, on either side, without an
+effect or a neighboring record. -/
+private def checkSubscribeRunning : Except String Unit := do
+  let client ← clientReady "SubscribeRunning (client)"
+  let clientOutcome := Connection.send client (.subscribe "op-1" transitionSubscribe)
+  let _ ← expectAcceptedPhase "SubscribeRunning (client send)" clientOutcome .ready
+  let _ ← expectOperationState "SubscribeRunning (client send)"
+    (Outcome.connection clientOutcome) "op-1" .running
+  let _ ← expectAccepted "SubscribeRunning (client send)" clientOutcome
+    { client with operations := #[{ id := "op-1", state := .running }] } #[]
+  let _ ← expectNoOperation "SubscribeRunning (client send)"
+    (Outcome.connection clientOutcome) "op-2"
+
+  let server ← serverReady "SubscribeRunning (server)"
+  let serverOutcome := Connection.receive server (.subscribe "op-2" transitionSubscribe)
+  let _ ← expectAcceptedPhase "SubscribeRunning (server receive)" serverOutcome .ready
+  let _ ← expectOperationState "SubscribeRunning (server receive)"
+    (Outcome.connection serverOutcome) "op-2" .running
+  let _ ← expectAccepted "SubscribeRunning (server receive)" serverOutcome
+    { server with operations := #[{ id := "op-2", state := .running }] } #[]
+
+/-- Case: a next accepted for a running operation leaves the operation running and the
+connection as it was, on either side. -/
+private def checkNextRunning : Except String Unit := do
+  let client ← clientWithOperations "NextRunning (client)" ["op-1"]
+  let clientOutcome := Connection.receive client (.next "op-1" transitionNextPayload)
+  let _ ← expectAcceptedPhase "NextRunning (client receive)" clientOutcome .ready
+  let _ ← expectOperationState "NextRunning (client receive)"
+    (Outcome.connection clientOutcome) "op-1" .running
+  let _ ← expectAccepted "NextRunning (client receive)" clientOutcome client #[]
+
+  let server ← serverWithOperations "NextRunning (server)" ["op-1"]
+  let serverOutcome := Connection.send server (.next "op-1" transitionNextPayload)
+  let _ ← expectAcceptedPhase "NextRunning (server send)" serverOutcome .ready
+  let _ ← expectOperationState "NextRunning (server send)"
+    (Outcome.connection serverOutcome) "op-1" .running
+  let _ ← expectAccepted "NextRunning (server send)" serverOutcome server #[]
+
+/-- Case: a complete finishes only the named operation; the connection stays ready and the other
+operation stays running. -/
+private def checkCompleteIsolated : Except String Unit := do
+  let client ← clientWithOperations "CompleteIsolated (client)" ["op-1", "op-2"]
+  let clientOutcome := Connection.send client (.complete "op-1")
+  let _ ← expectAcceptedPhase "CompleteIsolated (client send)" clientOutcome .ready
+  let _ ← expectOperationState "CompleteIsolated (client send)"
+    (Outcome.connection clientOutcome) "op-1" .finished
+  let _ ← expectOperationState "CompleteIsolated (client send)"
+    (Outcome.connection clientOutcome) "op-2" .running
+  let _ ← expectAccepted "CompleteIsolated (client send)" clientOutcome
+    { client with
+      operations :=
+        #[{ id := "op-1", state := .finished }, { id := "op-2", state := .running }] } #[]
+
+  let server ← serverWithOperations "CompleteIsolated (server)" ["op-1", "op-2"]
+  let serverOutcome := Connection.receive server (.complete "op-2")
+  let _ ← expectAcceptedPhase "CompleteIsolated (server receive)" serverOutcome .ready
+  let _ ← expectOperationState "CompleteIsolated (server receive)"
+    (Outcome.connection serverOutcome) "op-2" .finished
+  let _ ← expectOperationState "CompleteIsolated (server receive)"
+    (Outcome.connection serverOutcome) "op-1" .running
+
+/-- Case: an error finishes only the named operation; the connection stays ready and the other
+operation stays running. -/
+private def checkErrorIsolated : Except String Unit := do
+  let client ← clientWithOperations "ErrorIsolated (client)" ["op-1", "op-2"]
+  let clientOutcome := Connection.receive client (.error "op-1" transitionErrorPayload)
+  let _ ← expectAcceptedPhase "ErrorIsolated (client receive)" clientOutcome .ready
+  let _ ← expectOperationState "ErrorIsolated (client receive)"
+    (Outcome.connection clientOutcome) "op-1" .finished
+  let _ ← expectOperationState "ErrorIsolated (client receive)"
+    (Outcome.connection clientOutcome) "op-2" .running
+  let _ ← expectAccepted "ErrorIsolated (client receive)" clientOutcome
+    { client with
+      operations :=
+        #[{ id := "op-1", state := .finished }, { id := "op-2", state := .running }] } #[]
+
+  let server ← serverWithOperations "ErrorIsolated (server)" ["op-1", "op-2"]
+  let serverOutcome := Connection.send server (.error "op-2" transitionErrorPayload)
+  let _ ← expectAcceptedPhase "ErrorIsolated (server send)" serverOutcome .ready
+  let _ ← expectOperationState "ErrorIsolated (server send)"
+    (Outcome.connection serverOutcome) "op-2" .finished
+  let _ ← expectOperationState "ErrorIsolated (server send)"
+    (Outcome.connection serverOutcome) "op-1" .running
+
+/-! ### Liveness transitions -/
+
+/-- Case: a received ping produces exactly one pong carrying the same optional payload, and the
+connection is otherwise unchanged; an absent payload stays absent. -/
+private def checkPingPong : Except String Unit := do
+  let probe : Option Json := some (Json.str "probe-client")
+  let client ← clientReady "PingPong (client)"
+  let clientOutcome := Connection.receive client (.ping probe)
+  let _ ← expectAcceptedPhase "PingPong (client receive)" clientOutcome .ready
+  let _ ← expectEffects "PingPong (client receive)" clientOutcome #[Message.pong probe]
+  let _ ← expectAccepted "PingPong (client receive)" clientOutcome client
+    #[Message.pong probe]
+
+  let server ← serverReady "PingPong (server)"
+  let serverOutcome := Connection.receive server (.ping none)
+  let _ ← expectEffects "PingPong (server receive)" serverOutcome #[Message.pong none]
+  let _ ← expectAccepted "PingPong (server receive)" serverOutcome server
+    #[Message.pong none]
+
+  let nullOutcome := Connection.receive client (.ping (some Json.null))
+  let _ ← expectEffects "PingPong (explicit null)" nullOutcome
+    #[Message.pong (some Json.null)]
+
+/-- Case: a pong is accepted with no effect, on either side, whether or not it was solicited. -/
+private def checkPongNoEffect : Except String Unit := do
+  let client ← clientReady "PongNoEffect (client)"
+  let receiveOutcome := Connection.receive client (.pong (some (Json.str "late")))
+  let _ ← expectAcceptedPhase "PongNoEffect (client receive)" receiveOutcome .ready
+  let _ ← expectAccepted "PongNoEffect (client receive)" receiveOutcome client #[]
+
+  let sendOutcome := Connection.send client (.pong none)
+  let _ ← expectAccepted "PongNoEffect (client send)" sendOutcome client #[]
+
+  let server ← serverReady "PongNoEffect (server)"
+  let serverOutcome := Connection.send server (.pong none)
+  let _ ← expectAccepted "PongNoEffect (server send)" serverOutcome server #[]
+
+/-! ### Connection close -/
+
+/-- Case: closing is idempotent, moves the connection to closed, and preserves every operation
+record and its state. -/
+private def checkCloseIdempotent : Except String Unit := do
+  let client ← clientWithOperations "CloseIdempotent (client)" ["op-1", "op-2"]
+  let client ← sendAccepted "CloseIdempotent (client)" client (.complete "op-2")
+  let closed := Connection.close client
+  let _ ← requireCondition "CloseIdempotent (client)" (closed.phase == .closed)
+    s!"closing left the phase {repr closed.phase}, expected closed"
+  let _ ← requireCondition "CloseIdempotent (client)" (closed.role == .client)
+    s!"closing changed the role to {repr closed.role}, expected client"
+  let _ ← requireCondition "CloseIdempotent (client)" (closed.operations == client.operations)
+    s!"closing changed the operation records to {repr closed.operations}, expected {repr client.operations}"
+  let _ ← expectOperationState "CloseIdempotent (client)" closed "op-1" .running
+  let _ ← expectOperationState "CloseIdempotent (client)" closed "op-2" .finished
+  let closedAgain := Connection.close closed
+  let _ ← requireCondition "CloseIdempotent (client)" (closedAgain == closed)
+    s!"closing twice changed the connection to {repr closedAgain}, expected {repr closed}"
+
+  let server ← serverWithOperations "CloseIdempotent (server)" ["op-3"]
+  let closedServer := Connection.close server
+  let _ ← requireCondition "CloseIdempotent (server)" (closedServer.phase == .closed)
+    s!"closing left the phase {repr closedServer.phase}, expected closed"
+  let _ ← expectOperationState "CloseIdempotent (server)" closedServer "op-3" .running
+
+/-! ### Refusals -/
+
+/-- Case: every message on a closed connection is refused as closed, returning the closed
+connection, whatever the message kind or the phase it would have been valid in. -/
+private def checkRefusalClosed : Except String Unit := do
+  let client ← clientWithOperations "RefusalClosed (client)" ["op-1"]
+  let closed := Connection.close client
+  let _ ← expectRefused "RefusalClosed (client send)"
+    (Connection.send closed (.ping none)) closed .connectionClosed
+  let _ ← expectRefused "RefusalClosed (client receive ack)"
+    (Connection.receive closed (.connectionAck none)) closed .connectionClosed
+  let _ ← expectRefused "RefusalClosed (client receive next)"
+    (Connection.receive closed (.next "op-1" transitionNextPayload)) closed .connectionClosed
+  let _ ← expectRefused "RefusalClosed (client send subscribe)"
+    (Connection.send closed (.subscribe "op-9" transitionSubscribe)) closed .connectionClosed
+
+  let server ← serverWithOperations "RefusalClosed (server)" ["op-2"]
+  let closedServer := Connection.close server
+  let _ ← expectRefused "RefusalClosed (server receive ping)"
+    (Connection.receive closedServer (.ping none)) closedServer .connectionClosed
+
+/-- Case: a second init is refused as a duplicate while the handshake is pending and after it
+completed, on either side, returning the connection unchanged. -/
+private def checkRefusalDuplicateInit : Except String Unit := do
+  let acking ← clientAcknowledging "RefusalDuplicateInit (client acknowledging)"
+  let _ ← expectRefused "RefusalDuplicateInit (client acknowledging)"
+    (Connection.send acking (.connectionInit none)) acking .duplicateConnectionInit
+
+  let ready ← clientReady "RefusalDuplicateInit (client ready)"
+  let _ ← expectRefused "RefusalDuplicateInit (client ready)"
+    (Connection.send ready (.connectionInit none)) ready .duplicateConnectionInit
+
+  let server ← serverReady "RefusalDuplicateInit (server ready)"
+  let _ ← expectRefused "RefusalDuplicateInit (server ready)"
+    (Connection.receive server (.connectionInit none)) server .duplicateConnectionInit
+
+/-- Case: an ack is refused as misplaced when no ack is pending, returning the connection
+unchanged. -/
+private def checkRefusalMisplacedAck : Except String Unit := do
+  let starting := Connection.start .client
+  let _ ← expectRefused "RefusalMisplacedAck (client starting)"
+    (Connection.receive starting (.connectionAck none)) starting .misplacedConnectionAck
+
+  let ready ← clientReady "RefusalMisplacedAck (client ready)"
+  let _ ← expectRefused "RefusalMisplacedAck (client ready)"
+    (Connection.receive ready (.connectionAck none)) ready .misplacedConnectionAck
+
+  let server ← serverReady "RefusalMisplacedAck (server ready)"
+  let _ ← expectRefused "RefusalMisplacedAck (server ready)"
+    (Connection.send server (.connectionAck none)) server .misplacedConnectionAck
+
+/-- Case: an operation message before the handshake completed is refused as not ready,
+returning the connection unchanged. -/
+private def checkRefusalNotReady : Except String Unit := do
+  let starting := Connection.start .client
+  let _ ← expectRefused "RefusalNotReady (client subscribe)"
+    (Connection.send starting (.subscribe "op-1" transitionSubscribe)) starting .connectionNotReady
+  let _ ← expectRefused "RefusalNotReady (client complete)"
+    (Connection.send starting (.complete "op-1")) starting .connectionNotReady
+
+  let acking ← clientAcknowledging "RefusalNotReady (client acknowledging)"
+  let _ ← expectRefused "RefusalNotReady (client next)"
+    (Connection.receive acking (.next "op-1" transitionNextPayload)) acking .connectionNotReady
+
+  let serverStarting := Connection.start .server
+  let _ ← expectRefused "RefusalNotReady (server subscribe)"
+    (Connection.receive serverStarting (.subscribe "op-1" transitionSubscribe))
+    serverStarting .connectionNotReady
+
+/-- Case: a subscribe reusing a recorded id is refused as a duplicate, running or finished,
+returning the connection unchanged. -/
+private def checkRefusalDuplicateId : Except String Unit := do
+  let client ← clientWithOperations "RefusalDuplicateId (client running)" ["op-1"]
+  let _ ← expectRefused "RefusalDuplicateId (client running)"
+    (Connection.send client (.subscribe "op-1" transitionSubscribe)) client
+    (.duplicateOperationId "op-1")
+
+  let finished ← sendAccepted "RefusalDuplicateId (client finished)" client (.complete "op-1")
+  let _ ← expectRefused "RefusalDuplicateId (client finished)"
+    (Connection.send finished (.subscribe "op-1" transitionSubscribe)) finished
+    (.duplicateOperationId "op-1")
+
+  let server ← serverWithOperations "RefusalDuplicateId (server)" ["op-2"]
+  let _ ← expectRefused "RefusalDuplicateId (server)"
+    (Connection.receive server (.subscribe "op-2" transitionSubscribe)) server
+    (.duplicateOperationId "op-2")
+
+/-- Case: an operation message naming an id the connection never saw is refused as unknown,
+returning the connection unchanged. -/
+private def checkRefusalUnknownId : Except String Unit := do
+  let client ← clientReady "RefusalUnknownId (client)"
+  let _ ← expectRefused "RefusalUnknownId (client next)"
+    (Connection.receive client (.next "op-9" transitionNextPayload)) client
+    (.unknownOperationId "op-9")
+  let _ ← expectRefused "RefusalUnknownId (client complete)"
+    (Connection.send client (.complete "op-9")) client (.unknownOperationId "op-9")
+
+  let server ← serverReady "RefusalUnknownId (server)"
+  let _ ← expectRefused "RefusalUnknownId (server next)"
+    (Connection.send server (.next "op-9" transitionNextPayload)) server
+    (.unknownOperationId "op-9")
+  let _ ← expectRefused "RefusalUnknownId (server complete)"
+    (Connection.receive server (.complete "op-9")) server (.unknownOperationId "op-9")
+
+/-- Case: a message for an operation that already finished is refused as finished, not unknown,
+returning the connection unchanged. -/
+private def checkRefusalFinished : Except String Unit := do
+  let client ← clientWithOperations "RefusalFinished (client)" ["op-1", "op-2"]
+  let clientFinished ← sendAccepted "RefusalFinished (client)" client (.complete "op-1")
+  let _ ← expectRefused "RefusalFinished (client next)"
+    (Connection.receive clientFinished (.next "op-1" transitionNextPayload)) clientFinished
+    (.operationFinished "op-1")
+  let _ ← expectRefused "RefusalFinished (client error)"
+    (Connection.receive clientFinished (.error "op-1" transitionErrorPayload)) clientFinished
+    (.operationFinished "op-1")
+  let _ ← expectOperationState "RefusalFinished (client)" clientFinished "op-2" .running
+
+  let server ← serverWithOperations "RefusalFinished (server)" ["op-1"]
+  let serverFinished ← sendAccepted "RefusalFinished (server)" server (.complete "op-1")
+  let _ ← expectRefused "RefusalFinished (server next)"
+    (Connection.send serverFinished (.next "op-1" transitionNextPayload)) serverFinished
+    (.operationFinished "op-1")
+
+/-- Case: a message whose kind belongs to the other side is refused as unexpected, naming the
+message type, returning the connection unchanged. -/
+private def checkRefusalUnexpectedMessage : Except String Unit := do
+  let client ← clientReady "RefusalUnexpectedMessage (client)"
+  let _ ← expectRefused "RefusalUnexpectedMessage (client send ack)"
+    (Connection.send client (.connectionAck none)) client (.unexpectedMessage "connection_ack")
+  let _ ← expectRefused "RefusalUnexpectedMessage (client send next)"
+    (Connection.send client (.next "op-1" transitionNextPayload)) client
+    (.unexpectedMessage "next")
+  let _ ← expectRefused "RefusalUnexpectedMessage (client send error)"
+    (Connection.send client (.error "op-1" transitionErrorPayload)) client
+    (.unexpectedMessage "error")
+
+  let starting := Connection.start .client
+  let _ ← expectRefused "RefusalUnexpectedMessage (client receive init)"
+    (Connection.receive starting (.connectionInit none)) starting
+    (.unexpectedMessage "connection_init")
+  let _ ← expectRefused "RefusalUnexpectedMessage (client receive subscribe)"
+    (Connection.receive starting (.subscribe "op-1" transitionSubscribe)) starting
+    (.unexpectedMessage "subscribe")
+
+  let server ← serverReady "RefusalUnexpectedMessage (server)"
+  let _ ← expectRefused "RefusalUnexpectedMessage (server send init)"
+    (Connection.send server (.connectionInit none)) server (.unexpectedMessage "connection_init")
+  let _ ← expectRefused "RefusalUnexpectedMessage (server send subscribe)"
+    (Connection.send server (.subscribe "op-1" transitionSubscribe)) server
+    (.unexpectedMessage "subscribe")
+  let _ ← expectRefused "RefusalUnexpectedMessage (server receive ack)"
+    (Connection.receive server (.connectionAck none)) server (.unexpectedMessage "connection_ack")
+  let _ ← expectRefused "RefusalUnexpectedMessage (server receive next)"
+    (Connection.receive server (.next "op-1" transitionNextPayload)) server
+    (.unexpectedMessage "next")
+  let _ ← expectRefused "RefusalUnexpectedMessage (server receive error)"
+    (Connection.receive server (.error "op-1" transitionErrorPayload)) server
+    (.unexpectedMessage "error")
+
 /-! ## Entry point -/
 
 private def report (label : String) (result : Except String Unit) : IO Bool := do
@@ -267,7 +766,24 @@ unsafe def main : IO Unit := do
     , ("Error", checkError)
     , ("Complete", checkComplete)
     , ("Ping", checkPing)
-    , ("Pong", checkPong) ]
+    , ("Pong", checkPong)
+    , ("HandshakeClient", checkHandshakeClient)
+    , ("HandshakeServer", checkHandshakeServer)
+    , ("SubscribeRunning", checkSubscribeRunning)
+    , ("NextRunning", checkNextRunning)
+    , ("CompleteIsolated", checkCompleteIsolated)
+    , ("ErrorIsolated", checkErrorIsolated)
+    , ("PingPong", checkPingPong)
+    , ("PongNoEffect", checkPongNoEffect)
+    , ("CloseIdempotent", checkCloseIdempotent)
+    , ("RefusalClosed", checkRefusalClosed)
+    , ("RefusalDuplicateInit", checkRefusalDuplicateInit)
+    , ("RefusalMisplacedAck", checkRefusalMisplacedAck)
+    , ("RefusalNotReady", checkRefusalNotReady)
+    , ("RefusalDuplicateId", checkRefusalDuplicateId)
+    , ("RefusalUnknownId", checkRefusalUnknownId)
+    , ("RefusalFinished", checkRefusalFinished)
+    , ("RefusalUnexpectedMessage", checkRefusalUnexpectedMessage) ]
   let mut allOk := true
   for (label, result) in cases do
     let ok ← report label result
@@ -275,7 +791,7 @@ unsafe def main : IO Unit := do
   let closureOk ← report "ImportClosure" closureResult
   allOk := allOk && closureOk
   if allOk then
-    IO.println "all websocket protocol codec checks passed"
+    IO.println "all websocket protocol checks passed"
   else
-    IO.println "websocket protocol codec checks failed"
+    IO.println "websocket protocol checks failed"
     IO.Process.exit 1
