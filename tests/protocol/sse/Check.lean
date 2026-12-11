@@ -64,6 +64,11 @@ private def combineAssertions (results : List (Except String Unit)) : Except Str
   if failures.isEmpty then .ok ()
   else .error (String.intercalate "; " failures)
 
+/-- Whether an event sequence carries no event. The positive control and the comment-only block
+in S3 both read emptiness through this detector. -/
+private def noEvents (events : Array GraphQL.Protocol.Sse.Event) : Bool :=
+  events.isEmpty
+
 /-- Render a typed subscription payload for a diagnostic. -/
 private def describePayload : GraphQL.Protocol.Sse.SubscriptionEvent → String
   | .next response => "next " ++ (GraphQL.Protocol.Http.responseBody response).compress
@@ -154,14 +159,24 @@ private def checkBomCommentsStateAndMultilineData : Except String Unit := do
 
 /-! ## S3 — a blank line without data dispatches nothing -/
 
-/-- Actor: a Lean package consumer feeding a comment-only block. Boundary: `Parser.feed`.
-Outcome: the block's blank line dispatches no event at all. -/
+/-- Actor: a Lean package consumer feeding a positive control and then a comment-only block to the
+same parser. Boundary: `Parser.feed`. Outcome: `data: present\r\n\r\n` dispatches exactly one
+event whose data is `present`, and the following `: only a comment\r\n\r\n` dispatches none, with
+both outcomes read through the same emptiness detector. -/
 private def checkBlankLineWithoutDataDoesNotDispatch : Except String Unit := do
-  let (_, events) :=
+  let (parser, presentEvents) :=
     GraphQL.Protocol.Sse.Parser.feed GraphQL.Protocol.Sse.Parser.initial
-      ": only a comment\r\n\r\n".toUTF8
-  if events.isEmpty then pure ()
-  else throw s!"a block without data emitted {repr events}"
+      "data: present\r\n\r\n".toUTF8
+  let expected : Array GraphQL.Protocol.Sse.Event := #[{ data := "present" }]
+  if noEvents presentEvents then
+    throw "the positive control emitted no event"
+  if presentEvents.size != 1 || presentEvents != expected then
+    throw s!"the positive control emitted {repr presentEvents}, expected exactly one \
+      {repr expected}"
+  let (_, commentEvents) :=
+    GraphQL.Protocol.Sse.Parser.feed parser ": only a comment\r\n\r\n".toUTF8
+  if noEvents commentEvents then pure ()
+  else throw s!"a block without data emitted {repr commentEvents}"
 
 /-! ## S4 — serialization and parsing round-trip an event -/
 
@@ -551,6 +566,59 @@ private unsafe def checkSseImportClosure : IO (Except String Unit) := do
     return .ok ()
   else
     return .error (String.intercalate "; " failures.toList)
+
+/-! ## S18–S20 — end of stream, split UTF-8, and invalid UTF-8 -/
+
+/-- Actor: a Lean package consumer closing a response body that ends inside a block. Boundary:
+`Parser.feed` and `Parser.finish`. Outcome: the terminated `data: pending` line without its blank
+line and the unterminated `retry: 5` emit no event and leave the reconnection state unchanged;
+`finish` discards both, and a blank line fed to the returned parser still emits no event and
+leaves the state unchanged, so the discarded block is never dispatched later. -/
+private def checkFinishDiscardsIncompleteAtEOF : Except String Unit := do
+  let initial := GraphQL.Protocol.Sse.Parser.initial
+  let (parser, events) :=
+    GraphQL.Protocol.Sse.Parser.feed initial "data: pending\r\nretry: 5".toUTF8
+  if !noEvents events then
+    throw s!"the incomplete block emitted {repr events} before its blank line"
+  if parser.state != initial.state then
+    throw s!"the incomplete block changed the reconnection state to {repr parser.state}, \
+      expected {repr initial.state}"
+  let finished := GraphQL.Protocol.Sse.Parser.finish parser
+  if finished.state != initial.state then
+    throw s!"finish changed the reconnection state to {repr finished.state}, expected \
+      {repr initial.state}"
+  let (afterParser, laterEvents) :=
+    GraphQL.Protocol.Sse.Parser.feed finished "\r\n".toUTF8
+  if !noEvents laterEvents then
+    throw s!"the discarded block was dispatched after finish: {repr laterEvents}"
+  if afterParser.state != initial.state then
+    throw s!"the blank line after finish changed the reconnection state to \
+      {repr afterParser.state}, expected {repr initial.state}"
+
+/-- Actor: a Lean package consumer receiving a multi-byte code point across a feed boundary.
+Boundary: `Parser.feed`. Outcome: the valid `data: é` line, split between two pieces in the
+middle of the UTF-8 encoding of `é`, parses as exactly one event whose data is `é`. -/
+private def checkSplitMultibyteUtf8AcrossPieces : Except String Unit := do
+  let encoded := String.toUTF8 "\u00E9"
+  let firstPiece := (String.toUTF8 "data: ") ++ encoded.extract 0 1
+  let secondPiece := encoded.extract 1 encoded.size ++ (String.toUTF8 "\r\n\r\n")
+  let (_, events) := feedPieces [firstPiece, secondPiece]
+  let expected : Array GraphQL.Protocol.Sse.Event := #[{ data := "\u00E9" }]
+  if events == expected then pure ()
+  else
+    throw s!"the split multibyte line parsed as {repr events}, expected {repr expected}"
+
+/-- Actor: a Lean package consumer receiving a line that is not valid UTF-8. Boundary:
+`Parser.feed`. Outcome: the terminated `data:` line whose payload carries octet `0xFF` emits one
+event whose data is the U+FFFD replacement character. -/
+private def checkInvalidUtf8UsesReplacementCharacter : Except String Unit := do
+  let bytes :=
+    (String.toUTF8 "data: ") ++ ByteArray.mk #[0xFF] ++ (String.toUTF8 "\r\n\r\n")
+  let (_, events) :=
+    GraphQL.Protocol.Sse.Parser.feed GraphQL.Protocol.Sse.Parser.initial bytes
+  let expected : Array GraphQL.Protocol.Sse.Event := #[{ data := "\uFFFD" }]
+  if events == expected then pure ()
+  else throw s!"the invalid UTF-8 line parsed as {repr events}, expected {repr expected}"
 
 /-! ## I1–I15 — the incremental merge -/
 
@@ -1149,6 +1217,9 @@ unsafe def main : IO Unit := do
   let postMappingResult := checkSsePostRequestMapping
   let publicSignaturesResult := checkSsePublicSignatures
   let closureResult ← checkSseImportClosure
+  let finishDiscardResult := checkFinishDiscardsIncompleteAtEOF
+  let splitMultibyteResult := checkSplitMultibyteUtf8AcrossPieces
+  let invalidUtf8Result := checkInvalidUtf8UsesReplacementCharacter
   let decodeInitialResult := checkDecodeInitialPayload
   let decodeSubsequentResult := checkDecodeSubsequentPayload
   let missingHasNextResult := checkMissingHasNextDefaultsFalse
@@ -1187,6 +1258,9 @@ unsafe def main : IO Unit := do
   let postMappingOk ← report "SsePostRequestMapping" postMappingResult
   let publicSignaturesOk ← report "SsePublicSignatures" publicSignaturesResult
   let closureOk ← report "SseImportClosure" closureResult
+  let finishDiscardOk ← report "FinishDiscardsIncompleteAtEOF" finishDiscardResult
+  let splitMultibyteOk ← report "SplitMultibyteUtf8AcrossPieces" splitMultibyteResult
+  let invalidUtf8Ok ← report "InvalidUtf8UsesReplacementCharacter" invalidUtf8Result
   let decodeInitialOk ← report "DecodeInitialPayload" decodeInitialResult
   let decodeSubsequentOk ← report "DecodeSubsequentPayload" decodeSubsequentResult
   let missingHasNextOk ← report "MissingHasNextDefaultsFalse" missingHasNextResult
@@ -1212,7 +1286,8 @@ unsafe def main : IO Unit := do
       && completeRoundTripOk && errorRoundTripOk && multilineJsonOk && unsupportedTypeOk
       && nextAfterCompleteOk && completeCarriesDataOk && errorWithoutErrorsOk
       && eventAfterErrorOk && malformedJsonOk && postMappingOk && publicSignaturesOk
-      && closureOk && decodeInitialOk && decodeSubsequentOk && missingHasNextOk
+      && closureOk && finishDiscardOk && splitMultibyteOk && invalidUtf8Ok
+      && decodeInitialOk && decodeSubsequentOk && missingHasNextOk
       && orderedMergeOk && emptyPathOk && errorOrderOk && afterCompletionOk && missingPathOk
       && notAnArrayOk && cannotSetOk && malformedPathOk && malformedHasNextOk
       && dataAndItemsOk && refusedMergeOk && emptyPathNullOk && nestedMergeOk
