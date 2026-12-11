@@ -383,7 +383,7 @@ inductive Refusal where
   | misplacedConnectionAck
   /-- An operation message was applied before the handshake completed. -/
   | connectionNotReady
-  /-- A `subscribe` reused an operation id the connection had already seen. -/
+  /-- A `subscribe` reused an operation id that a running operation still owns. -/
   | duplicateOperationId (id : String)
   /-- An operation message named an id the connection had never seen. -/
   | unknownOperationId (id : String)
@@ -393,8 +393,9 @@ inductive Refusal where
   | unexpectedMessage (messageType : String)
 deriving Repr, BEq, DecidableEq
 
-/-- A protocol connection. `operations` keeps every operation id the connection has seen,
-including finished ones, in the order the operations were subscribed. -/
+/-- A protocol connection. `operations` keeps one record per operation id the connection has
+seen, in the order the operations were subscribed; a finished operation stays recorded until its
+id is reused, and reuse replaces that record rather than adding a second one. -/
 structure Connection where
   /-- The side this machine speaks for. -/
   role : Role
@@ -490,13 +491,17 @@ private def acknowledge (connection : Connection) : Outcome :=
   | .acknowledging => .accepted ({ connection with phase := .ready }) #[]
   | _ => .refused connection .misplacedConnectionAck
 
-/-- Apply a `subscribe` for a new operation id. The id stays recorded after the operation
-finishes, so it cannot be reused for the life of the connection. -/
+/-- Apply a `subscribe` for an operation id. Only an id a running operation still owns is a
+duplicate; once the operation has finished, the id may be reused, and the new running operation
+replaces the finished record so lookup resolves the id to it. -/
 private def subscribeOperation (connection : Connection) (id : String) : Outcome :=
   match connection.phase with
   | .ready =>
     match connection.operation? id with
-    | some _ => .refused connection (.duplicateOperationId id)
+    | some operation =>
+      match operation.state with
+      | .running => .refused connection (.duplicateOperationId id)
+      | .finished => .accepted (withOperationState connection id .running) #[]
     | none =>
       .accepted
         ({ connection with

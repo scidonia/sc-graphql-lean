@@ -332,6 +332,19 @@ private def expectOperationState (label : String) (connection : Connection) (id 
       .error s!"{label}: operation {id} is {repr operation.state}, expected {repr state}"
     else .ok ()
 
+/-- `Connection.operation?` asked for `requestedId` resolves to an operation recorded under
+exactly that id and still running. -/
+private def expectRunningOperationUnder (label : String) (connection : Connection)
+    (requestedId : String) : Except String Unit :=
+  match Connection.operation? connection requestedId with
+  | none => .error s!"{label}: the connection records no operation {requestedId}"
+  | some operation =>
+    if operation.id != requestedId then
+      .error s!"{label}: the lookup for {requestedId} returned operation {operation.id}"
+    else if operation.state != .running then
+      .error s!"{label}: operation {requestedId} is {repr operation.state}, expected running"
+    else .ok ()
+
 /-- The connection records no operation under `id`. -/
 private def expectNoOperation (label : String) (connection : Connection) (id : String) :
     Except String Unit :=
@@ -654,7 +667,7 @@ private def checkRefusalNotReady : Except String Unit := do
     (Connection.receive serverStarting (.subscribe "op-1" transitionSubscribe))
     serverStarting .connectionNotReady
 
-/-- Case: a subscribe reusing a recorded id is refused as a duplicate, running or finished,
+/-- Case: a subscribe reusing the id of a running operation is refused as a duplicate,
 returning the connection unchanged. -/
 private def checkRefusalDuplicateId : Except String Unit := do
   let client ← clientWithOperations "RefusalDuplicateId (client running)" ["op-1"]
@@ -662,15 +675,48 @@ private def checkRefusalDuplicateId : Except String Unit := do
     (Connection.send client (.subscribe "op-1" transitionSubscribe)) client
     (.duplicateOperationId "op-1")
 
-  let finished ← sendAccepted "RefusalDuplicateId (client finished)" client (.complete "op-1")
-  let _ ← expectRefused "RefusalDuplicateId (client finished)"
-    (Connection.send finished (.subscribe "op-1" transitionSubscribe)) finished
-    (.duplicateOperationId "op-1")
-
   let server ← serverWithOperations "RefusalDuplicateId (server)" ["op-2"]
   let _ ← expectRefused "RefusalDuplicateId (server)"
     (Connection.receive server (.subscribe "op-2" transitionSubscribe)) server
     (.duplicateOperationId "op-2")
+
+/-- Case: a client send that completes an operation frees its id, so a new subscribe under that
+id is accepted, and the connection resolves the id to the new running operation with no second
+running record. -/
+private def checkOperationIdReuseAfterCompletionClientSend : Except String Unit := do
+  let client ← clientWithOperations "OperationIdReuseAfterCompletionClientSend" ["op-1"]
+  let clientFinished ← sendAccepted "OperationIdReuseAfterCompletionClientSend"
+    client (.complete "op-1")
+  let _ ← expectOperationState "OperationIdReuseAfterCompletionClientSend (completed operation)"
+    clientFinished "op-1" .finished
+  let clientReuse := Connection.send clientFinished (.subscribe "op-1" transitionSubscribe)
+  let _ ← expectAcceptedPhase "OperationIdReuseAfterCompletionClientSend" clientReuse .ready
+  let _ ← expectEffects "OperationIdReuseAfterCompletionClientSend" clientReuse #[]
+  let _ ← expectRunningOperationUnder "OperationIdReuseAfterCompletionClientSend"
+    (Outcome.connection clientReuse) "op-1"
+  let _ ← requireCondition "OperationIdReuseAfterCompletionClientSend"
+    (((Outcome.connection clientReuse).operations.filter fun operation =>
+      operation.id == "op-1" && operation.state == .running).size == 1)
+    "the connection does not record exactly one running operation under the reused id"
+
+/-- Case: a server receive that completes an operation frees its id, so a new subscribe under
+that id is accepted, and the connection resolves the id to the new running operation with no
+second running record. -/
+private def checkOperationIdReuseAfterCompletionServerReceive : Except String Unit := do
+  let server ← serverWithOperations "OperationIdReuseAfterCompletionServerReceive" ["op-2"]
+  let serverFinished ← sendAccepted "OperationIdReuseAfterCompletionServerReceive"
+    server (.complete "op-2")
+  let _ ← expectOperationState "OperationIdReuseAfterCompletionServerReceive (completed operation)"
+    serverFinished "op-2" .finished
+  let serverReuse := Connection.receive serverFinished (.subscribe "op-2" transitionSubscribe)
+  let _ ← expectAcceptedPhase "OperationIdReuseAfterCompletionServerReceive" serverReuse .ready
+  let _ ← expectEffects "OperationIdReuseAfterCompletionServerReceive" serverReuse #[]
+  let _ ← expectRunningOperationUnder "OperationIdReuseAfterCompletionServerReceive"
+    (Outcome.connection serverReuse) "op-2"
+  let _ ← requireCondition "OperationIdReuseAfterCompletionServerReceive"
+    (((Outcome.connection serverReuse).operations.filter fun operation =>
+      operation.id == "op-2" && operation.state == .running).size == 1)
+    "the connection does not record exactly one running operation under the reused id"
 
 /-- Case: an operation message naming an id the connection never saw is refused as unknown,
 returning the connection unchanged. -/
@@ -1045,6 +1091,8 @@ unsafe def main : IO Unit := do
     , ("RefusalMisplacedAck", checkRefusalMisplacedAck)
     , ("RefusalNotReady", checkRefusalNotReady)
     , ("RefusalDuplicateId", checkRefusalDuplicateId)
+    , ("OperationIdReuseAfterCompletionClientSend", checkOperationIdReuseAfterCompletionClientSend)
+    , ("OperationIdReuseAfterCompletionServerReceive", checkOperationIdReuseAfterCompletionServerReceive)
     , ("RefusalUnknownId", checkRefusalUnknownId)
     , ("RefusalFinished", checkRefusalFinished)
     , ("RefusalUnexpectedMessage", checkRefusalUnexpectedMessage)
