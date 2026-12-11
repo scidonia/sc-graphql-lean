@@ -744,6 +744,270 @@ private def checkRefusalUnexpectedMessage : Except String Unit := do
     (Connection.receive server (.error "op-1" transitionErrorPayload)) server
     (.unexpectedMessage "error")
 
+/-! ## Subscription handle -/
+
+/-- The constructor name of a subscription outcome, for a diagnostic. -/
+private def subscriptionOutcomeName : SubscriptionOutcome → String
+  | .delivered _ _ => "delivered"
+  | .completed _ => "completed"
+  | .failed _ _ => "failed"
+  | .refused _ _ => "refused"
+
+/-- The outcome delivered exactly `payload` from a handle equal to `expected`, and its public
+projections agree. -/
+private def expectDelivered (label : String) (outcome : SubscriptionOutcome)
+    (expected : SubscriptionHandle) (payload : Json) : Except String Unit :=
+  match outcome with
+  | .delivered handle actualPayload =>
+    if handle != expected then
+      .error s!"{label}: the delivered handle is {repr handle}, expected {repr expected}"
+    else if actualPayload != payload then
+      .error s!"{label}: the delivered payload is {actualPayload.compress}, expected {payload.compress}"
+    else if SubscriptionOutcome.handle outcome != expected then
+      .error s!"{label}: SubscriptionOutcome.handle does not return the delivered handle"
+    else
+      match SubscriptionOutcome.refusal? outcome with
+      | none => .ok ()
+      | some reason =>
+        .error s!"{label}: a delivered outcome reports the refusal {repr reason}, expected none"
+  | _ =>
+    .error s!"{label}: the outcome is {subscriptionOutcomeName outcome}, expected delivered"
+
+/-- The outcome completed the subscription at exactly `expected`, and its public projections
+agree. -/
+private def expectSubscriptionCompleted (label : String) (outcome : SubscriptionOutcome)
+    (expected : SubscriptionHandle) : Except String Unit :=
+  match outcome with
+  | .completed handle =>
+    if handle != expected then
+      .error s!"{label}: the completed handle is {repr handle}, expected {repr expected}"
+    else if SubscriptionOutcome.handle outcome != expected then
+      .error s!"{label}: SubscriptionOutcome.handle does not return the completed handle"
+    else
+      match SubscriptionOutcome.refusal? outcome with
+      | none => .ok ()
+      | some reason =>
+        .error s!"{label}: a completed outcome reports the refusal {repr reason}, expected none"
+  | _ =>
+    .error s!"{label}: the outcome is {subscriptionOutcomeName outcome}, expected completed"
+
+/-- The outcome failed the subscription at exactly `expected`, reporting exactly `errors`, and
+its public projections agree. -/
+private def expectSubscriptionFailed (label : String) (outcome : SubscriptionOutcome)
+    (expected : SubscriptionHandle) (errors : Array Json) : Except String Unit :=
+  match outcome with
+  | .failed handle actualErrors =>
+    if handle != expected then
+      .error s!"{label}: the failed handle is {repr handle}, expected {repr expected}"
+    else if actualErrors != errors then
+      .error s!"{label}: the reported errors are {repr (actualErrors.toList.map Json.compress)}, \
+        expected {repr (errors.toList.map Json.compress)}"
+    else if SubscriptionOutcome.handle outcome != expected then
+      .error s!"{label}: SubscriptionOutcome.handle does not return the failed handle"
+    else
+      match SubscriptionOutcome.refusal? outcome with
+      | none => .ok ()
+      | some reason =>
+        .error s!"{label}: a failed outcome reports the refusal {repr reason}, expected none"
+  | _ =>
+    .error s!"{label}: the outcome is {subscriptionOutcomeName outcome}, expected failed"
+
+/-- The outcome refused the message with exactly `reason`, returned exactly `expected`, and its
+public projections agree. -/
+private def expectSubscriptionRefused (label : String) (outcome : SubscriptionOutcome)
+    (expected : SubscriptionHandle) (reason : SubscriptionRefusal) : Except String Unit :=
+  match outcome with
+  | .refused handle actualReason =>
+    if actualReason != reason then
+      .error s!"{label}: the refusal is {repr actualReason}, expected {repr reason}"
+    else if handle != expected then
+      .error s!"{label}: the refused outcome's handle is {repr handle}, expected the input {repr expected}"
+    else if SubscriptionOutcome.handle outcome != expected then
+      .error s!"{label}: SubscriptionOutcome.handle does not return the refused handle"
+    else
+      match SubscriptionOutcome.refusal? outcome with
+      | some projection =>
+        if projection != reason then
+          .error s!"{label}: SubscriptionOutcome.refusal? is {repr projection}, expected {repr reason}"
+        else .ok ()
+      | none =>
+        .error s!"{label}: a refused outcome reports no refusal, expected {repr reason}"
+  | _ =>
+    .error s!"{label}: the outcome is {subscriptionOutcomeName outcome}, expected the refusal {repr reason}"
+
+/-! ### Subscription delivery -/
+
+/-- Case: a matching `next` delivers exactly the payload it carried, and the handle keeps its id
+and stays active. -/
+private def checkSubscriptionNextBound : Except String Unit := do
+  let handle := SubscriptionHandle.start "op-1"
+  let payload : Json :=
+    Json.mkObj
+      [ ("data",
+          Json.mkObj
+            [ ("heroUpdated",
+                Json.mkObj
+                  [ ("id", Json.str "hero-1")
+                  , ("name", Json.str "R2-D2") ]) ]) ]
+  expectDelivered "SubscriptionNextBound"
+    (SubscriptionHandle.next handle (.next "op-1" payload)) handle payload
+
+/-- Case: a `next` for another operation is refused as that operation, leaving the handle as it
+was. -/
+private def checkSubscriptionWrongIdNext : Except String Unit := do
+  let handle := SubscriptionHandle.start "op-1"
+  let payload : Json := Json.mkObj [("data", Json.mkObj [("ping", Json.str "pong")])]
+  expectSubscriptionRefused "SubscriptionWrongIdNext"
+    (SubscriptionHandle.next handle (.next "op-other" payload)) handle
+    (.otherOperation "op-other")
+
+/-- Case: a `complete` for another operation is refused as that operation, leaving the handle as
+it was. -/
+private def checkSubscriptionWrongIdComplete : Except String Unit := do
+  let handle := SubscriptionHandle.start "op-1"
+  expectSubscriptionRefused "SubscriptionWrongIdComplete"
+    (SubscriptionHandle.next handle (.complete "op-other")) handle
+    (.otherOperation "op-other")
+
+/-- Case: an `error` for another operation is refused as that operation, leaving the handle as it
+was. -/
+private def checkSubscriptionWrongIdError : Except String Unit := do
+  let handle := SubscriptionHandle.start "op-1"
+  let errors : Array Json := #[Json.mkObj [("message", Json.str "unrelated failure")]]
+  expectSubscriptionRefused "SubscriptionWrongIdError"
+    (SubscriptionHandle.next handle (.error "op-other" errors)) handle
+    (.otherOperation "op-other")
+
+/-! ### Subscription completion -/
+
+/-- Case: a matching `complete` completes the subscription under its own id. -/
+private def checkSubscriptionComplete : Except String Unit := do
+  let handle := SubscriptionHandle.start "op-1"
+  let expected : SubscriptionHandle :=
+    { SubscriptionHandle.start "op-1" with state := .completed }
+  expectSubscriptionCompleted "SubscriptionComplete"
+    (SubscriptionHandle.next handle (.complete "op-1")) expected
+
+/-- Case: a matching `error` fails the subscription, completes it, and reports exactly the errors
+it carried. -/
+private def checkSubscriptionError : Except String Unit := do
+  let handle := SubscriptionHandle.start "op-1"
+  let errors : Array Json :=
+    #[ Json.mkObj
+         [ ("message", Json.str "hero not found")
+         , ("path", Json.arr #[Json.str "hero"]) ]
+     , Json.mkObj [("message", Json.str "subscription timed out")] ]
+  let expected : SubscriptionHandle :=
+    { SubscriptionHandle.start "op-1" with state := .completed }
+  expectSubscriptionFailed "SubscriptionError"
+    (SubscriptionHandle.next handle (.error "op-1" errors)) expected errors
+
+/-! ### Unexpected subscription messages -/
+
+/-- Case: a connection init does not apply to an active subscription. -/
+private def checkSubscriptionUnexpectedInit : Except String Unit := do
+  let handle := SubscriptionHandle.start "op-1"
+  expectSubscriptionRefused "SubscriptionUnexpectedInit"
+    (SubscriptionHandle.next handle (.connectionInit none)) handle
+    (.unexpectedMessage "connection_init")
+
+/-- Case: a connection ack does not apply to an active subscription. -/
+private def checkSubscriptionUnexpectedAck : Except String Unit := do
+  let handle := SubscriptionHandle.start "op-1"
+  let payload : Option Json := some (Json.mkObj [("version", Json.str "1")])
+  expectSubscriptionRefused "SubscriptionUnexpectedAck"
+    (SubscriptionHandle.next handle (.connectionAck payload)) handle
+    (.unexpectedMessage "connection_ack")
+
+/-- Case: a subscribe does not apply to an already active subscription. -/
+private def checkSubscriptionUnexpectedSubscribe : Except String Unit := do
+  let handle := SubscriptionHandle.start "op-1"
+  expectSubscriptionRefused "SubscriptionUnexpectedSubscribe"
+    (SubscriptionHandle.next handle
+      (.subscribe "op-1" { query := "subscription { ping }" })) handle
+    (.unexpectedMessage "subscribe")
+
+/-- Case: a ping does not apply to a subscription. -/
+private def checkSubscriptionUnexpectedPing : Except String Unit := do
+  let handle := SubscriptionHandle.start "op-1"
+  expectSubscriptionRefused "SubscriptionUnexpectedPing"
+    (SubscriptionHandle.next handle (.ping (some (Json.str "probe")))) handle
+    (.unexpectedMessage "ping")
+
+/-- Case: a pong does not apply to a subscription. -/
+private def checkSubscriptionUnexpectedPong : Except String Unit := do
+  let handle := SubscriptionHandle.start "op-1"
+  expectSubscriptionRefused "SubscriptionUnexpectedPong"
+    (SubscriptionHandle.next handle (.pong none)) handle
+    (.unexpectedMessage "pong")
+
+/-! ### Subscription terminal states -/
+
+/-- Case: after a matching `complete`, another matching `next` is refused as already completed
+and preserves the completed handle. -/
+private def checkSubscriptionNextAfterComplete : Except String Unit := do
+  let handle := SubscriptionHandle.start "op-1"
+  let completed :=
+    SubscriptionOutcome.handle (SubscriptionHandle.next handle (.complete "op-1"))
+  let payload : Json := Json.mkObj [("data", Json.mkObj [("ping", Json.str "again")])]
+  expectSubscriptionRefused "SubscriptionNextAfterComplete"
+    (SubscriptionHandle.next completed (.next "op-1" payload)) completed .alreadyCompleted
+
+/-- Case: after a matching `error`, another matching `next` is refused as already completed and
+preserves the completed handle. -/
+private def checkSubscriptionNextAfterError : Except String Unit := do
+  let handle := SubscriptionHandle.start "op-1"
+  let errors : Array Json := #[Json.mkObj [("message", Json.str "first failure")]]
+  let completed :=
+    SubscriptionOutcome.handle (SubscriptionHandle.next handle (.error "op-1" errors))
+  let payload : Json := Json.mkObj [("data", Json.mkObj [("ping", Json.str "again")])]
+  expectSubscriptionRefused "SubscriptionNextAfterError"
+    (SubscriptionHandle.next completed (.next "op-1" payload)) completed .alreadyCompleted
+
+/-- Case: after a local close, a `next` is refused as already closed and preserves the closed
+handle. -/
+private def checkSubscriptionNextAfterClose : Except String Unit := do
+  let handle := SubscriptionHandle.start "op-1"
+  let closed := SubscriptionHandle.close handle
+  let payload : Json := Json.mkObj [("data", Json.mkObj [("ping", Json.str "late")])]
+  expectSubscriptionRefused "SubscriptionNextAfterClose"
+    (SubscriptionHandle.next closed (.next "op-1" payload)) closed .alreadyClosed
+
+/-- Case: closing an active subscription closes it under its own id, and closing it again leaves
+that same closed handle. -/
+private def checkSubscriptionCloseIdempotent : Except String Unit := do
+  let handle := SubscriptionHandle.start "op-1"
+  let closed := SubscriptionHandle.close handle
+  let expected : SubscriptionHandle :=
+    { SubscriptionHandle.start "op-1" with state := .closed }
+  let _ ← requireCondition "SubscriptionCloseIdempotent"
+    (closed == expected)
+    s!"closing the active handle produced {repr closed}, expected {repr expected}"
+  let closedAgain := SubscriptionHandle.close closed
+  let _ ← requireCondition "SubscriptionCloseIdempotent (again)"
+    (closedAgain == expected)
+    s!"closing the closed handle produced {repr closedAgain}, expected {repr expected}"
+  requireCondition "SubscriptionCloseIdempotent (id)"
+    (closedAgain.id == "op-1")
+    s!"closing twice changed the id to {closedAgain.id}, expected op-1"
+
+/-- Case: after a matching `complete`, a local close returns the completed handle, so closing
+does not erase the protocol ending. -/
+private def checkSubscriptionCloseAfterComplete : Except String Unit := do
+  let handle := SubscriptionHandle.start "op-1"
+  let completed :=
+    SubscriptionOutcome.handle (SubscriptionHandle.next handle (.complete "op-1"))
+  let _ ← requireCondition "SubscriptionCloseAfterComplete (setup)"
+    (completed.state == .completed)
+    s!"the completed subscription's state is {repr completed.state}, expected completed"
+  let closed := SubscriptionHandle.close completed
+  let _ ← requireCondition "SubscriptionCloseAfterComplete"
+    (closed == completed)
+    s!"closing the completed handle produced {repr closed}, expected {repr completed}"
+  requireCondition "SubscriptionCloseAfterComplete (state)"
+    (closed.state == .completed)
+    s!"closing the completed handle left the state {repr closed.state}, expected completed"
+
 /-! ## Entry point -/
 
 private def report (label : String) (result : Except String Unit) : IO Bool := do
@@ -783,7 +1047,23 @@ unsafe def main : IO Unit := do
     , ("RefusalDuplicateId", checkRefusalDuplicateId)
     , ("RefusalUnknownId", checkRefusalUnknownId)
     , ("RefusalFinished", checkRefusalFinished)
-    , ("RefusalUnexpectedMessage", checkRefusalUnexpectedMessage) ]
+    , ("RefusalUnexpectedMessage", checkRefusalUnexpectedMessage)
+    , ("SubscriptionNextBound", checkSubscriptionNextBound)
+    , ("SubscriptionWrongIdNext", checkSubscriptionWrongIdNext)
+    , ("SubscriptionWrongIdComplete", checkSubscriptionWrongIdComplete)
+    , ("SubscriptionWrongIdError", checkSubscriptionWrongIdError)
+    , ("SubscriptionComplete", checkSubscriptionComplete)
+    , ("SubscriptionError", checkSubscriptionError)
+    , ("SubscriptionUnexpectedInit", checkSubscriptionUnexpectedInit)
+    , ("SubscriptionUnexpectedAck", checkSubscriptionUnexpectedAck)
+    , ("SubscriptionUnexpectedSubscribe", checkSubscriptionUnexpectedSubscribe)
+    , ("SubscriptionUnexpectedPing", checkSubscriptionUnexpectedPing)
+    , ("SubscriptionUnexpectedPong", checkSubscriptionUnexpectedPong)
+    , ("SubscriptionNextAfterComplete", checkSubscriptionNextAfterComplete)
+    , ("SubscriptionNextAfterError", checkSubscriptionNextAfterError)
+    , ("SubscriptionNextAfterClose", checkSubscriptionNextAfterClose)
+    , ("SubscriptionCloseIdempotent", checkSubscriptionCloseIdempotent)
+    , ("SubscriptionCloseAfterComplete", checkSubscriptionCloseAfterComplete) ]
   let mut allOk := true
   for (label, result) in cases do
     let ok ← report label result

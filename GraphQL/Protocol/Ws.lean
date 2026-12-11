@@ -28,8 +28,10 @@ handshake phase, and the operations the connection has seen. `Connection.send` a
 this side transmits and `Connection.receive` one the peer sent; each returns the next state with
 any replies the protocol requires, or a `Refusal` naming the invalid transition. A closed
 connection is its own terminal state, and finishing an operation leaves the connection usable,
-so the two endings stay distinguishable. Neither function opens a socket, reads a clock, or owns
-a loop: the caller feeds it decoded messages and sends what it returns.
+so the two endings stay distinguishable. `SubscriptionHandle` carries one operation id through
+its lifecycle: it delivers a result addressed to that id, ends once through the protocol's
+`complete` or `error`, and can be closed locally. None of these functions opens a socket, reads
+a clock, or owns a loop: the caller feeds them decoded messages and sends what they return.
 -/
 
 namespace GraphQL.Protocol.Ws
@@ -552,5 +554,117 @@ def receive (connection : Connection) (message : Message) : Outcome :=
     | .server, .error _ _ => .refused connection (.unexpectedMessage message.type)
 
 end Connection
+
+/-! ## Subscription handle -/
+
+/-- The lifecycle of one subscription. A subscription accepts results while active and then ends
+once: through the protocol's `complete` or `error`, or through a local close. The two terminal
+states stay separate, so a consumer can tell an operation the peer completed from one the local
+side closed. -/
+inductive SubscriptionState where
+  /-- The subscription is live and may deliver results. -/
+  | active
+  /-- The peer ended the subscription through `complete` or `error`. -/
+  | completed
+  /-- The local side ended the subscription. -/
+  | closed
+deriving Repr, BEq, DecidableEq
+
+/-- One subscription: the operation id its messages carry and the lifecycle it is in. The value
+is a record, not a transport handle. It owns no socket, callback, timer, or queue, and it makes
+no progress unless the caller applies a message that arrived. -/
+structure SubscriptionHandle where
+  /-- The operation id shared by the subscription's messages. -/
+  id : String
+  /-- The lifecycle state. -/
+  state : SubscriptionState := .active
+deriving Repr, BEq
+
+/-- Why a message did not apply to the subscription. The handle is unchanged in every case. -/
+inductive SubscriptionRefusal where
+  /-- The message names a different operation id. -/
+  | otherOperation (id : String)
+  /-- The subscription already completed through `complete` or `error`. -/
+  | alreadyCompleted
+  /-- The subscription was closed locally. -/
+  | alreadyClosed
+  /-- The message is not a per-operation result or terminal message. -/
+  | unexpectedMessage (messageType : String)
+deriving Repr, BEq, DecidableEq
+
+/-- What applying one inbound message did to a subscription. Each constructor carries the
+resulting handle, so a caller continues from it; a refusal returns the handle unchanged. -/
+inductive SubscriptionOutcome where
+  /-- One execution result was delivered; the subscription stays active. -/
+  | delivered (handle : SubscriptionHandle) (payload : Json)
+  /-- The peer completed the subscription without an error. -/
+  | completed (handle : SubscriptionHandle)
+  /-- The peer terminated the subscription with one or more errors. The operation is complete;
+  the errors are reported so the caller can surface them. -/
+  | failed (handle : SubscriptionHandle) (errors : Array Json)
+  /-- The message did not apply, and the handle is unchanged. -/
+  | refused (handle : SubscriptionHandle) (reason : SubscriptionRefusal)
+deriving BEq
+
+namespace SubscriptionOutcome
+
+/-- The handle a step produced, whether it delivered, completed, failed, or refused. -/
+def handle : SubscriptionOutcome → SubscriptionHandle
+  | .delivered handle _ => handle
+  | .completed handle => handle
+  | .failed handle _ => handle
+  | .refused handle _ => handle
+
+/-- The refusal a step produced, when it refused the message. -/
+def refusal? : SubscriptionOutcome → Option SubscriptionRefusal
+  | .delivered _ _ => none
+  | .completed _ => none
+  | .failed _ _ => none
+  | .refused _ reason => some reason
+
+end SubscriptionOutcome
+
+namespace SubscriptionHandle
+
+/-- A subscription for `id` that has not ended. -/
+def start (id : String) : SubscriptionHandle :=
+  { id := id }
+
+/-- End the subscription locally. Closing is idempotent: a closed handle stays closed, and a
+handle that already completed keeps that completion, so a local close never erases how the
+operation ended. -/
+def close (handle : SubscriptionHandle) : SubscriptionHandle :=
+  match handle.state with
+  | .completed => handle
+  | _ => { handle with state := .closed }
+
+/-- Apply one inbound protocol message to the subscription.
+
+A `next` addressed to this handle's id while active delivers its payload and leaves the
+subscription active, because a subscription may deliver many results. A `complete` for the id
+completes the subscription without an error, and an `error` for the id completes it and reports
+the errors it carried. A message naming another id, a result or terminal message after the
+subscription ended, and any message that is not a per-operation result or terminal message are
+refused with the handle unchanged. The handle never waits for a message and never fills a queue:
+the caller supplies each message it received. -/
+def next (handle : SubscriptionHandle) (message : Message) : SubscriptionOutcome :=
+  match handle.state with
+  | .completed => .refused handle .alreadyCompleted
+  | .closed => .refused handle .alreadyClosed
+  | .active =>
+    match message with
+    | .next id payload =>
+      if id == handle.id then .delivered handle payload
+      else .refused handle (.otherOperation id)
+    | .complete id =>
+      if id == handle.id then .completed { handle with state := .completed }
+      else .refused handle (.otherOperation id)
+    | .error id errors =>
+      if id == handle.id then
+        .failed { handle with state := .completed } errors
+      else .refused handle (.otherOperation id)
+    | _ => .refused handle (.unexpectedMessage message.type)
+
+end SubscriptionHandle
 
 end GraphQL.Protocol.Ws
