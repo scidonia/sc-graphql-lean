@@ -55,6 +55,10 @@ The cases:
 * `LI8`: a ready session closes through the public `Session.close` with code `4001` and reason
   `t3b-li8-phase`; the peer reports the one client `CLOSE` row and echoes it, and the call returns
   `.ok` with the phase read from the returned session's connection exactly `closed`.
+* `LI9`: after the handshake the peer initiates the WebSocket close with code `4002` and reason
+  `t3b-li9-peer-close`, reports the close frame it sent, and observes the client's masked empty
+  close reply. The public `Session.receive` returns `Inbound.closed` carrying that same parsed code
+  and reason, and the returned session's connection phase is `closed`.
 
 The clock is read only by the transport's own read bounds and by the compile wait. A correct
 exchange finishes well inside the carrier reads established at connect. Every case's peer is
@@ -63,7 +67,7 @@ step that cannot be confirmed is reported and the run stops there instead of sta
 case, so a miss cannot leave a process behind or race a later case.
 
 Run one case with its name, or every case with no argument:
-  transport-ws-leanin-check [LI1|LI2|LI3|LI4|LI5|LI6|LI7|LI8]
+  transport-ws-leanin-check [LI1|LI2|LI3|LI4|LI5|LI6|LI7|LI8|LI9]
 -/
 
 open Lean (Json)
@@ -368,33 +372,43 @@ private def expectProtocolRow (peer : Peer) (label detail : String) : IO (Option
           | some text => pure (some text)
   | _ => throw (IO.userError mismatch)
 
+/-- Parse the next peer row as one `CLOSE <code> <hex reason>` row, returning the code and the
+UTF-8 reason read from that same row. -/
+private def parseCloseRow (peer : Peer) (detail : String) : IO (Nat × String) := do
+  let row ← peer.nextLine
+  match row.splitOn " " with
+  | ["CLOSE", codeText, hex] => do
+      let code ←
+        match codeText.toNat? with
+        | some code =>
+            pure code
+        | none =>
+            throw (IO.userError s!"{detail}: the peer's CLOSE code is not a number: {row}")
+      let reason ←
+        match decodeHex hex with
+        | none =>
+            throw (IO.userError s!"{detail}: the peer's CLOSE reason is not hexadecimal: {row}")
+        | some bytes =>
+            match String.fromUTF8? bytes with
+            | none => throw (IO.userError s!"{detail}: the peer's CLOSE reason is not UTF-8")
+            | some reason => pure reason
+      pure (code, reason)
+  | _ =>
+      throw (IO.userError
+        s!"{detail}: the peer reported {reprStr row} instead of one close row")
+
 /-- Assert the next peer row is one `CLOSE <code> <hex reason>` row. The code and the UTF-8 reason
 are parsed from that same row, so a row whose fields disagree with the caller's code and reason
 fails the assertion instead of passing on separate token searches. -/
 private def expectCloseRow (peer : Peer) (detail : String) (expected : Nat × String) : IO Unit := do
-  let row ← peer.nextLine
-  let parsed ←
-    match row.splitOn " " with
-    | ["CLOSE", codeText, hex] => do
-        let code ←
-          match codeText.toNat? with
-          | some code =>
-              pure code
-          | none =>
-              throw (IO.userError s!"{detail}: the peer's CLOSE code is not a number: {row}")
-        let reason ←
-          match decodeHex hex with
-          | none =>
-              throw (IO.userError s!"{detail}: the peer's CLOSE reason is not hexadecimal: {row}")
-          | some bytes =>
-              match String.fromUTF8? bytes with
-              | none => throw (IO.userError s!"{detail}: the peer's CLOSE reason is not UTF-8")
-              | some reason => pure reason
-        pure (code, reason)
-    | _ =>
-        throw (IO.userError
-          s!"{detail}: the peer reported {reprStr row} instead of one close row")
+  let parsed ← parseCloseRow peer detail
   expectEq detail expected parsed
+
+/-- Require the peer's next row to be exactly `label`, a row that carries no value. -/
+private def expectBareRow (peer : Peer) (label detail : String) : IO Unit := do
+  let row ← peer.nextLine
+  unless row == label do
+    throw (IO.userError s!"{detail}: the peer reported {reprStr row} instead of {label}")
 
 /-- Assert the next peer row is a text frame carrying exactly `expected`. The peer reports the
 payload octets; the pure codec turns them into the message the assertion binds. -/
@@ -532,6 +546,12 @@ private def li8CloseCode : Nat := 4001
 
 /-- The close reason the LI8 caller sends, distinct from any other case's text. -/
 private def li8CloseReason : String := "t3b-li8-phase"
+
+/-- The close code the LI9 peer initiates with after the handshake. -/
+private def li9PeerCloseCode : Nat := 4002
+
+/-- The close reason the LI9 peer initiates with, distinct from any other case's text. -/
+private def li9PeerCloseReason : String := "t3b-li9-peer-close"
 
 /-! ## Cases -/
 
@@ -793,6 +813,41 @@ private def caseLi8 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : I
         expectEq "the returned session carries the closed connection phase"
           Phase.closed (TransportWsLeanin.Session.connection returned).phase
 
+/-- The close code and reason the public receive result reports, or `none` when that result is not
+a close. Taking the pair from `Inbound.closed` alone lets the comparison below bind the returned
+classification to the peer's actual wire frame. -/
+private def reportedInbound? (inbound : TransportWsLeanin.Inbound) :
+    Option (Option Nat × String) :=
+  match inbound with
+  | .closed code reason => some (code, reason)
+  | .message _ => none
+  | .ended => none
+
+/-- After the handshake the peer initiates the close with code `4002` and reason
+`t3b-li9-peer-close`, reporting the frame it sent and then requiring the client's masked empty
+close reply. A public `Session.receive` returns that close as `Inbound.closed` carrying the same
+parsed code and reason, and the received session's connection phase is `closed`. The final
+comparison binds the peer's actual `CLOSE` row to the returned classification and phase together;
+it does not inspect the frame text as separate tokens. -/
+private def caseLi9 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Unit := do
+  withPeerProgram 120000 "LI9" fun executable => do
+    withPeer "LI9" executable "li9" fun peer => do
+      let session ← readySession lp e peer
+      let (returned, inbound) ←
+        match ← runEA lp e (TransportWsLeanin.Session.receive session) with
+        | .error error => throw (IO.userError s!"the client receives the peer's close: {error}")
+        | .ok result => pure result
+      let (peerCode, peerReason) ←
+        parseCloseRow peer "the peer reports the close frame it sent"
+      expectEq "the peer's close frame carries the requested code and reason"
+        (li9PeerCloseCode, li9PeerCloseReason) (peerCode, peerReason)
+      expectBareRow peer "CLIENT_CLOSE_EMPTY"
+        "the peer observes the client's masked empty close reply"
+      expectEq
+        "the peer's close frame and the public receive agree on code, reason, and closed phase"
+        (some (some peerCode, peerReason), Phase.closed)
+        (reportedInbound? inbound, (TransportWsLeanin.Session.connection returned).phase)
+
 /-! ## Entry point -/
 
 private def runSelected (cases : List (String × IO Bool)) (only? : Option String) : IO UInt32 := do
@@ -813,7 +868,8 @@ def runCases (only? : Option String) : IO UInt32 := do
     ("LI5", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI5" (caseLi5 lp e)),
     ("LI6", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI6" (caseLi6 lp e)),
     ("LI7", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI7" (caseLi7 lp e)),
-    ("LI8", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI8" (caseLi8 lp e))]
+    ("LI8", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI8" (caseLi8 lp e)),
+    ("LI9", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI9" (caseLi9 lp e))]
   match only? with
   | some requested =>
       if cases.any (fun entry => entry.1 == requested) then
@@ -830,7 +886,8 @@ def run (args : List String) : IO UInt32 :=
   | [] => runCases none
   | [name] => runCases (some name)
   | _ => do
-      IO.println "FAIL CASE: pass at most one case name (LI1, LI2, LI3, LI4, LI5, LI6, LI7, or LI8)"
+      IO.println "FAIL CASE: pass at most one case name \
+        (LI1, LI2, LI3, LI4, LI5, LI6, LI7, LI8, or LI9)"
       pure 1
 
 end TransportWsLeaninCheck

@@ -39,17 +39,21 @@
  *   li8       echo the actual offered subprotocol, parse the client's `connection_init`, report
  *             it, acknowledge it, then report the client's close handshake once and echo it
  *             without checking its code or reason
+ *   li9       echo the actual offered subprotocol, parse the client's `connection_init`, report
+ *             it, acknowledge it, then initiate a close with code 4002 and reason
+ *             `t3b-li9-peer-close`, report the close frame it sent, and require the client's
+ *             masked empty close reply
  *
  * Output rows: `PORT <port>`, `OFFER [hex]`, `SELECTED [hex]`, `TEXT <hex octets>`,
- * `CLOSE <code> <hex reason>`, and `ERROR <detail>` before a nonzero exit. The `li3`, `li4`,
- * `li5`, `li6`, `li7` and `li8` scripts do not print the `OFFER`/`SELECTED` rows, so their row
- * stream starts with the handshake frames.
+ * `CLOSE <code> <hex reason>`, `CLIENT_CLOSE_EMPTY`, and `ERROR <detail>` before a nonzero exit.
+ * The `li3`, `li4`, `li5`, `li6`, `li7`, `li8` and `li9` scripts do not print the
+ * `OFFER`/`SELECTED` rows, so their row stream starts with the handshake frames.
  *
  * Every client frame must be masked, as RFC 6455 requires; an unmasked frame is reported as an
  * ERROR rather than accepted.
  *
  * Usage:
- *   peer <li1|li2-none|li2-wrong|li3|li4|li5|li6|li7|li8>
+ *   peer <li1|li2-none|li2-wrong|li3|li4|li5|li6|li7|li8|li9>
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -92,6 +96,11 @@ static const char *li4_ping_message =
  * the value the LI5 caller requests, so the reply binding cannot pass on a different value. */
 static const char *li5_pong_message =
     "{\"type\":\"pong\",\"payload\":{\"nonce\":\"t3b-li5-outbound\"}}";
+
+/* The close the `li9` script initiates immediately after the acknowledgement, and the reason it
+ * reports from the exact frame it sent. */
+static const int li9_close_code = 4002;
+static const char *li9_close_reason = "t3b-li9-peer-close";
 
 static int fail(const char *detail) {
   printf("ERROR %s\n", detail);
@@ -571,7 +580,7 @@ static int send_upgrade(int fd, const char *accept, const char *protocol) {
 
 int main(int argc, char **argv) {
   if (argc != 2) {
-    return fail("usage: peer <li1|li2-none|li2-wrong|li3|li4|li5|li6|li7|li8>");
+    return fail("usage: peer <li1|li2-none|li2-wrong|li3|li4|li5|li6|li7|li8|li9>");
   }
   const char *mode = argv[1];
   int script_li1 = strcmp(mode, "li1") == 0;
@@ -583,8 +592,9 @@ int main(int argc, char **argv) {
   int script_li6 = strcmp(mode, "li6") == 0;
   int script_li7 = strcmp(mode, "li7") == 0;
   int script_li8 = strcmp(mode, "li8") == 0;
+  int script_li9 = strcmp(mode, "li9") == 0;
   if (!script_li1 && !script_none && !script_wrong && !script_li3 && !script_li4 && !script_li5 &&
-      !script_li6 && !script_li7 && !script_li8) {
+      !script_li6 && !script_li7 && !script_li8 && !script_li9) {
     char detail[128];
     snprintf(detail, sizeof(detail), "unknown script %s", mode);
     return fail(detail);
@@ -642,12 +652,13 @@ int main(int argc, char **argv) {
                   offered[0] != '\0';
   const char *selected = NULL;
   if (script_li1 || script_li3 || script_li4 || script_li5 || script_li6 || script_li7 ||
-      script_li8) {
+      script_li8 || script_li9) {
     selected = has_offer ? offered : NULL;
   } else if (script_wrong) {
     selected = wrong_protocol;
   }
-  if (!script_li3 && !script_li4 && !script_li5 && !script_li6 && !script_li7 && !script_li8) {
+  if (!script_li3 && !script_li4 && !script_li5 && !script_li6 && !script_li7 && !script_li8 &&
+      !script_li9) {
     report_field("OFFER", has_offer ? offered : NULL);
     report_field("SELECTED", selected);
   }
@@ -657,7 +668,7 @@ int main(int argc, char **argv) {
   }
 
   if (!script_li1 && !script_li3 && !script_li4 && !script_li5 && !script_li6 && !script_li7 &&
-      !script_li8) {
+      !script_li8 && !script_li9) {
     /* The upgrade is refused by the client below; release the connection cleanly. */
     close(fd);
     return 0;
@@ -681,6 +692,42 @@ int main(int argc, char **argv) {
   free_frame(&frame);
   if (send_text(fd, ack_message) != 0) {
     return fail("the peer could not write connection_ack");
+  }
+  if (script_li9) {
+    /* Initiate the close immediately after the acknowledgement. The row reports the exact frame
+     * sent; the script then requires the client's masked empty-payload close reply and does not
+     * wait for a later application message. */
+    unsigned char close_payload[2 + 64];
+    size_t reason_length = strlen(li9_close_reason);
+    close_payload[0] = (unsigned char)((li9_close_code >> 8) & 0xff);
+    close_payload[1] = (unsigned char)(li9_close_code & 0xff);
+    memcpy(close_payload + 2, li9_close_reason, reason_length);
+    if (send_frame(fd, 0x8, close_payload, 2 + reason_length) != 0) {
+      return fail("the peer could not write its close frame");
+    }
+    Frame sent;
+    memset(&sent, 0, sizeof(sent));
+    sent.payload = close_payload;
+    sent.length = 2 + reason_length;
+    report_close(&sent);
+    memset(&frame, 0, sizeof(frame));
+    received = recv_frame(fd, &frame);
+    if (received <= 0) {
+      return fail("the peer could not read the client's close reply");
+    }
+    if (frame.opcode != 0x8) {
+      free_frame(&frame);
+      return fail("the client's reply to the peer close is not a close frame");
+    }
+    if (frame.length != 0) {
+      free_frame(&frame);
+      return fail("the client's close reply carries a payload");
+    }
+    free_frame(&frame);
+    printf("CLIENT_CLOSE_EMPTY\n");
+    fflush(stdout);
+    close(fd);
+    return 0;
   }
   if (script_li3) {
     /* Report the client's next text frame and answer it with the fixed result and completion,
