@@ -1119,6 +1119,54 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "commit": "transport: add the websocket-std subscription adapter"
     },
     {
+      "id": "T3b",
+      "title": "WebSocket LeanIn transport adapter",
+      "outcome": "The pure subscription protocol core runs over sc-http-lean's websocket-leanin transport: connect, subscribe/next/complete, ping/pong, and close, on the caller-owned loop, with no transport logic in the core.",
+      "dependsOn": ["T2"],
+      "consumes": ["LANG", "RESP"],
+      "ownedPaths": ["packages/transport-ws-leanin/", "tests/transport/ws-leanin/", "fixtures/transport/ws-leanin/"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a loopback WebSocket peer runs subscribe/next/complete end to end through websocket-leanin",
+        "cancellation and close semantics with the handle shape from T2",
+        "connection-init/ack and ping/pong handling"
+      ],
+      "commit": "transport: add the websocket-leanin subscription adapter"
+    },
+    {
+      "id": "T4",
+      "title": "LeanIn service-model client",
+      "outcome": "A GraphQL client that runs as a LeanIn service: operations accepted as service requests with handlers performing the exchange, cancellation and drain through the service's stop handles, and subscriptions exposed as service handles - no custom loop in the library.",
+      "dependsOn": ["T2", "T3a", "L5"],
+      "consumes": ["LANG", "RESP"],
+      "ownedPaths": ["packages/client-service-leanin/", "tests/service/", "fixtures/service/"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a loopback service accepts operations, runs the handlers, and publishes results",
+        "cancellation and drain settle the subscription and exchange units",
+        "a subscription is exposed as a service handle without a custom loop"
+      ],
+      "commit": "transport: add the LeanIn service-model client"
+    },
+    {
+      "id": "T5",
+      "title": "SSE transport adapter",
+      "outcome": "The pure SSE and incremental-delivery core runs over sc-http-lean's Http.Sse client: a subscription or incremental POST with Accept: text/event-stream, the next/complete events, and the defer/stream merge applied in order.",
+      "dependsOn": ["T2b", "L5"],
+      "consumes": ["LANG", "RESP"],
+      "ownedPaths": ["packages/transport-sse/", "tests/transport/sse/", "fixtures/transport/sse/"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a loopback SSE stream delivers next/complete events end to end",
+        "the incremental defer/stream merge applies the patches in order",
+        "multi-line data framing and reconnection behavior"
+      ],
+      "commit": "transport: add the SSE subscription and incremental adapter"
+    },
+    {
       "id": "L3a",
       "title": "Field and argument validation",
       "outcome": "Field and argument validation checks field existence, argument names and types, selection shape, and field merging; a rejection names the rule, field, and source position.",
