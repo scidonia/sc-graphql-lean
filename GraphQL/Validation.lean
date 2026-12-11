@@ -97,4 +97,65 @@ def validate (schema : Schema) (located : LocatedDocument) : Except ValidationEr
   layerRejection ValidationLayer.fragments ValidationError.fragments
     (validateFragments schema located)
 
+/-- Decompose a successful `Except` bind: the left computation succeeded with a value that
+the continuation maps to the observed success. -/
+private theorem except_bind_eq_ok {ε α β : Type} (x : Except ε α) (f : α → Except ε β)
+    (b : β) : (x >>= f) = .ok b ↔ ∃ a, x = .ok a ∧ f a = .ok b := by
+  cases x with
+  | ok a =>
+    have h : (Except.ok a >>= f) = f a := rfl
+    rw [h]
+    simp
+  | error e =>
+    have h : (Except.error e >>= f) = Except.error e := rfl
+    rw [h]
+    simp
+
+/-- A layer's rejection reports success exactly when the layer's own result is success with
+no error. -/
+private theorem layerRejection_ok_iff {α : Type} (layer : ValidationLayer)
+    (tag : α → ValidationError) (result : Except LocationPathFailure (Array α)) :
+    layerRejection layer tag result = .ok () ↔ result = .ok #[] := by
+  cases result with
+  | error failure =>
+    simp [layerRejection]
+  | ok errors =>
+    simp only [layerRejection]
+    constructor
+    · intro h
+      have hnone : errors[0]? = none := by
+        cases h0 : errors[0]? with
+        | none => rfl
+        | some error => rw [h0] at h; cases h
+      have hempty : errors = #[] := by
+        have hsize : errors.size = 0 := by
+          have hle := (Array.getElem?_eq_none_iff (i := 0) (xs := errors)).mp hnone
+          omega
+        exact Array.size_eq_zero_iff.mp hsize
+      rw [hempty]
+    · intro h
+      have herr : errors = #[] := by simpa using h
+      rw [herr]
+      simp
+
+/-- The composed validator accepts a located document when every layer reports no error. -/
+theorem validate_ok_of_layers (schema : Schema) (located : LocatedDocument)
+    (hf : validateFields schema located = .ok #[])
+    (hv : validateVariables schema located = .ok #[])
+    (hg : validateFragments schema located = .ok #[]) :
+    validate schema located = .ok () := by
+  simp only [validate, layerRejection, hf, hv, hg]
+  rfl
+
+/-- The field layer accepts a located document that the composed validator accepts. -/
+theorem validate_fields_of_validate_ok (schema : Schema) (located : LocatedDocument)
+    (h : validate schema located = .ok ()) :
+    validateFields schema located = .ok #[] := by
+  have hbind := h
+  simp only [validate] at hbind
+  rw [except_bind_eq_ok] at hbind
+  obtain ⟨a, hfirst, _⟩ := hbind
+  exact (layerRejection_ok_iff ValidationLayer.fields ValidationError.fields
+    (validateFields schema located)).mp hfirst
+
 end GraphQL.Validation

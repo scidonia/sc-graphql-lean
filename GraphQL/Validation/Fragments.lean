@@ -1194,4 +1194,531 @@ def validateFragments (schema : Schema) (located : LocatedDocument) :
   .ok (dedupeErrors
     (targetErrors ++ definitionErrors ++ cycleErrors ++ duplicateErrors ++ unusedErrors)).toArray
 
+/-! ## Acceptance of field-only documents -/
+
+mutual
+/-- A selection is field-only when it is a field whose nested selection set (if written) is
+itself field-only; it has no inline fragment and no fragment spread. -/
+def fieldOnlySelection : Selection → Prop
+  | .field _ _ _ _ none => True
+  | .field _ _ _ _ (some inner) => fieldOnlySelections inner
+  | .inlineFragment _ _ _ => False
+  | .fragmentSpread _ => False
+
+/-- Every selection of a set is field-only. -/
+def fieldOnlySelections : List Selection → Prop
+  | [] => True
+  | selection :: rest => fieldOnlySelection selection ∧ fieldOnlySelections rest
+
+end
+
+private def fieldOnlySelectionSet : Option (List Selection) → Prop
+  | none => True
+  | some inner => fieldOnlySelections inner
+
+private theorem fieldOnlySelection_fieldOnlySelectionSet (alias : Option String) (name : String)
+    (arguments : List Argument) (directives : List Directive)
+    (selectionSet : Option (List Selection))
+    (h : fieldOnlySelection (.field alias name arguments directives selectionSet)) :
+    fieldOnlySelectionSet selectionSet := by
+  cases selectionSet with
+  | none => trivial
+  | some inner =>
+    unfold fieldOnlySelection at h
+    exact h
+
+private theorem selectionTasks_go_fieldOnly (path : List LocationStep) :
+    ∀ (inner : List Selection) (index : Nat), fieldOnlySelections inner →
+      ∀ task ∈ selectionTasks.go path index inner, fieldOnlySelection task.2 := by
+  intro inner
+  induction inner with
+  | nil => intro index _ task htask; cases htask
+  | cons selection rest ih =>
+    intro index h task htask
+    unfold fieldOnlySelections at h
+    obtain ⟨hselection, hrest⟩ := h
+    simp only [selectionTasks.go] at htask
+    rcases List.mem_cons.mp htask with heq | hmem
+    · rw [heq]
+      exact hselection
+    · exact ih (index + 1) hrest task hmem
+
+private theorem selectionTasks_fieldOnly (path : List LocationStep) :
+    ∀ (inner : List Selection), fieldOnlySelections inner →
+      ∀ task ∈ selectionTasks path inner, fieldOnlySelection task.2 := by
+  intro inner h task htask
+  exact selectionTasks_go_fieldOnly path inner 0 h task htask
+
+private theorem selectionSpreads_eq_nil :
+    ∀ (fuel : Nat) (tasks : List (List LocationStep × Selection)),
+      (∀ task ∈ tasks, fieldOnlySelection task.2) → selectionSpreads fuel tasks = [] := by
+  intro fuel
+  induction fuel with
+  | zero => intro tasks _; rfl
+  | succ fuel ih =>
+    intro tasks htasks
+    cases tasks with
+    | nil => rfl
+    | cons task rest =>
+      obtain ⟨path, selection⟩ := task
+      obtain ⟨hselection, hrest⟩ : fieldOnlySelection selection ∧
+          (∀ t ∈ rest, fieldOnlySelection t.2) :=
+        ⟨htasks (path, selection) (by simp),
+          fun t ht => htasks t (by simp [ht])⟩
+      cases selection with
+      | field alias name arguments directives selectionSet =>
+        cases selectionSet with
+        | none =>
+          simp only [selectionSpreads]
+          exact ih rest hrest
+        | some inner =>
+          simp only [selectionSpreads]
+          refine ih (selectionTasks (path ++ [.selectionSet]) inner ++ rest) ?_
+          intro t ht
+          rcases List.mem_append.mp ht with ht | ht
+          · exact selectionTasks_fieldOnly (path ++ [.selectionSet]) inner
+              hselection t ht
+          · exact hrest t ht
+      | inlineFragment typeCondition directives inner =>
+        exact absurd hselection (by simp [fieldOnlySelection])
+      | fragmentSpread spread =>
+        exact absurd hselection (by simp [fieldOnlySelection])
+
+private theorem documentSpreads_eq_nil (document : Document)
+    (h : ∀ operation : OperationDefinition,
+      Definition.operation operation ∈ document.definitions →
+        fieldOnlySelections operation.selectionSet)
+    (hfragments : ∀ fragment : FragmentDefinition,
+      Definition.fragment fragment ∉ document.definitions) :
+    documentSpreads document = [] := by
+  have aux : ∀ (definitions : List Definition) (start : Nat),
+      (∀ operation : OperationDefinition, Definition.operation operation ∈ definitions →
+        fieldOnlySelections operation.selectionSet) →
+      (∀ fragment : FragmentDefinition, Definition.fragment fragment ∉ definitions) →
+      documentSpreads.go start definitions = [] := by
+    intro definitions
+    induction definitions with
+    | nil => intro start _ _; rfl
+    | cons definition rest ih =>
+      intro start hop hfrag
+      cases definition with
+      | operation operation =>
+        simp only [documentSpreads.go]
+        have hspreads : definitionSpreads start (.operation operation) = [] := by
+          simp only [definitionSpreads]
+          rw [selectionSpreads_eq_nil (selectionCount operation.selectionSet + 1)
+            (selectionTasks [LocationStep.definition start, LocationStep.selectionSet]
+              operation.selectionSet)]
+          · rfl
+          · intro t ht
+            exact selectionTasks_fieldOnly _ operation.selectionSet
+              (hop operation (by simp)) t ht
+        rw [hspreads]
+        simp only [List.nil_append]
+        exact ih (start + 1) (fun operation hmem => hop operation (by simp [hmem]))
+          (fun fragment hmem => hfrag fragment (by simp [hmem]))
+      | fragment fragment =>
+        exact absurd (by simp) (hfrag fragment)
+  simp only [documentSpreads]
+  exact aux document.definitions 0 h hfragments
+
+/-- An option selection set whose written set is field-only. -/
+private theorem pendingSelections_go_invariant (origin : List FragmentOrigin)
+    (parentType : Option String) (selectionSetPath : List LocationStep) :
+    ∀ (selectionSet : List Selection) (index : Nat), fieldOnlySelections selectionSet →
+      ∀ item ∈ pendingSelections.go origin parentType selectionSetPath index selectionSet,
+        item.2.2.1 = origin ∧ fieldOnlySelection item.2.2.2 := by
+  intro selectionSet
+  induction selectionSet with
+  | nil => intro index _ item hitem; cases hitem
+  | cons selection rest ih =>
+    intro index h item hitem
+    unfold fieldOnlySelections at h
+    obtain ⟨hselection, hrest⟩ := h
+    simp only [pendingSelections.go] at hitem
+    rcases List.mem_cons.mp hitem with heq | hmem
+    · rw [heq]
+      exact ⟨rfl, hselection⟩
+    · exact ih (index + 1) hrest item hmem
+
+private theorem collectFields_go_invariant (schema : Schema)
+    (fragments : List (Nat × FragmentDefinition)) :
+    ∀ (fuel : Nat) (visited : List String)
+      (work : List (Option String × List LocationStep × List FragmentOrigin × Selection))
+      (acc : List MergedField),
+      (∀ item ∈ work, item.2.2.1 = [] ∧ fieldOnlySelection item.2.2.2) →
+      (∀ field ∈ acc, field.origins = [] ∧ fieldOnlySelectionSet field.selectionSet) →
+      ∀ field ∈ collectFields.go schema fragments fuel visited work acc,
+        field.origins = [] ∧ fieldOnlySelectionSet field.selectionSet := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro visited work acc _ hacc field hfield
+    have hmem : field ∈ acc.reverse := hfield
+    exact hacc field (List.mem_reverse.mp hmem)
+  | succ fuel ih =>
+    intro visited work acc hwork hacc field hfield
+    cases work with
+    | nil =>
+      have hmem : field ∈ acc.reverse := hfield
+      exact hacc field (List.mem_reverse.mp hmem)
+    | cons item rest =>
+      obtain ⟨parent, path, origin, selection⟩ := item
+      obtain ⟨horigin, hselection⟩ := hwork (parent, path, origin, selection) (by simp)
+      subst horigin
+      have hrest : ∀ t ∈ rest, t.2.2.1 = [] ∧ fieldOnlySelection t.2.2.2 :=
+        fun t ht => hwork t (by simp [ht])
+      cases selection with
+      | field alias name arguments directives selectionSet =>
+        have hfieldSet : fieldOnlySelectionSet selectionSet :=
+          fieldOnlySelection_fieldOnlySelectionSet alias name arguments directives
+            selectionSet hselection
+        refine ih visited rest
+            (mergedField schema parent path [] alias name arguments selectionSet :: acc)
+            hrest ?_ field hfield
+        intro f hf
+        rcases List.mem_cons.mp hf with rfl | hf
+        · exact ⟨rfl, hfieldSet⟩
+        · exact hacc f hf
+      | inlineFragment typeCondition directives inner =>
+        exact absurd hselection (by simp [fieldOnlySelection])
+      | fragmentSpread spread =>
+        exact absurd hselection (by simp [fieldOnlySelection])
+
+private theorem collectFields_invariant (schema : Schema)
+    (fragments : List (Nat × FragmentDefinition)) (fuel : Nat)
+    (parentType : Option String) (path : List LocationStep) (selectionSet : List Selection)
+    (hset : fieldOnlySelections selectionSet) :
+    ∀ field ∈ collectFields schema fragments fuel [] parentType path selectionSet,
+      field.origins = [] ∧ fieldOnlySelectionSet field.selectionSet := by
+  intro field hfield
+  exact collectFields_go_invariant schema fragments fuel []
+    (pendingSelections [] parentType path selectionSet) []
+    (pendingSelections_go_invariant [] parentType path selectionSet 0 hset)
+    (by intro f hf; cases hf) field hfield
+
+private theorem pureOk {ε α : Type} (a : α) : (pure a : Except ε α) = .ok a := rfl
+
+private theorem bindOk {ε α β : Type} (a : α) (f : α → Except ε β) :
+    (Except.ok a >>= f) = f a := rfl
+
+private theorem bindPureOk {ε α : Type} (x : Except ε α) :
+    (x >>= (fun a => Except.ok a)) = x := by
+  cases x <;> rfl
+
+/-- A merge pair whose two occurrences were reached directly and whose written selection sets
+are field-only. -/
+private def MergePairGood (pair : MergePair) : Prop :=
+  pair.first.origins = [] ∧ pair.second.origins = [] ∧
+    fieldOnlySelectionSet pair.first.selectionSet ∧
+    fieldOnlySelectionSet pair.second.selectionSet
+
+private theorem sameKeyPairs_mem :
+    ∀ (fields : List MergedField) (pair : MergedField × MergedField),
+      pair ∈ sameKeyPairs fields → pair.1 ∈ fields ∧ pair.2 ∈ fields := by
+  intro fields
+  induction fields with
+  | nil => intro pair hpair; cases hpair
+  | cons field rest ih =>
+    intro pair hpair
+    have hpair' : pair ∈ ((rest.filter (fun other =>
+        other.responseKey == field.responseKey && !decide (other.path = field.path))).map
+          (fun other => (field, other)) ++ sameKeyPairs rest) := hpair
+    rcases List.mem_append.mp hpair' with hmap | hrest
+    · rw [List.mem_map] at hmap
+      obtain ⟨other, hother, rfl⟩ := hmap
+      exact ⟨by simp, by simp [(List.mem_filter.mp hother).1]⟩
+    · obtain ⟨h1, h2⟩ := ih pair hrest
+      exact ⟨by simp [h1], by simp [h2]⟩
+
+private theorem nestedMergeFields_good (schema : Schema) (collectFuel : Nat)
+    (a b : MergedField)
+    (ha : a.origins = []) (hb : b.origins = []) (hsa : fieldOnlySelectionSet a.selectionSet)
+    (hsb : fieldOnlySelectionSet b.selectionSet) :
+    ∀ field ∈ nestedMergeFields schema [] collectFuel a b,
+      field.origins = [] ∧ fieldOnlySelectionSet field.selectionSet := by
+  intro field hfield
+  cases hret : a.returnType with
+  | none =>
+    simp only [nestedMergeFields, hret] at hfield
+    cases hfield
+  | some aType =>
+    cases hret2 : b.returnType with
+    | none =>
+      simp only [nestedMergeFields, hret, hret2] at hfield
+      cases hfield
+    | some bType =>
+      cases hcomp : compositeReturnName schema aType with
+      | none =>
+        simp only [nestedMergeFields, hret, hret2, hcomp] at hfield
+        cases hfield
+      | some aParent =>
+        cases hcomp2 : compositeReturnName schema bType with
+        | none =>
+          simp only [nestedMergeFields, hret, hret2, hcomp, hcomp2] at hfield
+          cases hfield
+        | some bParent =>
+          cases hsetA : a.selectionSet with
+          | none =>
+            simp only [nestedMergeFields, hret, hret2, hcomp, hcomp2, hsetA] at hfield
+            cases hfield
+          | some aSet =>
+            cases hsetB : b.selectionSet with
+            | none =>
+              simp only [nestedMergeFields, hret, hret2, hcomp, hcomp2, hsetA, hsetB] at hfield
+              cases hfield
+            | some bSet =>
+              simp only [nestedMergeFields, hret, hret2, hcomp, hcomp2, hsetA, hsetB,
+                ha, hb] at hfield
+              rcases List.mem_append.mp hfield with hf | hf
+              · exact collectFields_invariant schema [] collectFuel (some aParent)
+                  (a.path ++ [LocationStep.selectionSet]) aSet
+                  (by simpa [fieldOnlySelectionSet, hsetA] using hsa) field hf
+              · exact collectFields_invariant schema [] collectFuel (some bParent)
+                  (b.path ++ [LocationStep.selectionSet]) bSet
+                  (by simpa [fieldOnlySelectionSet, hsetB] using hsb) field hf
+
+private theorem mergeConflicts_go_eq_ok (schema : Schema) (located : LocatedDocument)
+    (collectFuel : Nat) :
+    ∀ (mergeFuel : Nat) (pairs : List MergePair) (visited : List MergePair)
+      (errors : List FragmentError),
+      (∀ pair ∈ pairs, MergePairGood pair) → errors = [] →
+      mergeConflicts.go schema located [] collectFuel mergeFuel pairs visited errors = .ok [] := by
+  intro mergeFuel
+  induction mergeFuel with
+  | zero => intro pairs visited errors _ herrors; simp [mergeConflicts.go, herrors]
+  | succ fuel ih =>
+    intro pairs visited errors hgood herrors
+    cases pairs with
+    | nil => simp [mergeConflicts.go, herrors]
+    | cons pair rest =>
+      obtain ⟨h1, h2, h3, h4⟩ := hgood pair (by simp)
+      have hrest : ∀ p ∈ rest, MergePairGood p := fun p hp => hgood p (by simp [hp])
+      subst herrors
+      simp only [mergeConflicts.go]
+      split
+      · exact ih rest visited [] hrest rfl
+      · simp only [h1, h2]
+        simp only [List.isEmpty_nil, Bool.not_true, Bool.false_or, pureOk]
+        refine ih _ (pair :: visited) [] ?_ rfl
+        intro newPair hnew
+        rcases List.mem_append.mp hnew with hmap | hmem
+        · rw [List.mem_map] at hmap
+          obtain ⟨inner, hinner, rfl⟩ := hmap
+          obtain ⟨hinner1, hinner2⟩ := sameKeyPairs_mem _ inner hinner
+          obtain ⟨hinnerOrigins1, hinnerSet1⟩ :=
+            nestedMergeFields_good schema collectFuel pair.first pair.second h1 h2 h3 h4
+              inner.1 hinner1
+          obtain ⟨hinnerOrigins2, hinnerSet2⟩ :=
+            nestedMergeFields_good schema collectFuel pair.first pair.second h1 h2 h3 h4
+              inner.2 hinner2
+          exact ⟨hinnerOrigins1, hinnerOrigins2, hinnerSet1, hinnerSet2⟩
+        · exact hrest newPair hmem
+
+private theorem fragmentDefinitions_go_eq_nil (definitions : List Definition) (index : Nat)
+    (h : ∀ fragment : FragmentDefinition, Definition.fragment fragment ∉ definitions) :
+    fragmentDefinitions.go index definitions = [] := by
+  induction definitions generalizing index with
+  | nil => rfl
+  | cons definition rest ih =>
+    cases definition with
+    | operation operation =>
+      simp only [fragmentDefinitions.go]
+      exact ih (index + 1) (by
+        intro fragment hmem
+        exact h fragment (by simp [hmem]))
+    | fragment fragment =>
+      exact absurd (by simp) (h fragment)
+
+private theorem fragmentDefinitions_eq_nil (document : Document)
+    (h : ∀ fragment : FragmentDefinition, Definition.fragment fragment ∉ document.definitions) :
+    fragmentDefinitions document = [] := by
+  simp only [fragmentDefinitions]
+  exact fragmentDefinitions_go_eq_nil document.definitions 0 h
+
+private theorem spreadTargetErrors_eq_ok (context : Context) (h : context.spreads = []) :
+    spreadTargetErrors context = .ok [] := by
+  unfold spreadTargetErrors
+  rw [h]
+  rfl
+
+private theorem cycleErrorsOf_eq_ok (context : Context) (h : context.fragments = []) :
+    cycleErrorsOf context = .ok [] := by
+  unfold cycleErrorsOf
+  rw [h]
+  simp only [fragmentNodesOf, List.map_nil, cyclesFrom, List.foldl_nil]
+  rfl
+
+private theorem duplicateFragmentNameErrors_eq_ok (context : Context)
+    (h : context.fragments = []) :
+    duplicateFragmentNameErrors context = .ok [] := by
+  unfold duplicateFragmentNameErrors
+  rw [h]
+  rfl
+
+private theorem unusedFragmentErrors_eq_ok (context : Context)
+    (h : context.fragments = []) :
+    unusedFragmentErrors context = .ok [] := by
+  unfold unusedFragmentErrors
+  rw [h]
+  rfl
+
+private theorem mergeConflicts_eq_ok (schema : Schema) (located : LocatedDocument)
+    (collectFuel mergeFuel : Nat) (fields : List MergedField)
+    (h : ∀ field ∈ fields, field.origins = [] ∧ fieldOnlySelectionSet field.selectionSet) :
+    mergeConflicts schema located [] collectFuel mergeFuel fields = .ok [] := by
+  unfold mergeConflicts
+  refine mergeConflicts_go_eq_ok schema located collectFuel mergeFuel _ _ [] ?_ rfl
+  intro pair hpair
+  rw [List.mem_map] at hpair
+  obtain ⟨inner, hinner, rfl⟩ := hpair
+  obtain ⟨h1, h2⟩ := sameKeyPairs_mem _ inner hinner
+  exact ⟨(h inner.1 h1).1, (h inner.2 h2).1, (h inner.1 h1).2, (h inner.2 h2).2⟩
+
+private theorem fieldOnly_validate (context : Context) (hcontext : context.fragments = []) :
+    ∀ (fuel : Nat),
+    (∀ (parentType : Option String) (path : List LocationStep) (selectionSet : List Selection),
+      fieldOnlySelections selectionSet →
+      validateSelections context fuel [] parentType path selectionSet = .ok []) ∧
+    (∀ (parentType : Option String) (path : List LocationStep) (selectionSet : List Selection)
+      (index : Nat),
+      fieldOnlySelections selectionSet →
+      validateSelectionList context fuel [] parentType path selectionSet index = .ok []) ∧
+    (∀ (parentType : Option String) (path : List LocationStep) (selection : Selection),
+      fieldOnlySelection selection →
+      validateSelection context fuel [] parentType path selection = .ok []) := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    refine ⟨?_, ?_, ?_⟩
+    · intro parentType path selectionSet _; rfl
+    · intro parentType path selectionSet index _; rfl
+    · intro parentType path selection _; rfl
+  | succ fuel ih =>
+    obtain ⟨ihSelections, ihList, ihSelection⟩ := ih
+    refine ⟨?_, ?_, ?_⟩
+    · intro parentType path selectionSet hset
+      have hmerge : (match parentType with
+          | none => (pure [] : Except LocationPathFailure (List FragmentError))
+          | some _ =>
+            mergeConflicts context.schema context.located context.fragments
+              context.collectFuel context.mergeFuel
+              (collectFields context.schema context.fragments context.collectFuel []
+                parentType path selectionSet)) = .ok [] := by
+        cases parentType with
+        | none => rfl
+        | some parent =>
+          dsimp only
+          have hgood := mergeConflicts_eq_ok context.schema context.located context.collectFuel
+            context.mergeFuel _
+            (collectFields_invariant context.schema context.fragments context.collectFuel
+              (some parent) path selectionSet hset)
+          simpa [hcontext] using hgood
+      have hlist := ihList parentType path selectionSet 0 hset
+      simp only [validateSelections]
+      simp [bindOk, bindPureOk, hmerge, hlist]
+    · intro parentType path selectionSet index hset
+      cases selectionSet with
+      | nil => rfl
+      | cons selection rest =>
+        unfold fieldOnlySelections at hset
+        obtain ⟨hone, hrest⟩ := hset
+        simp only [validateSelectionList]
+        simp [bindOk, bindPureOk, ihSelection parentType (path ++ [.selection index]) selection hone,
+          ihList parentType path rest (index + 1) hrest]
+    · intro parentType path selection hone
+      cases selection with
+      | field alias name arguments directives selectionSet =>
+        have hset := fieldOnlySelection_fieldOnlySelectionSet alias name arguments directives
+          selectionSet hone
+        cases selectionSet with
+        | none => rfl
+        | some inner =>
+          unfold fieldOnlySelectionSet at hset
+          cases inner with
+          | nil => rfl
+          | cons head tail =>
+            simp only [validateSelection]
+            simp [ihSelections _ _ (head :: tail) hset]
+      | inlineFragment typeCondition directives inner =>
+        exact absurd hone (by simp [fieldOnlySelection])
+      | fragmentSpread spread =>
+        exact absurd hone (by simp [fieldOnlySelection])
+
+private theorem validateDefinitions_eq_ok (context : Context) (fuel : Nat)
+    (hcontext : context.fragments = []) :
+    ∀ (start : Nat) (definitions : List Definition),
+      (∀ operation : OperationDefinition, Definition.operation operation ∈ definitions →
+        fieldOnlySelections operation.selectionSet) →
+      (∀ fragment : FragmentDefinition, Definition.fragment fragment ∉ definitions) →
+      validateDefinitions context fuel start definitions = .ok [] := by
+  intro start definitions
+  induction definitions generalizing start with
+  | nil => intro _ _; rfl
+  | cons definition rest ih =>
+    intro hope hfrag
+    cases definition with
+    | operation operation =>
+      have hsel := hope operation (by simp)
+      have hdef : validateDefinition context fuel start (.operation operation) = .ok [] := by
+        simp only [validateDefinition]
+        exact (fieldOnly_validate context hcontext fuel).1 _ _ _ hsel
+      simp only [validateDefinitions]
+      simp [bindOk, hdef, ih (start + 1) (fun op hmem => hope op (by simp [hmem]))
+        (fun fr hmem => hfrag fr (by simp [hmem]))]
+    | fragment fragment =>
+      exact absurd (by simp) (hfrag fragment)
+
+set_option maxHeartbeats 800000 in
+/-- The fragment layer accepts a located document whose operations select fields only and
+which defines no fragment.
+
+A field-only selection tree contains no named spread and no inline fragment, so every merge
+comparison is between directly reached occurrences and reports no fragment-driven conflict; a
+spread-free tree and an empty definition list leave the spread-target, cycle, duplicate-name,
+and unused-definition checks with nothing to inspect. -/
+theorem validateFragments_ok_of_no_fragments (schema : Schema) (located : LocatedDocument)
+    (hope : ∀ operation : OperationDefinition,
+      Definition.operation operation ∈ located.document.definitions →
+        fieldOnlySelections operation.selectionSet)
+    (hfrag : ∀ fragment : FragmentDefinition,
+      Definition.fragment fragment ∉ located.document.definitions) :
+    validateFragments schema located = .ok #[] := by
+  have hfragments : fragmentDefinitions located.document = [] :=
+    fragmentDefinitions_eq_nil located.document hfrag
+  have hspreads : documentSpreads located.document = [] :=
+    documentSpreads_eq_nil located.document hope hfrag
+  simp only [validateFragments, hfragments, hspreads]
+  let context : Context :=
+    { schema := schema, located := located, fragments := [], spreads := [],
+      collectFuel := documentSelectionCount located.document + 1,
+      mergeFuel := 8 * (located.document.definitions.length + documentSelectionCount located.document + 1) *
+        (located.document.definitions.length + documentSelectionCount located.document + 1) *
+        (located.document.definitions.length + documentSelectionCount located.document + 1) *
+        (located.document.definitions.length + documentSelectionCount located.document + 1) + 1 }
+  change (do
+    let targetErrors ← spreadTargetErrors context
+    let definitionErrors ← validateDefinitions context
+      (8 * (located.document.definitions.length + documentSelectionCount located.document + 1) + 8)
+      0 located.document.definitions
+    let cycleErrors ← cycleErrorsOf context
+    let duplicateErrors ← duplicateFragmentNameErrors context
+    let unusedErrors ← unusedFragmentErrors context
+    .ok (dedupeErrors
+      (targetErrors ++ definitionErrors ++ cycleErrors ++ duplicateErrors ++ unusedErrors)).toArray)
+    = .ok #[]
+  have htarget : spreadTargetErrors context = .ok [] := spreadTargetErrors_eq_ok context rfl
+  have hcycle : cycleErrorsOf context = .ok [] := cycleErrorsOf_eq_ok context rfl
+  have hduplicate : duplicateFragmentNameErrors context = .ok [] :=
+    duplicateFragmentNameErrors_eq_ok context rfl
+  have hunused : unusedFragmentErrors context = .ok [] := unusedFragmentErrors_eq_ok context rfl
+  have hdefs : validateDefinitions context
+      (8 * (located.document.definitions.length + documentSelectionCount located.document + 1) + 8)
+      0 located.document.definitions = .ok [] :=
+    validateDefinitions_eq_ok context
+      (8 * (located.document.definitions.length + documentSelectionCount located.document + 1) + 8)
+      rfl 0 located.document.definitions hope hfrag
+  simp [bindOk, htarget, hcycle, hduplicate, hunused, hdefs]
+  rfl
+
 end GraphQL.Validation

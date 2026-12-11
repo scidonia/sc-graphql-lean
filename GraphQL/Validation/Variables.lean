@@ -1871,4 +1871,330 @@ theorem validateVariablesSound (schema : Schema) (located : LocatedDocument)
     index operation (operation.variableDefinitions.map fun definition => definition.name)
     hdeclared' 
 
+/-! ## Acceptance of documents without variables -/
+
+private theorem valuesNamesDeclared_of_mem {values : List Value}
+    (h : valuesNamesDeclared [] values) : ∀ value ∈ values, valueNamesDeclared [] value := by
+  induction values with
+  | nil => intro value hmem; cases hmem
+  | cons value rest ih =>
+    intro value' hmem
+    unfold valuesNamesDeclared at h
+    rcases List.mem_cons.mp hmem with rfl | hmem
+    · exact h.1
+    · exact ih h.2 value' hmem
+
+private theorem objectFieldsNamesDeclared_of_mem {fields : List (String × Value)}
+    (h : objectFieldsNamesDeclared [] fields) :
+    ∀ field ∈ fields, valueNamesDeclared [] field.2 := by
+  induction fields with
+  | nil => intro field hmem; cases hmem
+  | cons field rest ih =>
+    intro field' hmem
+    unfold objectFieldsNamesDeclared at h
+    rcases List.mem_cons.mp hmem with rfl | hmem
+    · exact h.1
+    · exact ih h.2 field' hmem
+
+private theorem selectionSetNamesDeclared_of_mem {selections : List Selection}
+    (h : selectionSetNamesDeclared [] selections) :
+    ∀ selection ∈ selections, selectionNamesDeclared [] selection := by
+  induction selections with
+  | nil => intro selection hmem; cases hmem
+  | cons selection rest ih =>
+    intro selection' hmem
+    unfold selectionSetNamesDeclared at h
+    rcases List.mem_cons.mp hmem with rfl | hmem
+    · exact h.1
+    · exact ih h.2 selection' hmem
+
+/-- Flattening a mapped list is empty when every element's contribution is empty. -/
+private theorem mapIdx_flatten_eq_nil {α : Type} (p : α → Prop) :
+    ∀ (items : List α) (g : Nat → α → List VariableUse),
+      (∀ item ∈ items, p item) →
+      (∀ (index : Nat) (item : α), p item → g index item = []) →
+      (items.mapIdx g).flatten = [] := by
+  intro items
+  induction items with
+  | nil => intro g _ _; rfl
+  | cons item rest ih =>
+    intro g hp hg
+    simp only [List.mapIdx_cons, List.flatten_cons, hg 0 item (hp item (by simp)),
+      List.nil_append]
+    exact ih (fun i => g (i + 1)) (fun x hx => hp x (by simp [hx]))
+      (fun i x hx => hg (i + 1) x hx)
+
+private theorem collectValueUses_eq_nil (schema : Schema) :
+    ∀ (fuel : Nat) (path : List LocationStep) (value : Value) (locationType : Option TypeRef)
+      (locationHasDefault oneOfField : Bool),
+      valueNamesDeclared [] value →
+      collectValueUses schema fuel path value locationType locationHasDefault oneOfField = [] := by
+  intro fuel
+  induction fuel with
+  | zero => intro path value locationType hdef oneOf _; rfl
+  | succ fuel ih =>
+    intro path value locationType hdef oneOf hvalue
+    cases value with
+    | «variable» name =>
+      unfold valueNamesDeclared at hvalue
+      exact absurd hvalue (by simp)
+    | int text => simp [collectValueUses]
+    | float text => simp [collectValueUses]
+    | string text => simp [collectValueUses]
+    | boolean value => simp [collectValueUses]
+    | null => simp [collectValueUses]
+    | enum name => simp [collectValueUses]
+    | list values =>
+      unfold valueNamesDeclared at hvalue
+      simp only [collectValueUses]
+      exact mapIdx_flatten_eq_nil (p := valueNamesDeclared []) values _
+        (valuesNamesDeclared_of_mem hvalue)
+        (fun index element he =>
+          ih (path ++ [.listItem index]) element (listElementType locationType) false false he)
+    | object fields =>
+      unfold valueNamesDeclared at hvalue
+      simp only [collectValueUses]
+      exact mapIdx_flatten_eq_nil (p := fun field : String × Value => valueNamesDeclared [] field.2)
+        fields _
+        (objectFieldsNamesDeclared_of_mem hvalue)
+        (fun index field hfield =>
+          ih (path ++ [.objectField index, .value]) field.2 _ _ _ hfield)
+
+private theorem collectArgumentUses_go_eq_nil (schema : Schema) (basePath : List LocationStep)
+    (declared : List InputValueDefinition) :
+    ∀ (arguments : List Argument) (index : Nat),
+      argumentsNamesDeclared [] arguments →
+      collectArgumentUses.go schema basePath declared index arguments = [] := by
+  intro arguments
+  induction arguments with
+  | nil => intro index _; rfl
+  | cons argument rest ih =>
+    intro index h
+    unfold argumentsNamesDeclared at h
+    obtain ⟨hvalue, hrest⟩ := h
+    simp only [collectArgumentUses.go]
+    rw [collectValueUses_eq_nil schema _ _ _ _ _ _ hvalue, ih (index + 1) hrest]
+    simp
+
+private theorem collectArgumentUses_eq_nil (schema : Schema) (basePath : List LocationStep)
+    (arguments : List Argument) (declared : List InputValueDefinition)
+    (h : argumentsNamesDeclared [] arguments) :
+    collectArgumentUses schema basePath arguments declared = [] := by
+  simp only [collectArgumentUses]
+  exact collectArgumentUses_go_eq_nil schema basePath declared arguments 0 h
+
+private theorem collectDirectiveUses_go_eq_nil (schema : Schema) (basePath : List LocationStep) :
+    ∀ (directives : List Directive) (index : Nat),
+      directivesNamesDeclared [] directives →
+      collectDirectiveUses.go schema basePath index directives = [] := by
+  intro directives
+  induction directives with
+  | nil => intro index _; rfl
+  | cons directive rest ih =>
+    intro index h
+    unfold directivesNamesDeclared at h
+    obtain ⟨hargs, hrest⟩ := h
+    simp only [collectDirectiveUses.go]
+    rw [collectArgumentUses_eq_nil schema _ _ _ hargs, ih (index + 1) hrest]
+    simp
+
+private theorem collectDirectiveUses_eq_nil (schema : Schema) (basePath : List LocationStep)
+    (directives : List Directive) (h : directivesNamesDeclared [] directives) :
+    collectDirectiveUses schema basePath directives = [] := by
+  simp only [collectDirectiveUses]
+  exact collectDirectiveUses_go_eq_nil schema basePath directives 0 h
+
+private theorem argumentUsesOption_eq_nil (schema : Schema) (path : List LocationStep)
+    (arguments : List Argument) (definition? : Option FieldDefinition)
+    (h : argumentsNamesDeclared [] arguments) :
+    (match definition? with
+     | some definition => collectArgumentUses schema path arguments definition.arguments
+     | none => collectArgumentUses schema path arguments []) = [] := by
+  cases definition? with
+  | none => exact collectArgumentUses_eq_nil schema path arguments [] h
+  | some definition =>
+    exact collectArgumentUses_eq_nil schema path arguments definition.arguments h
+
+private theorem collectSelectionUses_eq_nil (schema : Schema) :
+    ∀ (fuel : Nat) (parentType : Option String) (selectionSetPath : List LocationStep)
+      (selections : List Selection),
+      selectionSetNamesDeclared [] selections →
+      collectSelectionUses schema fuel parentType selectionSetPath selections = [] := by
+  intro fuel
+  induction fuel with
+  | zero => intro parentType path selections _; rfl
+  | succ fuel ih =>
+    intro parentType path selections hselections
+    simp only [collectSelectionUses]
+    refine mapIdx_flatten_eq_nil (p := selectionNamesDeclared []) selections _ ?_ ?_
+    · exact selectionSetNamesDeclared_of_mem hselections
+    · intro index selection hselection
+      cases selection with
+      | field alias name arguments directives selectionSet =>
+        dsimp only
+        unfold selectionNamesDeclared at hselection
+        obtain ⟨hargs, hdir, hchild⟩ := hselection
+        cases selectionSet with
+        | none =>
+          simp only [argumentUsesOption_eq_nil schema _ arguments _ hargs,
+            collectDirectiveUses_eq_nil schema _ directives hdir]
+          simp
+        | some inner =>
+          simp only [argumentUsesOption_eq_nil schema _ arguments _ hargs,
+            collectDirectiveUses_eq_nil schema _ directives hdir]
+          rw [ih _ _ inner hchild]
+          simp
+      | inlineFragment typeCondition directives inner =>
+        dsimp only
+        unfold selectionNamesDeclared at hselection
+        obtain ⟨hdir, hchild⟩ := hselection
+        rw [collectDirectiveUses_eq_nil schema _ directives hdir,
+          ih _ _ inner hchild]
+        simp
+      | fragmentSpread spread =>
+        dsimp only
+        unfold selectionNamesDeclared at hselection
+        exact collectDirectiveUses_eq_nil schema _ spread.directives hselection
+
+/-- A document with no fragment definitions has no fragment definitions to index. -/
+private theorem fragmentDefinitions_go_eq_nil (definitions : List Definition) (index : Nat)
+    (h : ∀ fragment : FragmentDefinition, Definition.fragment fragment ∉ definitions) :
+    fragmentDefinitions.go index definitions = [] := by
+  induction definitions generalizing index with
+  | nil => rfl
+  | cons definition rest ih =>
+    cases definition with
+    | operation operation =>
+      simp only [fragmentDefinitions.go]
+      exact ih (index + 1) (by
+        intro fragment hmem
+        exact h fragment (by simp [hmem]))
+    | fragment fragment =>
+      exact absurd (by simp) (h fragment)
+
+private theorem fragmentDefinitions_eq_nil (document : Document)
+    (h : ∀ fragment : FragmentDefinition, Definition.fragment fragment ∉ document.definitions) :
+    fragmentDefinitions document = [] := by
+  simp only [fragmentDefinitions]
+  exact fragmentDefinitions_go_eq_nil document.definitions 0 h
+
+/-- Reaching through an empty fragment-definition list finds nothing. -/
+private theorem reachableFragments_nil (fuel : Nat) :
+    ∀ (pending visited : List String), reachableFragments [] fuel pending visited [] = [] := by
+  intro pending
+  induction fuel generalizing pending with
+  | zero => intro visited; rfl
+  | succ fuel ih =>
+    intro visited
+    cases pending with
+    | nil => rfl
+    | cons name rest =>
+      simp only [reachableFragments]
+      split
+      · exact ih rest visited
+      · simp only [findFragment]
+        exact ih rest (name :: visited)
+
+/-- The `ok` constructor passes its value to the continuation. -/
+private theorem bindOk {ε α β : Type} (a : α) (f : α → Except ε β) :
+    (Except.ok a >>= f) = f a := rfl
+
+private theorem operationUses_eq_nil (schema : Schema) (spreadFuel : Nat)
+    (definitionPath : List LocationStep) (operation : OperationDefinition)
+    (hdirectives : directivesNamesDeclared [] operation.directives)
+    (hselection : selectionSetNamesDeclared [] operation.selectionSet) :
+    operationUses schema [] spreadFuel definitionPath operation = [] := by
+  simp only [operationUses]
+  rw [collectDirectiveUses_eq_nil schema definitionPath operation.directives hdirectives]
+  simp only [collectSelectionUses_eq_nil schema
+    (selectionCount operation.selectionSet + 1)
+    (rootParentType schema operation.operationType)
+    (definitionPath ++ [LocationStep.selectionSet])
+    operation.selectionSet hselection]
+  simp only [List.nil_append]
+  rw [reachableFragments_nil spreadFuel
+    (collectSpreadNames (selectionCount operation.selectionSet + 1) operation.selectionSet)]
+  simp
+
+private theorem declarationErrors_eq_ok (context : Context) (path : List LocationStep) :
+    declarationErrors context path [] = .ok [] := rfl
+
+private theorem usageErrors_eq_ok (context : Context) :
+    usageErrors context [] [] = .ok [] := rfl
+
+private theorem unusedErrors_eq_ok (context : Context) (path : List LocationStep) :
+    unusedErrors context path [] [] = .ok [] := rfl
+
+private theorem validateOperation_eq_ok (context : Context) (index : Nat)
+    (operation : OperationDefinition)
+    (hdefs : operation.variableDefinitions = [])
+    (hdirectives : directivesNamesDeclared [] operation.directives)
+    (hselection : selectionSetNamesDeclared [] operation.selectionSet)
+    (hfragments : context.fragments = []) :
+    validateOperation context index operation = .ok [] := by
+  simp only [validateOperation, hdefs, hfragments]
+  simp [bindOk, declarationErrors_eq_ok,
+    operationUses_eq_nil context.schema context.spreadFuel [.definition index] operation
+      hdirectives hselection,
+    usageErrors_eq_ok, unusedErrors_eq_ok]
+
+private theorem validateDefinitions_go_eq_ok (context : Context)
+    (hfragments : context.fragments = []) :
+    ∀ (start : Nat) (definitions : List Definition),
+      (∀ operation : OperationDefinition, Definition.operation operation ∈ definitions →
+        operation.variableDefinitions = [] ∧
+        directivesNamesDeclared [] operation.directives ∧
+        selectionSetNamesDeclared [] operation.selectionSet) →
+      (∀ fragment : FragmentDefinition, Definition.fragment fragment ∉ definitions) →
+      validateDefinitions.go context start definitions = .ok [] := by
+  intro start definitions
+  induction definitions generalizing start with
+  | nil => intro _ _; rfl
+  | cons definition rest ih =>
+    intro hop hfrag
+    cases definition with
+    | operation operation =>
+      obtain ⟨hdefs, hdirectives, hselection⟩ := hop operation (by simp)
+      simp only [validateDefinitions.go]
+      rw [validateOperation_eq_ok context start operation hdefs hdirectives hselection hfragments]
+      simp [bindOk,
+        ih (start + 1) (fun operation hmem => hop operation (by simp [hmem]))
+          (fun fragment hmem => hfrag fragment (by simp [hmem]))]
+    | fragment fragment =>
+      simp only [validateDefinitions.go]
+      simp [bindOk,
+        ih (start + 1) (fun operation hmem => hop operation (by simp [hmem]))
+          (fun fragment' hmem => hfrag fragment' (by simp [hmem]))]
+
+/-- The variable layer accepts a located document with no variable declarations and no
+variable occurrences.
+
+Every operation of `located` declares no variable, its directives and selection tree carry no
+variable reference (with an empty `declared` list the structural predicates allow no variable
+occurrence), and the document defines no fragment, so no reachable fragment body contributes a
+use either. -/
+theorem validateVariables_ok_of_no_variables (schema : Schema) (located : LocatedDocument)
+    (hoperations : ∀ operation : OperationDefinition,
+      Definition.operation operation ∈ located.document.definitions →
+        operation.variableDefinitions = [] ∧
+        directivesNamesDeclared [] operation.directives ∧
+        selectionSetNamesDeclared [] operation.selectionSet)
+    (hfragments : ∀ fragment : FragmentDefinition,
+      Definition.fragment fragment ∉ located.document.definitions) :
+    validateVariables schema located = .ok #[] := by
+  have hfragmentsNil : fragmentDefinitions located.document = [] :=
+    fragmentDefinitions_eq_nil located.document hfragments
+  simp only [validateVariables, hfragmentsNil]
+  have hdefinitions : validateDefinitions
+      { schema := schema
+        located := located
+        fragments := []
+        spreadFuel := documentSelectionCount located.document + 1 }
+      located.document.definitions = .ok [] := by
+    simp only [validateDefinitions]
+    exact validateDefinitions_go_eq_ok _ rfl 0 located.document.definitions
+      hoperations hfragments
+  simp [bindOk, hdefinitions]
+  rfl
+
 end GraphQL.Validation

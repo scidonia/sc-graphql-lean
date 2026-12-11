@@ -1058,4 +1058,81 @@ def parsePositionLookup (source : String) :
 
 end Parser
 
+/-! ## Acceptance of a concrete executable document -/
+
+private abbrev queryQIdEof : Token := { kind := .eof, position := ⟨1, 45⟩ }
+
+private abbrev queryQIdTokens : List Token :=
+  [ { kind := .name "query", position := ⟨1, 1⟩ }
+  , { kind := .name "Q", position := ⟨1, 7⟩ }
+  , { kind := .punctuator '(', position := ⟨1, 8⟩ }
+  , { kind := .punctuator '$', position := ⟨1, 9⟩ }
+  , { kind := .name "id", position := ⟨1, 10⟩ }
+  , { kind := .punctuator ':', position := ⟨1, 12⟩ }
+  , { kind := .name "Int", position := ⟨1, 14⟩ }
+  , { kind := .punctuator '!', position := ⟨1, 17⟩ }
+  , { kind := .punctuator ')', position := ⟨1, 18⟩ }
+  , { kind := .punctuator '{', position := ⟨1, 20⟩ }
+  , { kind := .name "search", position := ⟨1, 22⟩ }
+  , { kind := .punctuator '(', position := ⟨1, 28⟩ }
+  , { kind := .name "required", position := ⟨1, 29⟩ }
+  , { kind := .punctuator ':', position := ⟨1, 37⟩ }
+  , { kind := .punctuator '$', position := ⟨1, 39⟩ }
+  , { kind := .name "id", position := ⟨1, 40⟩ }
+  , { kind := .punctuator ')', position := ⟨1, 42⟩ }
+  , { kind := .punctuator '}', position := ⟨1, 44⟩ }
+  , queryQIdEof ]
+
+private abbrev queryQIdOperation : OperationDefinition :=
+  { operationType := .query
+    name := some "Q"
+    variableDefinitions :=
+      [{ name := "id", typeRef := .nonNull (.named "Int"), defaultValue := none,
+         directives := [] }]
+    directives := []
+    selectionSet :=
+      [.field none "search" [{ name := "required", value := .variable "id" }] [] none] }
+
+private abbrev queryQIdDocument : Document :=
+  { definitions := [.operation queryQIdOperation] }
+
+private theorem bindOk {ε α β : Type} (a : α) (f : α → Except ε β) :
+    (Except.ok a >>= f) = f a := rfl
+
+private theorem queryQId_lex :
+    lex "query Q($id: Int!) { search(required: $id) }" = .ok queryQIdTokens := by
+  rfl
+
+private theorem queryQId_parseDefinition :
+    Parser.parseDocument 1328 false 0 queryQIdTokens =
+      .ok ([.operation queryQIdOperation], Capture.empty, [queryQIdEof]) := by
+  rfl
+
+set_option maxHeartbeats 800000 in
+/-- The parser accepts `query Q($id: Int!) { search(required: $id) }` and produces the `Q`
+operation with the `id` variable declaration and the `search(required: $id)` selection. -/
+theorem parse_query_Q_id :
+    parse "query Q($id: Int!) { search(required: $id) }" =
+      .ok { definitions :=
+        [ .operation
+            { operationType := .query
+              name := some "Q"
+              variableDefinitions :=
+                [{ name := "id", typeRef := .nonNull (.named "Int"), defaultValue := none,
+                   directives := [] }]
+              directives := []
+              selectionSet :=
+                [.field none "search" [{ name := "required", value := .variable "id" }]
+                  [] none] } ] } := by
+  have hdoc : parseDocumentWith false "query Q($id: Int!) { search(required: $id) }" =
+      .ok (queryQIdDocument, Capture.empty) := by
+    unfold parseDocumentWith
+    rw [queryQId_lex]
+    simp only [bindOk]
+    simp
+    rw [queryQId_parseDefinition]
+    rfl
+  unfold parse
+  rw [hdoc]
+
 end GraphQL.Language
