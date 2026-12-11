@@ -32,6 +32,12 @@
   `nix develop "path:$PWD" -c lake -d tests/integration build`, then run
   `tests/integration/.lake/build/bin/integration-check` from the repository root, because the
   check reads its fixtures by relative path.
+- The transport check is a third exception: `tests/transport/ws` is its own Lake package whose
+  default target is the `transport-ws-check` executable. Build it with
+  `nix develop "path:$PWD" -c lake -d tests/transport/ws build`, then run
+  `tests/transport/ws/.lake/build/bin/transport-ws-check` from the repository root or from the
+  package directory; each case compiles the tracked `fixtures/transport/ws/peer.c` with `cc` and
+  starts it on `127.0.0.1`.
 - A check names the actor, the boundary, and the observable outcome. It exits nonzero on a
   mismatch and prints one result per case.
 - A public route is proved by an executed check over its public entry point. A build or a type

@@ -1,8 +1,9 @@
 # A GraphQL client for Lean — feasibility, layering, and where the loops live
 
 Status: implementation continuing. The language, schema, validation, response, pagination,
-HTTP mapping, code generation, and the pure SSE and incremental protocol cores are landed; the
-WebSocket protocol core and the transport packages are in progress. The verified core has six
+HTTP mapping, code generation, and the pure SSE, incremental, and WebSocket protocol cores are
+landed, together with the `graphql-transport-ws` adapter over the `websocket-std` client; the
+LeanIn and SSE transport adapters are in progress. The verified core has six
 landed proofs and more in progress. This note records what the library has to
 contain, what it can borrow, what it must not own, and the order in which the risky parts
 should be proved.
@@ -315,9 +316,10 @@ machine over messages, and `sc-http-lean` already carries the whole WebSocket la
 peer's exact echo, and the `websocket-std` and `websocket-leanin` packages expose `connect`,
 `sendText`, `receive?`, and `close`, with subprotocol negotiation (`Config.subprotocol`),
 message and fragment bounds, automatic pong replies to WebSocket control pings, and a bounded,
-idempotent close handshake. The JSON message codec and the protocol state machine now exist in the pure
-`GraphQL.Protocol.Ws` core; what remains is the driver, the queue-backed pull handle, and the
-transport adapter.
+idempotent close handshake. The JSON message codec and the protocol state machine live in the pure
+`GraphQL.Protocol.Ws` core, and `packages/transport-ws-std` drives them over the `websocket-std`
+client on a caller-owned loop; what remains is the `websocket-leanin` driver, the queue-backed
+pull handle, and the SSE transport adapter.
 
 Control-frame pings are answered inside the client and are not surfaced: the application-visible
 `Message` is text, binary, or close. That split is correct for this protocol. RFC 6455 requires
@@ -356,9 +358,9 @@ progress for several subscriptions without that pump and an explicit queue polic
 deferred.
 
 Incremental delivery is the same shape: a stream of JSON payloads, each merged into the prior
-response tree. The merge is pure and testable; the read loop belongs to the adapter. Both cores
-are built as items T2 (WebSocket) and T2b (SSE/incremental) over that pure-merge shape, with the
-transport adapters still to follow.
+response tree. The merge is pure and testable; the read loop belongs to the adapter. Both cores are built as items T2 (WebSocket) and T2b (SSE/incremental) over that pure-merge shape;
+the WebSocket adapter over `websocket-std` landed as item T3a, and the LeanIn and SSE transport
+adapters still follow.
 
 ### 5.2.1 The transport choice is not an HTTP/2 question
 
@@ -471,7 +473,7 @@ adds an executor; it does not get a second model.
 | `Validation` | fail the codegen build | validate each request |
 | `Response` | decode | produce |
 | `Protocol.Http` | encode request, classify response | build response (encode); request decode is a separate item |
-| `Protocol.WebSocket` | client side of the messages | server side of the same messages |
+| `Protocol.Ws` | client side of the messages | server side of the same messages |
 | value coercion | encode variables | coerce variables, arguments, and inputs |
 
 Role-specific, kept out of the core:
@@ -686,7 +688,7 @@ Then, in order:
 | L5 | GraphQL-over-HTTP request/response mapping | L1, L4, `sc-http-lean` |
 | L6 | Code generation for operation types and decoders | L2, L3, L4 |
 | L7 | Pagination helper and connection types | L4 |
-| L8 | Streaming: `graphql-transport-ws` state machine and handle (core landed; driver and adapter remain) | L1, L4, WebSocket transport |
+| L8 | Streaming: `graphql-transport-ws` state machine and handle, with the `websocket-std` adapter landed (the LeanIn driver and the queue-backed pull handle remain) | L1, L4, WebSocket transport |
 | L9 | Incremental delivery merge (landed) and multipart reader | L4, streaming transport |
 
 L1–L7 are the library. A protocol-specific client is a separate repository on top of it, not a

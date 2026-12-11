@@ -1,12 +1,14 @@
 # sc-graphql-lean
 
 A pure GraphQL library for Lean 4: the language, schema, validation, response decoding,
-GraphQL-over-HTTP mapping, and the loop-free SSE and incremental protocol cores, with transport
-seams separate from the core.
+GraphQL-over-HTTP mapping, and the loop-free SSE, WebSocket, and incremental protocol cores, with
+transport seams separate from the core.
 
 The core has no runtime dependency. It models executable documents and the schema, validates an
 operation, decodes a response envelope, and maps a request and response over HTTP. Transport
-adapters and code generation sit above it; a client for a particular service belongs in its own
+adapters and code generation sit above it: `packages/transport-ws-std` runs the
+`graphql-transport-ws` protocol core over the `websocket-std` client, and the code generator is
+its own package. A client for a particular service belongs in its own
 repository.
 
 Status: early. The layer order and the open decisions are in [ROADMAP.md](ROADMAP.md).
