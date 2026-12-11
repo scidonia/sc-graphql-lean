@@ -117,6 +117,11 @@ private def removeTempReporting (tempDir : System.FilePath) : IO (Array String) 
   catch error =>
     pure #[s!"remove the peer's temporary directory: {error}"]
 
+/-- The cleanup failure the abort self-check injects, after the peer's real stop, reap, and
+temporary-directory removal have run, so a failure to stop the run leaves no residue behind. -/
+private def injectedCleanupFailure : String :=
+  "the check injected a cleanup failure after the real cleanup steps"
+
 /-- Cleanup is finished only when every step is confirmed. A step that could not be confirmed is
 reported and the whole run stops before any later case can start, so a leftover process or
 temporary directory cannot race the next case. -/
@@ -236,9 +241,10 @@ private def awaitTask {α : Type} (millis : Nat) (task : Task α) : IO (Option �
 remove the directory when the body is done. `cc` runs in its own process group so a stop also
 terminates a stalled compiler rather than leaving it holding the stderr pipe. A compile failure
 reports the compiler's own output, and a temporary directory that cannot be removed aborts the
-run rather than leaving residue behind. -/
+run rather than leaving residue behind. `injectCleanupFailure` lets the abort self-check report a
+failed removal after the real removal has run. -/
 private def withPeerProgram (millis : Nat) (label : String)
-    (body : System.FilePath → IO Unit) : IO Unit := do
+    (body : System.FilePath → IO Unit) (injectCleanupFailure : Bool := false) : IO Unit := do
   let source ← locatePeerSource
   let tempDir ← IO.FS.createTempDir
   let executable := tempDir / "graphql-ws-leanin-peer"
@@ -284,11 +290,18 @@ private def withPeerProgram (millis : Nat) (label : String)
         throw (IO.userError
           s!"cc failed to build the loopback peer: {stderr.trimAscii.toString}")
       -- The body may fail; its failure is reported, but the temporary directory is removed and
-      -- an unconfirmed removal aborts before any later case starts.
+      -- an unconfirmed removal aborts before any later case starts. The self-check appends its
+      -- injected failure only after the real removal has run, so exercising the abort leaves no
+      -- residue behind.
+      let cleanup : IO Unit := do
+        let removed ← removeTempReporting tempDir
+        let injected ←
+          if injectCleanupFailure then pure #[injectedCleanupFailure] else pure #[]
+        requireCleanup label (removed ++ injected)
       try
         body executable
       finally
-        requireCleanup label (← removeTempReporting tempDir)
+        cleanup
 
 /-- One started peer: its ephemeral port and its next reported row. -/
 private structure Peer where
@@ -329,6 +342,20 @@ private def withPeer (label : String) (executable : System.FilePath)
       body { port, nextLine }
   finally
     requireCleanup label (← stopPeer)
+
+/-! ## Cleanup abort self-check -/
+
+/-- Exercise the cleanup-failure abort: a real loopback peer body runs and returns promptly, so
+the peer is really stopped and reaped and the temporary directory really removed; only then is a
+cleanup failure injected. The run must report that failure and stop before any later case starts.
+The process exiting is the passing observation; this function is reached only if the run wrongly
+continues, and the entry point gives that case a status of its own. -/
+private def cleanupFailureAbortCheck : IO Bool := do
+  withPeerProgram 120000 "cleanup-failure-abort" (fun executable => do
+      withPeer "cleanup-failure-abort" executable "li1" fun _ => pure ())
+    (injectCleanupFailure := true)
+  IO.println "FAIL cleanup-failure-abort: run continued after an unconfirmed cleanup"
+  pure false
 
 /-! ## Reported fields and frames -/
 
@@ -884,28 +911,33 @@ private def runSelected (cases : List (String × IO Bool)) (only? : Option Strin
   pure (if ok then 0 else 1)
 
 def runCases (only? : Option String) : IO UInt32 := do
-  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-  let cases : List (String × IO Bool) := [
-    ("LI1", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI1" (caseLi1 lp e)),
-    ("LI2", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI2" (caseLi2 lp e)),
-    ("LI3", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI3" (caseLi3 lp e)),
-    ("LI4", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI4" (caseLi4 lp e)),
-    ("LI5", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI5" (caseLi5 lp e)),
-    ("LI6", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI6" (caseLi6 lp e)),
-    ("LI7", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI7" (caseLi7 lp e)),
-    ("LI8", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI8" (caseLi8 lp e)),
-    ("LI9", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI9" (caseLi9 lp e)),
-    ("LI10", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI10" (caseLi10 lp e))]
   match only? with
-  | some requested =>
-      if cases.any (fun entry => entry.1 == requested) then
-        runSelected cases only?
-      else do
-        let supported := String.intercalate ", " (cases.map (fun entry => entry.1))
-        IO.println s!"FAIL CASE: {reprStr requested} is not a supported case name; \
-          supported names are: {supported}"
-        pure 1
-  | none => runSelected cases none
+  | some "--cleanup-failure-abort-check" =>
+      -- Only reached when the run wrongly continued: the abort itself exits with a status of 1.
+      if ← cleanupFailureAbortCheck then pure 0 else pure 3
+  | _ => do
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let cases : List (String × IO Bool) := [
+      ("LI1", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI1" (caseLi1 lp e)),
+      ("LI2", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI2" (caseLi2 lp e)),
+      ("LI3", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI3" (caseLi3 lp e)),
+      ("LI4", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI4" (caseLi4 lp e)),
+      ("LI5", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI5" (caseLi5 lp e)),
+      ("LI6", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI6" (caseLi6 lp e)),
+      ("LI7", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI7" (caseLi7 lp e)),
+      ("LI8", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI8" (caseLi8 lp e)),
+      ("LI9", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI9" (caseLi9 lp e)),
+      ("LI10", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI10" (caseLi10 lp e))]
+    match only? with
+    | some requested =>
+        if cases.any (fun entry => entry.1 == requested) then
+          runSelected cases only?
+        else do
+          let supported := String.intercalate ", " (cases.map (fun entry => entry.1))
+          IO.println s!"FAIL CASE: {reprStr requested} is not a supported case name; \
+            supported names are: {supported}"
+          pure 1
+    | none => runSelected cases none
 
 def run (args : List String) : IO UInt32 :=
   match args with
