@@ -1050,6 +1050,36 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "commit": "protocol: add the graphql-transport-ws protocol core"
     },
     {
+      "id": "T2b",
+      "title": "SSE and incremental protocol core",
+      "outcome": "A typed, loop-free GraphQL SSE and incremental-delivery core: the subscription event payloads (next/complete/error) and the defer/stream incremental merge, over the WHATWG text/event-stream framing - no transport and no loop.",
+      "dependsOn": [
+        "L1",
+        "L4",
+        "L5"
+      ],
+      "consumes": [
+        "LANG",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "GraphQL/Protocol/Sse.lean",
+        "GraphQL/Protocol/Sse/",
+        "GraphQL/Incremental.lean",
+        "GraphQL/Incremental/",
+        "tests/protocol/sse/",
+        "fixtures/protocol/sse/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "event payload round-trip: next/complete/error with data and errors, framed through Http.Sse",
+        "incremental defer/stream merge in order, including partial data and indexed error paths",
+        "refused transitions and multi-line data framing cases"
+      ],
+      "commit": "protocol: add the SSE and incremental protocol core"
+    },
+    {
       "id": "L3a",
       "title": "Field and argument validation",
       "outcome": "Field and argument validation checks field existence, argument names and types, selection shape, and field merging; a rejection names the rule, field, and source position.",
