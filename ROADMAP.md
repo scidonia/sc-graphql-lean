@@ -373,11 +373,13 @@ handshake, but it passes proxies that block `Upgrade` and works over HTTP/2 and 
 server it is cheaper than WebSocket: an ordinary streaming HTTP response, so it needs no `101`
 handover and can be built on `Http.Server.Handler` before a WebSocket server exists. It is not
 standardised for GraphQL subscriptions; like `graphql-transport-ws` it is a community convention,
-so it stays behind the same transport seam. The HTTP primitive is tracked in `sc-http-lean#82`:
-an event-stream parser, serializer, and the reconnection state, with `Carrier.exchangeStream`
-already providing incremental response pieces on `transport-std` and `transport-leanin` (not
-`transport-curl`). Do not build it for v1, but keep the subscription machine's inbound generic
-enough that an SSE driver can feed it later.
+so it stays behind the same transport seam. The HTTP primitive now exists in sc-http-lean
+(`Http.Sse`: the event-stream parser, serializer, and reconnection state, with
+`Carrier.exchangeStream` providing incremental response pieces on `transport-std` and
+`transport-leanin`, not `transport-curl`). The GraphQL SSE and incremental-delivery core is
+planned as item T2b over that seam, with the transport adapter to follow; keep the subscription
+machine's inbound generic enough that an SSE driver can feed it. No reader-facing advertisement
+until the staged contracts exist.
 
 ### 5.2.2 Capability differences are contract-visible
 
@@ -1073,7 +1075,7 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "event payload round-trip: next/complete/error with data and errors, framed through Http.Sse",
+        "event payload round-trip: next/complete/error with data and errors, through the core's pure WHATWG event-stream framing",
         "incremental defer/stream merge in order, including partial data and indexed error paths",
         "refused transitions and multi-line data framing cases"
       ],
