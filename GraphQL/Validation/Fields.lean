@@ -1627,4 +1627,983 @@ theorem validateFields_sound (schema : Schema) (located : LocatedDocument)
     (8 * (located.document.definitions.length + documentSelectionCount located.document + 1) + 8)
   exact hall.1 0 located.document.definitions herrors hneed definition hmem
 
+/-! ## Acceptance of field-only documents -/
+
+mutual
+/-- A selection is a field occurrence whose nested selection set (when written) is itself a
+list of field occurrences: it carries no inline fragment and no fragment spread. -/
+def SelectionFieldOnly : Selection → Prop
+  | .field _ _ _ _ none => True
+  | .field _ _ _ _ (some inner) => SelectionSetFieldOnly inner
+  | .inlineFragment _ _ _ => False
+  | .fragmentSpread _ => False
+
+/-- Every selection of the set is a field occurrence. -/
+def SelectionSetFieldOnly : List Selection → Prop
+  | [] => True
+  | selection :: rest => SelectionFieldOnly selection ∧ SelectionSetFieldOnly rest
+end
+
+/-- The response keys of the fields a selection set directly contains, in source order. A
+selection that is not a field contributes no key. -/
+def selectionResponseKeys : List Selection → List String
+  | [] => []
+  | .field alias name _ _ _ :: rest => responseKeyOf alias name :: selectionResponseKeys rest
+  | _ :: rest => selectionResponseKeys rest
+
+/-- The arguments a field occurrence supplies are accepted by the field layer against the
+definition the occurrence resolves to: every argument position resolves in the located
+document, no argument name repeats, every required declared argument is supplied, and every
+supplied name is declared with a compatible literal type. -/
+def ArgumentsAccepted (schema : Schema) (located : LocatedDocument) (path : List LocationStep)
+    (definition : FieldDefinition) (arguments : List Argument) : Prop :=
+  (∀ index, index < arguments.length →
+      (located.positionAt? (path ++ [.argument index])).isSome = true) ∧
+  (arguments.map (fun argument => argument.name)).Nodup ∧
+  (∀ input, input ∈ definition.arguments → inputIsRequired input = true →
+      arguments.any (fun argument => argument.name == input.name) = true) ∧
+  (∀ (index : Nat) (argument : Argument),
+      arguments[index]? = some argument →
+        ∃ input, definition.arguments.find? (fun declared => declared.name == argument.name) =
+            some input ∧
+          valueCompatible schema input.typeRef argument.value = true)
+
+/-- A field occurrence's written selection set matches its resolved output type: a leaf type
+carries none, and a composite type carries a non-empty set. An undeclared output type leaves
+the shape for the nested checks. -/
+def SelectionShapeAccepted (schema : Schema) (typeRef : TypeRef)
+    (selectionSet : Option (List Selection)) : Prop :=
+  match outputShape schema typeRef with
+  | .leaf => selectionSet = none
+  | .composite => ∃ inner, selectionSet = some inner ∧ inner ≠ []
+  | .unknown => True
+
+/-- A field occurrence resolves on its composite parent to a declared definition whose
+arguments and written selection shape are accepted. -/
+def FieldDefinitionAccepted (schema : Schema) (located : LocatedDocument) (parentName : String)
+    (path : List LocationStep) (name : String) (arguments : List Argument)
+    (selectionSet : Option (List Selection)) : Prop :=
+  ∃ definition, fieldDefinitionFor schema parentName name = some definition ∧
+    ArgumentsAccepted schema located path definition arguments ∧
+    SelectionShapeAccepted schema definition.typeRef selectionSet
+
+mutual
+/-- The field layer accepts every occurrence of a selection set as the selections of static
+parent `parent`, whose first selection occupies index `index` of `path`: each is a field
+occurrence, no two share a response key, and each is accepted with its nested selections. -/
+inductive SelectionSetAccepted (schema : Schema) (located : LocatedDocument) :
+    Option String → List LocationStep → Nat → List Selection → Prop where
+  /-- The empty selection set is accepted. -/
+  | nil (parent : Option String) (path : List LocationStep) (index : Nat) :
+      SelectionSetAccepted schema located parent path index []
+  /-- A non-empty selection set is accepted when it is field-only, no two of its direct field
+  occurrences share a response key, its first selection is an accepted field occurrence, and
+  the rest is accepted. -/
+  | cons (parent : Option String) (path : List LocationStep) (index : Nat)
+      (selection : Selection) (rest : List Selection) :
+      SelectionSetFieldOnly (selection :: rest) →
+      (selectionResponseKeys (selection :: rest)).Pairwise (fun left right => left ≠ right) →
+      SelectionAccepted schema located parent (path ++ [.selection index]) selection →
+      SelectionSetAccepted schema located parent path (index + 1) rest →
+      SelectionSetAccepted schema located parent path index (selection :: rest)
+
+/-- The field layer accepts one field occurrence under static parent `parent`: it carries no
+directive, and its nested selections (if any) are accepted where the traversal checks them. -/
+inductive SelectionAccepted (schema : Schema) (located : LocatedDocument) :
+    Option String → List LocationStep → Selection → Prop where
+  /-- A field without a static parent and no nested selection set. -/
+  | fieldNoParent (path : List LocationStep) (alias : Option String) (name : String)
+      (arguments : List Argument) (directives : List Directive) :
+      directives = [] →
+      SelectionAccepted schema located none path (.field alias name arguments directives none)
+  /-- A field without a static parent and an empty nested selection set. -/
+  | fieldNoParentEmpty (path : List LocationStep) (alias : Option String) (name : String)
+      (arguments : List Argument) (directives : List Directive) :
+      directives = [] →
+      SelectionAccepted schema located none path (.field alias name arguments directives (some []))
+  /-- A field without a static parent whose nested selections are accepted there. -/
+  | fieldNoParentNested (path : List LocationStep) (alias : Option String) (name : String)
+      (arguments : List Argument) (directives : List Directive) (inner : List Selection) :
+      directives = [] →
+      inner ≠ [] →
+      SelectionSetAccepted schema located none (path ++ [.selectionSet]) 0 inner →
+      SelectionAccepted schema located none path (.field alias name arguments directives (some inner))
+  /-- A field on a non-composite parent with no nested selection set. -/
+  | fieldNonComposite (parentName : String) (path : List LocationStep) (alias : Option String)
+      (name : String) (arguments : List Argument) (directives : List Directive) :
+      directives = [] →
+      isCompositeTypeName schema parentName = false →
+      SelectionAccepted schema located (some parentName) path
+        (.field alias name arguments directives none)
+  /-- A field on a non-composite parent with an empty nested selection set. -/
+  | fieldNonCompositeEmpty (parentName : String) (path : List LocationStep)
+      (alias : Option String) (name : String) (arguments : List Argument)
+      (directives : List Directive) :
+      directives = [] →
+      isCompositeTypeName schema parentName = false →
+      SelectionAccepted schema located (some parentName) path
+        (.field alias name arguments directives (some []))
+  /-- A field on a non-composite parent whose nested selections are accepted there. -/
+  | fieldNonCompositeNested (parentName : String) (path : List LocationStep)
+      (alias : Option String) (name : String) (arguments : List Argument)
+      (directives : List Directive) (inner : List Selection) :
+      directives = [] →
+      isCompositeTypeName schema parentName = false →
+      inner ≠ [] →
+      SelectionSetAccepted schema located (some parentName) (path ++ [.selectionSet]) 0 inner →
+      SelectionAccepted schema located (some parentName) path
+        (.field alias name arguments directives (some inner))
+  /-- A field resolving on a composite parent, with no nested selection set, whose arguments
+  and shape are accepted. -/
+  | fieldComposite (parentName : String) (path : List LocationStep) (alias : Option String)
+      (name : String) (arguments : List Argument) (directives : List Directive) :
+      directives = [] →
+      isCompositeTypeName schema parentName = true →
+      FieldDefinitionAccepted schema located parentName path name arguments none →
+      SelectionAccepted schema located (some parentName) path
+        (.field alias name arguments directives none)
+  /-- A field resolving on a composite parent, with an empty nested selection set, whose
+  arguments and shape are accepted. -/
+  | fieldCompositeEmpty (parentName : String) (path : List LocationStep)
+      (alias : Option String) (name : String) (arguments : List Argument)
+      (directives : List Directive) :
+      directives = [] →
+      isCompositeTypeName schema parentName = true →
+      FieldDefinitionAccepted schema located parentName path name arguments (some []) →
+      SelectionAccepted schema located (some parentName) path
+        (.field alias name arguments directives (some []))
+  /-- A field resolving on a composite parent, whose arguments and shape are accepted and whose
+  nested selections are accepted against the declared output type. -/
+  | fieldCompositeNested (parentName : String) (path : List LocationStep)
+      (alias : Option String) (name : String) (arguments : List Argument)
+      (directives : List Directive) (definition : FieldDefinition) (inner : List Selection) :
+      directives = [] →
+      isCompositeTypeName schema parentName = true →
+      fieldDefinitionFor schema parentName name = some definition →
+      ArgumentsAccepted schema located path definition arguments →
+      SelectionShapeAccepted schema definition.typeRef (some inner) →
+      inner ≠ [] →
+      SelectionSetAccepted schema located (some (namedTypeOf definition.typeRef))
+        (path ++ [.selectionSet]) 0 inner →
+      SelectionAccepted schema located (some parentName) path
+        (.field alias name arguments directives (some inner))
+end
+
+/-- The field layer accepts one document definition. An operation carries no directive and
+declares no variable, its operation root is an object type of the schema, and its selection set
+is accepted against that root. A fragment definition is not part of a field-only document. -/
+def DefinitionAccepted (schema : Schema) (located : LocatedDocument) (index : Nat)
+    (definition : Definition) : Prop :=
+  match definition with
+  | .operation operation =>
+      operation.directives = [] ∧
+      operation.variableDefinitions = [] ∧
+      (match operationRootParent schema operation.operationType with
+       | some root =>
+           SelectionSetAccepted schema located (some root) [.definition index, .selectionSet] 0
+             operation.selectionSet
+       | none => False)
+  | .fragment _ => False
+
+/-- A field-only document the field layer accepts: each definition at its index is accepted,
+the operations selecting fields on their root types and defining no fragment. -/
+def FieldOnlyDocumentAccepted (schema : Schema) (located : LocatedDocument) : Prop :=
+  ∀ (index : Nat) (definition : Definition),
+    located.document.definitions[index]? = some definition →
+      DefinitionAccepted schema located index definition
+
+
+
+/-- A successful position lookup at a structural path. -/
+private theorem positionAt_eq_ok {located : LocatedDocument} {path : List LocationStep}
+    {position : SourcePosition} (h : located.positionAt? path = some position) :
+    positionAt located path = .ok position := by
+  unfold positionAt
+  rw [h]
+
+/-- Binding on a successful computation applies the continuation. -/
+private theorem bindOk {ε α β : Type} (a : α) (f : α → Except ε β) :
+    (Except.ok a >>= f) = f a := rfl
+
+/-- A name absent from a list is absent from its membership test. -/
+private theorem contains_eq_false_of_not_mem {α : Type} [BEq α] [LawfulBEq α]
+    {a : α} {l : List α} (h : a ∉ l) : l.contains a = false := by
+  cases hc : l.contains a with
+  | false => rfl
+  | true => exact absurd (List.contains_iff_mem.mp hc) h
+
+/-- A mapped pairwise relation reflects to the mapped list's source list. -/
+private theorem pairwise_of_map_pairwise {α β : Type} {R : α → α → Prop} {S : β → β → Prop}
+    (f : α → β) (h : ∀ a b, S (f a) (f b) → R a b) :
+    ∀ {l : List α}, (l.map f).Pairwise S → l.Pairwise R
+  | [], _ => by simp
+  | a :: l, hl => by
+      rw [List.map_cons, List.pairwise_cons] at hl
+      exact List.Pairwise.cons (fun b hb => h a b (hl.1 (f b) (List.mem_map_of_mem hb)))
+        (pairwise_of_map_pairwise f h hl.2)
+
+/-- A field list whose response keys are pairwise distinct has no same-key pair. -/
+private theorem sameKeyPairs_eq_nil_of_pairwise (fields : List MergedField)
+    (h : fields.Pairwise (fun left right => left.responseKey ≠ right.responseKey)) :
+    sameKeyPairs fields = [] := by
+  induction fields with
+  | nil => rfl
+  | cons field rest ih =>
+    have hparts := List.pairwise_cons.mp h
+    have hhead : ∀ other, other ∈ rest →
+        ¬(other.responseKey == field.responseKey) = true := by
+      intro other hmem hbeq
+      exact hparts.1 other hmem (beq_iff_eq.mp hbeq).symm
+    have hfilter : rest.filter (fun other => other.responseKey == field.responseKey) = [] :=
+      List.filter_eq_nil_iff.mpr hhead
+    have hrest : sameKeyPairs rest = [] := ih hparts.2
+    simp only [sameKeyPairs, hfilter, List.map_nil, List.nil_append, hrest]
+
+/-- Merge checking with no queued pair reports the accumulated errors unchanged. -/
+private theorem mergeConflicts_go_eq_ok_nil_pairs (schema : Schema) (located : LocatedDocument)
+    (fragments : List (Nat × FragmentDefinition)) (fuel : Nat)
+    (visited : List MergePair) (errors : List FieldError) :
+    mergeConflicts.go schema located fragments fuel [] visited errors = .ok errors := by
+  cases fuel with
+  | zero => rfl
+  | succ fuel => rfl
+
+/-- Merge checking reports no error when the collected field list has no same-key pair. -/
+private theorem mergeConflicts_eq_ok_of_sameKeyPairs_eq_nil (schema : Schema)
+    (located : LocatedDocument) (fragments : List (Nat × FragmentDefinition)) (fuel : Nat)
+    (fields : List MergedField) (h : sameKeyPairs fields = []) :
+    mergeConflicts schema located fragments fuel fields = .ok [] := by
+  unfold mergeConflicts
+  rw [h]
+  simp only [List.map_nil]
+  exact mergeConflicts_go_eq_ok_nil_pairs schema located fragments fuel [] []
+
+
+/-- The response keys the pending selections of a work list contribute, in order. -/
+private def pendingSelectionKeys
+    (work : List (Option String × List LocationStep × Selection)) : List String :=
+  work.filterMap fun item =>
+    match item.2.2 with
+    | .field alias name _ _ _ => some (responseKeyOf alias name)
+    | _ => none
+
+/-- The field occurrences a work list of pending selections contributes. -/
+private def workFields (schema : Schema)
+    (work : List (Option String × List LocationStep × Selection)) : List MergedField :=
+  work.filterMap fun item =>
+    match item.2.2 with
+    | .field alias name arguments _ selectionSet =>
+        some (mergedField schema item.1 item.2.1 alias name arguments selectionSet)
+    | _ => none
+
+/-- A field occurrence prepends its merged field to the work fields of the rest. -/
+private theorem workFields_field_cons (schema : Schema) (parentType : Option String)
+    (path : List LocationStep) (alias : Option String) (name : String)
+    (arguments : List Argument) (directives : List Directive)
+    (selectionSet : Option (List Selection))
+    (rest : List (Option String × List LocationStep × Selection)) :
+    workFields schema ((parentType, path, .field alias name arguments directives selectionSet) ::
+        rest) =
+      mergedField schema parentType path alias name arguments selectionSet ::
+        workFields schema rest := rfl
+
+/-- A non-field selection contributes no work field. -/
+private theorem workFields_inlineFragment_cons (schema : Schema) (parentType : Option String)
+    (path : List LocationStep) (typeCondition : Option String) (directives : List Directive)
+    (selectionSet : List Selection)
+    (rest : List (Option String × List LocationStep × Selection)) :
+    workFields schema ((parentType, path, .inlineFragment typeCondition directives selectionSet) ::
+        rest) =
+      workFields schema rest := rfl
+
+/-- A fragment spread contributes no work field. -/
+private theorem workFields_fragmentSpread_cons (schema : Schema) (parentType : Option String)
+    (path : List LocationStep) (spread : FragmentSpread)
+    (rest : List (Option String × List LocationStep × Selection)) :
+    workFields schema ((parentType, path, .fragmentSpread spread) :: rest) =
+      workFields schema rest := rfl
+
+/-- A field occurrence prepends its key to the pending keys of the rest. -/
+private theorem pendingSelectionKeys_field_cons (parentType : Option String)
+    (path : List LocationStep) (alias : Option String) (name : String)
+    (arguments : List Argument) (directives : List Directive)
+    (selectionSet : Option (List Selection))
+    (rest : List (Option String × List LocationStep × Selection)) :
+    pendingSelectionKeys ((parentType, path, .field alias name arguments directives selectionSet) ::
+        rest) =
+      responseKeyOf alias name :: pendingSelectionKeys rest := rfl
+
+/-- A non-field selection contributes no pending key. -/
+private theorem pendingSelectionKeys_inlineFragment_cons (parentType : Option String)
+    (path : List LocationStep) (typeCondition : Option String) (directives : List Directive)
+    (selectionSet : List Selection)
+    (rest : List (Option String × List LocationStep × Selection)) :
+    pendingSelectionKeys ((parentType, path, .inlineFragment typeCondition directives selectionSet) ::
+        rest) =
+      pendingSelectionKeys rest := rfl
+
+/-- A fragment spread contributes no pending key. -/
+private theorem pendingSelectionKeys_fragmentSpread_cons (parentType : Option String)
+    (path : List LocationStep) (spread : FragmentSpread)
+    (rest : List (Option String × List LocationStep × Selection)) :
+    pendingSelectionKeys ((parentType, path, .fragmentSpread spread) :: rest) =
+      pendingSelectionKeys rest := rfl
+
+/-- The pending selections of a selection set are its pending selections at index zero. -/
+private theorem pendingSelections_eq_go_zero (parentType : Option String)
+    (path : List LocationStep) (selectionSet : List Selection) :
+    pendingSelections parentType path selectionSet =
+      pendingSelections.go parentType path 0 selectionSet := rfl
+
+/-- A pending selection list begins with its first selection at the given index. -/
+private theorem pendingSelections_go_cons (parentType : Option String) (path : List LocationStep)
+    (index : Nat) (selection : Selection) (rest : List Selection) :
+    pendingSelections.go parentType path index (selection :: rest) =
+      (parentType, path ++ [.selection index], selection) ::
+        pendingSelections.go parentType path (index + 1) rest := rfl
+
+/-- The pending selections of a selection set contribute exactly that list's field keys. -/
+private theorem pendingSelections_go_keys (parentType : Option String)
+    (selectionSetPath : List LocationStep) :
+    ∀ (index : Nat) (selectionSet : List Selection),
+      pendingSelectionKeys (pendingSelections.go parentType selectionSetPath index selectionSet) =
+        selectionResponseKeys selectionSet := by
+  intro index selectionSet
+  induction selectionSet generalizing index with
+  | nil => rfl
+  | cons selection rest ih =>
+    rw [pendingSelections_go_cons]
+    cases selection with
+    | field alias name arguments directives selectionSet =>
+      simp only [pendingSelectionKeys_field_cons, selectionResponseKeys, ih]
+    | inlineFragment typeCondition directives selectionSet =>
+      simp only [pendingSelectionKeys_inlineFragment_cons, selectionResponseKeys, ih]
+    | fragmentSpread spread =>
+      simp only [pendingSelectionKeys_fragmentSpread_cons, selectionResponseKeys, ih]
+
+/-- A field-only selection set's pending selections are field occurrences. -/
+private theorem pendingSelections_go_fieldOnly (parentType : Option String)
+    (selectionSetPath : List LocationStep) :
+    ∀ (index : Nat) (selectionSet : List Selection), SelectionSetFieldOnly selectionSet →
+      ∀ item ∈ pendingSelections.go parentType selectionSetPath index selectionSet,
+        SelectionFieldOnly item.2.2 := by
+  intro index selectionSet
+  induction selectionSet generalizing index with
+  | nil => intro _ item hitem; cases hitem
+  | cons selection rest ih =>
+    intro h item hitem
+    simp only [SelectionSetFieldOnly] at h
+    obtain ⟨hselection, hrest⟩ := h
+    rw [pendingSelections_go_cons] at hitem
+    rcases List.mem_cons.mp hitem with rfl | hitem
+    · simpa using hselection
+    · exact ih (index + 1) hrest item hitem
+
+/-- The work fields of a pending selection list carry exactly its field keys. -/
+private theorem workFields_keys (schema : Schema) :
+    ∀ (work : List (Option String × List LocationStep × Selection)),
+      (workFields schema work).map MergedField.responseKey = pendingSelectionKeys work := by
+  intro work
+  induction work with
+  | nil => rfl
+  | cons item rest ih =>
+    obtain ⟨parent, path, selection⟩ := item
+    cases selection with
+    | field alias name arguments directives selectionSet =>
+      simp only [workFields_field_cons, pendingSelectionKeys_field_cons, List.map_cons]
+      rw [ih]
+      rfl
+    | inlineFragment typeCondition directives selectionSet =>
+      simp only [workFields_inlineFragment_cons,
+        pendingSelectionKeys_inlineFragment_cons]
+      rw [ih]
+    | fragmentSpread spread =>
+      simp only [workFields_fragmentSpread_cons, pendingSelectionKeys_fragmentSpread_cons]
+      rw [ih]
+
+/-- Collecting a field-only work list contributes exactly the field occurrences it contains, in
+order, so pairwise distinct keys survive the collection. -/
+private theorem collectFields_go_pairwise (schema : Schema)
+    (fragments : List (Nat × FragmentDefinition)) :
+    ∀ (fuel : Nat) (visited : List String)
+      (work : List (Option String × List LocationStep × Selection)) (acc : List MergedField),
+      (∀ item ∈ work, SelectionFieldOnly item.2.2) →
+      ((acc.reverse ++ workFields schema work).Pairwise
+        (fun left right => left.responseKey ≠ right.responseKey)) →
+      ((collectFields.collect schema fragments fuel visited work acc).Pairwise
+        (fun left right => left.responseKey ≠ right.responseKey)) := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro visited work acc _ hkeys
+    have hsplit := List.pairwise_append.mp hkeys
+    simp only [collectFields.collect]
+    exact hsplit.1
+  | succ fuel ih =>
+    intro visited work acc hwork hkeys
+    cases work with
+    | nil =>
+      have hsplit := List.pairwise_append.mp hkeys
+      simp only [collectFields.collect]
+      exact hsplit.1
+    | cons item rest =>
+      obtain ⟨parent, path, selection⟩ := item
+      have hselection : SelectionFieldOnly selection :=
+        hwork (parent, path, selection) (by simp)
+      have hrest : ∀ t ∈ rest, SelectionFieldOnly t.2.2 := fun t ht => hwork t (by simp [ht])
+      cases selection with
+      | field alias name arguments directives selectionSet =>
+        have hkeys' : (((mergedField schema parent path alias name arguments selectionSet ::
+            acc).reverse ++ workFields schema rest).Pairwise
+              (fun left right => left.responseKey ≠ right.responseKey)) := by
+          rw [workFields_field_cons] at hkeys
+          simpa only [List.reverse_cons, List.append_assoc, List.singleton_append]
+            using hkeys
+        exact ih visited rest
+          (mergedField schema parent path alias name arguments selectionSet :: acc) hrest hkeys'
+      | inlineFragment typeCondition directives selectionSet =>
+        exact absurd hselection (by simp [SelectionFieldOnly])
+      | fragmentSpread spread =>
+        exact absurd hselection (by simp [SelectionFieldOnly])
+
+/-- A collected field-only selection set has no same-key pair when its keys are distinct. -/
+private theorem collectFields_sameKeyPairs_eq_nil (schema : Schema)
+    (fragments : List (Nat × FragmentDefinition)) (fuel : Nat) (parentType : Option String)
+    (path : List LocationStep) (selectionSet : List Selection)
+    (honly : SelectionSetFieldOnly selectionSet)
+    (hkeys : (selectionResponseKeys selectionSet).Pairwise (fun left right => left ≠ right)) :
+    sameKeyPairs
+      (collectFields schema fragments fuel parentType path selectionSet) = [] := by
+  have hpair : (workFields schema (pendingSelections parentType path selectionSet)).Pairwise
+      (fun left right => left.responseKey ≠ right.responseKey) := by
+    refine pairwise_of_map_pairwise (f := MergedField.responseKey) (fun a b h => h) ?_
+    rw [workFields_keys, pendingSelections_eq_go_zero, pendingSelections_go_keys]
+    exact hkeys
+  refine sameKeyPairs_eq_nil_of_pairwise _ ?_
+  unfold collectFields
+  exact collectFields_go_pairwise schema fragments fuel [] _ []
+    (pendingSelections_go_fieldOnly parentType path 0 selectionSet honly)
+    (by simpa using hpair)
+
+
+/-- The required-argument check reports no error when every required declared argument is
+supplied. -/
+private theorem requiredArgumentErrors_eq_ok (schema : Schema) (located : LocatedDocument)
+    (fieldPath : List LocationStep) (fieldName : String) (arguments : List Argument) :
+    ∀ (declared : List InputValueDefinition),
+      (∀ input, input ∈ declared → inputIsRequired input = true →
+        arguments.any (fun argument => argument.name == input.name) = true) →
+      requiredArgumentErrors schema located fieldPath fieldName arguments declared = .ok [] := by
+  intro declared
+  induction declared with
+  | nil => intro _; rfl
+  | cons input rest ih =>
+    intro hrequired
+    have hcondition :
+        (inputIsRequired input && !arguments.any (fun argument => argument.name == input.name)) =
+          false := by
+      cases hs : inputIsRequired input with
+      | false => simp
+      | true =>
+        have hany := hrequired input (by simp) hs
+        simp [hany]
+    have hrest := ih (fun other hmem hreq => hrequired other (by simp [hmem]) hreq)
+    simp only [requiredArgumentErrors, hcondition, Bool.false_eq_true, ite_false, pureOk, hrest]
+    rfl
+
+/-- The supplied-argument check reports no error when every supplied name is declared with a
+compatible literal, no name repeats, and every argument position resolves. -/
+private theorem suppliedArgumentErrors_go_eq_ok (schema : Schema) (located : LocatedDocument)
+    (fieldPath : List LocationStep) (fieldName : String) (declared : List InputValueDefinition) :
+    ∀ (index : Nat) (seen : List String) (arguments : List Argument),
+      (∀ (offset : Nat), offset < arguments.length →
+        (located.positionAt? (fieldPath ++ [.argument (index + offset)])).isSome = true) →
+      (∀ (offset : Nat) (argument : Argument), arguments[offset]? = some argument →
+        (declared.find? (fun input => input.name == argument.name)).isSome = true) →
+      (∀ (offset : Nat) (argument : Argument) (input : InputValueDefinition),
+        arguments[offset]? = some argument →
+        declared.find? (fun input => input.name == argument.name) = some input →
+        valueCompatible schema input.typeRef argument.value = true) →
+      (arguments.map (fun argument => argument.name)).Nodup →
+      (∀ name, name ∈ seen → ∀ argument ∈ arguments, argument.name ≠ name) →
+      suppliedArgumentErrors.go schema located fieldPath fieldName declared index seen arguments =
+        .ok [] := by
+  intro index seen arguments
+  induction arguments generalizing index seen with
+  | nil => intro _ _ _ _ _; rfl
+  | cons argument rest ih =>
+    intro hpos hdecl htype hnodup hseen
+    obtain ⟨position, hposition⟩ := Option.isSome_iff_exists.mp (by
+      have := hpos 0 (by simp)
+      simpa using this)
+    obtain ⟨input, hdeclared⟩ :=
+      Option.isSome_iff_exists.mp (hdecl 0 argument (by simp))
+    have hunknown : (declared.find? (fun input => input.name == argument.name)) = some input :=
+      hdeclared
+    have hcompatible : valueCompatible schema input.typeRef argument.value = true :=
+      htype 0 argument input (by simp) hdeclared
+    have hnotmem : argument.name ∉ seen := by
+      intro hmem
+      exact hseen argument.name hmem argument (by simp) rfl
+    have hduplicate : seen.contains argument.name = false :=
+      contains_eq_false_of_not_mem hnotmem
+    have hnodup' : (rest.map (fun argument => argument.name)).Nodup :=
+      (List.nodup_cons.mp hnodup).2
+    have hseen' : ∀ name, name ∈ argument.name :: seen →
+        ∀ other ∈ rest, other.name ≠ name := by
+      intro name hname other hother
+      rcases List.mem_cons.mp hname with rfl | hname'
+      · intro heq
+        have hmem : argument.name ∈ rest.map (fun a => a.name) := by
+          have := List.mem_map_of_mem (f := fun a => a.name) hother
+          rwa [heq] at this
+        exact (List.nodup_cons.mp hnodup).1 hmem
+      · exact hseen name hname' other (by simp [hother])
+    have hih := ih (index + 1) (argument.name :: seen)
+      (fun offset hoffset => by
+        have hlt : offset + 1 < (argument :: rest).length := by simpa using hoffset
+        simpa only [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using hpos (offset + 1) hlt)
+      (fun offset a ha => hdecl (offset + 1) a (by
+        rw [List.getElem?_cons_succ]
+        exact ha))
+      (fun offset a i ha hi => htype (offset + 1) a i (by
+        rw [List.getElem?_cons_succ]
+        exact ha) hi)
+      hnodup' hseen'
+    simp only [suppliedArgumentErrors.go, positionAt_eq_ok hposition, hdeclared, hduplicate,
+      Bool.false_eq_true, ite_false, hcompatible, ite_true, bindOk, hih, List.nil_append]
+
+/-- The supplied-argument check reports no error for accepted arguments. -/
+private theorem suppliedArgumentErrors_eq_ok (schema : Schema) (located : LocatedDocument)
+    (fieldPath : List LocationStep) (fieldName : String) (definition : FieldDefinition)
+    (arguments : List Argument)
+    (h : ArgumentsAccepted schema located fieldPath definition arguments) :
+    suppliedArgumentErrors schema located fieldPath fieldName definition.arguments arguments =
+      .ok [] := by
+  obtain ⟨hpos, hnodup, _hrequired, hdeclared⟩ := h
+  refine suppliedArgumentErrors_go_eq_ok schema located fieldPath fieldName definition.arguments
+    0 [] arguments ?_ ?_ ?_ hnodup ?_
+  · intro offset hoffset
+    simpa using hpos offset hoffset
+  · intro offset argument hargument
+    obtain ⟨input, hinput, _⟩ := hdeclared offset argument hargument
+    rw [hinput]
+    rfl
+  · intro offset argument input hargument hinput
+    obtain ⟨found, hfound, hcompatible⟩ := hdeclared offset argument hargument
+    rw [hinput] at hfound
+    cases hfound
+    exact hcompatible
+  · intro name hmem
+    cases hmem
+
+/-- The argument checks of a field occurrence report no error when its arguments are accepted. -/
+private theorem validateFieldArguments_eq_ok (schema : Schema) (located : LocatedDocument)
+    (path : List LocationStep) (fieldName : String) (arguments : List Argument)
+    (definition : FieldDefinition)
+    (h : ArgumentsAccepted schema located path definition arguments) :
+    validateFieldArguments schema located path fieldName arguments definition = .ok [] := by
+  obtain ⟨hpos, hnodup, hrequired, hdeclared⟩ := h
+  have hrequiredOk := requiredArgumentErrors_eq_ok schema located path fieldName arguments
+    definition.arguments hrequired
+  have hsuppliedOk := suppliedArgumentErrors_eq_ok schema located path fieldName definition
+    arguments ⟨hpos, hnodup, hrequired, hdeclared⟩
+  simp only [validateFieldArguments, hrequiredOk, hsuppliedOk, bindOk, List.nil_append]
+
+/-- The selection-shape check reports no error when the written set matches the output type. -/
+private theorem validateSelectionShape_eq_ok (schema : Schema) (located : LocatedDocument)
+    (path : List LocationStep) (fieldName : String) (typeRef : TypeRef)
+    (selectionSet : Option (List Selection))
+    (h : SelectionShapeAccepted schema typeRef selectionSet) :
+    validateSelectionShape schema located path fieldName typeRef selectionSet = .ok [] := by
+  unfold validateSelectionShape
+  unfold SelectionShapeAccepted at h
+  split
+  · rename_i hshape
+    rw [hshape] at h
+    simp only [h]
+    simp
+  · rename_i hshape
+    rw [hshape] at h
+    obtain ⟨inner, hinner, hne⟩ := h
+    subst hinner
+    cases inner with
+    | nil => exact absurd rfl hne
+    | cons first rest => rfl
+  · rfl
+
+
+/-- A selection set the field layer accepts is field-only. -/
+private theorem selectionSetFieldOnly_of_accepted (schema : Schema) (located : LocatedDocument) :
+    ∀ (parent : Option String) (path : List LocationStep) (index : Nat)
+      (selectionSet : List Selection),
+      SelectionSetAccepted schema located parent path index selectionSet →
+        SelectionSetFieldOnly selectionSet := by
+  intro parent path index selectionSet h
+  cases h with
+  | nil => trivial
+  | cons _ _ _ selection rest hfieldOnly hkeys hselection hrest => exact hfieldOnly
+
+/-- A selection set the field layer accepts has pairwise distinct direct field keys. -/
+private theorem selectionSetAccepted_keys (schema : Schema) (located : LocatedDocument) :
+    ∀ (parent : Option String) (path : List LocationStep) (index : Nat)
+      (selectionSet : List Selection),
+      SelectionSetAccepted schema located parent path index selectionSet →
+        (selectionResponseKeys selectionSet).Pairwise (fun left right => left ≠ right) := by
+  intro parent path index selectionSet h
+  cases h with
+  | nil => exact List.Pairwise.nil
+  | cons parent' path' index' selection rest hfieldOnly hkeys hselection hrest => exact hkeys
+
+/-- A definition carries no directive application to check. -/
+private theorem validateDirectivesAt_nil (context : Context) (basePath : List LocationStep)
+    (location : DirectiveLocation) :
+    validateDirectivesAt context basePath [] location = .ok [] := rfl
+
+/-- The object type a root operation names, when the schema declares one. -/
+private theorem objectRootOperationName_some {schema : Schema} {operation : RootOperation}
+    {root : String} (h : objectRootOperationName schema operation = some root) :
+    schema.rootOperation? operation = some root ∧
+      ∃ definition : ObjectTypeDefinition, schema.findType root = some (.object definition) := by
+  unfold objectRootOperationName at h
+  split at h
+  · rename_i name hroot
+    split at h
+    · rename_i definition htype
+      simp only [Option.some.injEq] at h
+      subst h
+      exact ⟨hroot, definition, htype⟩
+    · simp at h
+  · simp at h
+
+/-- An operation's root parent names the object type the schema declares for its operation
+type. -/
+private theorem operationRootParent_some {schema : Schema} {operationType : OperationType}
+    {root : String} (h : operationRootParent schema operationType = some root) :
+    schema.rootOperation? (match operationType with
+      | .query => RootOperation.query
+      | .mutation => RootOperation.mutation
+      | .subscription => RootOperation.subscription) = some root ∧
+      ∃ definition : ObjectTypeDefinition, schema.findType root = some (.object definition) := by
+  cases operationType with
+  | query => exact objectRootOperationName_some h
+  | mutation => exact objectRootOperationName_some h
+  | subscription => exact objectRootOperationName_some h
+
+
+
+
+/-- Collecting the field occurrences of an empty selection set yields none. -/
+private theorem collectFields_nil (schema : Schema)
+    (fragments : List (Nat × FragmentDefinition)) (fuel : Nat) (parentType : Option String)
+    (path : List LocationStep) :
+    collectFields schema fragments fuel parentType path [] = [] := by
+  unfold collectFields
+  cases fuel with
+  | zero => rfl
+  | succ fuel => rfl
+
+/-- A composite field occurrence's nested selections are accepted against its declared output
+type when the predicate accepts them there. -/
+private theorem validateNestedCompositeSelections_eq_ok (context : Context) (fuel : Nat)
+    (typeRef : TypeRef) (path : List LocationStep) (selectionSet : Option (List Selection))
+    (hok : ∀ (inner : List Selection),
+        (outputShape context.schema typeRef = .composite ∨
+          outputShape context.schema typeRef = .unknown) →
+        selectionSet = some inner → inner ≠ [] →
+        validateSelections context fuel (some (namedTypeOf typeRef))
+          (path ++ [LocationStep.selectionSet]) inner = .ok []) :
+    (match outputShape context.schema typeRef, selectionSet with
+      | .leaf, _ => (pure [] : Except LocationPathFailure (List FieldError))
+      | _, some selections =>
+        match selections with
+        | [] => pure []
+        | _ :: _ => validateSelections context fuel (some (namedTypeOf typeRef))
+            (path ++ [LocationStep.selectionSet]) selections
+      | _, none => pure []) = .ok [] := by
+  cases selectionSet with
+  | none =>
+    cases hout : outputShape context.schema typeRef <;> rfl
+  | some inner =>
+    cases inner with
+    | nil =>
+      cases hout : outputShape context.schema typeRef <;> rfl
+    | cons first rest =>
+      cases hout : outputShape context.schema typeRef with
+      | leaf => rfl
+      | composite =>
+        exact hok (first :: rest) (Or.inl hout) rfl (by simp)
+      | unknown =>
+        exact hok (first :: rest) (Or.inr hout) rfl (by simp)
+
+/-- The merge check of a selection set the predicate accepts reports no conflict. -/
+private theorem validateSelectionsMerge_eq_ok (schema : Schema) (located : LocatedDocument)
+    (fragments : List (Nat × FragmentDefinition)) (fuel : Nat) (parentType : Option String)
+    (path : List LocationStep) (selectionSet : List Selection)
+    (h : SelectionSetAccepted schema located parentType path 0 selectionSet) :
+    mergeConflicts schema located fragments fuel
+      (collectFields schema fragments fuel parentType path selectionSet) = .ok [] := by
+  have honly := selectionSetFieldOnly_of_accepted schema located parentType path 0 selectionSet h
+  have hkeys := selectionSetAccepted_keys schema located parentType path 0 selectionSet h
+  cases selectionSet with
+  | nil =>
+    rw [collectFields_nil]
+    exact mergeConflicts_eq_ok_of_sameKeyPairs_eq_nil schema located fragments fuel _
+      (by simp [sameKeyPairs])
+  | cons selection rest =>
+    exact mergeConflicts_eq_ok_of_sameKeyPairs_eq_nil schema located fragments fuel _
+      (collectFields_sameKeyPairs_eq_nil schema fragments fuel parentType path
+        (selection :: rest) honly hkeys)
+
+
+/-- An accepted field occurrence carries no directive application. -/
+private theorem selectionAccepted_directives (schema : Schema) (located : LocatedDocument)
+    (parent : Option String) (path : List LocationStep) (alias : Option String) (name : String)
+    (arguments : List Argument) (directives : List Directive)
+    (selectionSet : Option (List Selection))
+    (h : SelectionAccepted schema located parent path
+      (.field alias name arguments directives selectionSet)) :
+    directives = [] := by
+  cases h <;> assumption
+
+/-- The bounded field traversal reports no error for a field-only document whose occurrences the
+predicate accepts. Each component carries no budget hypothesis: running out of budget returns
+success with no error, and every reached occurrence is accepted by hypothesis. -/
+private theorem validateFields_accepts_core (context : Context) (fuel : Nat) :
+    (∀ (index : Nat) (definitions : List Definition),
+      (∀ (offset : Nat) (definition : Definition),
+        definitions[offset]? = some definition →
+          DefinitionAccepted context.schema context.located (index + offset) definition) →
+      validateDefinitions context fuel index definitions = .ok []) ∧
+    (∀ (index : Nat) (definition : Definition),
+      DefinitionAccepted context.schema context.located index definition →
+      validateDefinition context fuel index definition = .ok []) ∧
+    (∀ (parentType : Option String) (selectionSetPath : List LocationStep)
+        (selectionSet : List Selection),
+      SelectionSetAccepted context.schema context.located parentType selectionSetPath 0
+        selectionSet →
+      validateSelections context fuel parentType selectionSetPath selectionSet = .ok []) ∧
+    (∀ (parentType : Option String) (selectionSetPath : List LocationStep)
+        (selectionSet : List Selection) (index : Nat),
+      SelectionSetAccepted context.schema context.located parentType selectionSetPath index
+        selectionSet →
+      validateSelectionsAux context fuel parentType selectionSetPath selectionSet index = .ok []) ∧
+    (∀ (parentType : Option String) (path : List LocationStep) (selection : Selection),
+      SelectionAccepted context.schema context.located parentType path selection →
+      validateSelection context fuel parentType path selection = .ok []) ∧
+    (∀ (parentType : Option String) (path : List LocationStep) (alias : Option String)
+        (name : String) (arguments : List Argument) (directives : List Directive)
+        (selectionSet : Option (List Selection)),
+      SelectionAccepted context.schema context.located parentType path
+        (.field alias name arguments directives selectionSet) →
+      validateField context fuel parentType path alias name arguments selectionSet = .ok []) := by
+  induction fuel with
+  | zero => refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> (intros; rfl)
+  | succ fuel ih =>
+    obtain ⟨ihDefs, ihDef, ihSel, ihAux, ihOne, ihField⟩ := ih
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+    · -- validateDefinitions
+      intro index definitions hacc
+      cases definitions with
+      | nil => rfl
+      | cons head rest =>
+        have hhead : DefinitionAccepted context.schema context.located index head := by
+          have := hacc 0 head (by simp)
+          simpa using this
+        have hrest : validateDefinitions context fuel (index + 1) rest = .ok [] := by
+          refine ihDefs (index + 1) rest ?_
+          intro offset definition hmem
+          have hmem' : (head :: rest)[offset + 1]? = some definition := by
+            rw [List.getElem?_cons_succ]
+            exact hmem
+          have hacc' := hacc (offset + 1) definition hmem'
+          have hidx : index + (offset + 1) = index + 1 + offset := by omega
+          rwa [hidx] at hacc'
+        have hdef := ihDef index head hhead
+        simp only [validateDefinitions, hdef, hrest, bindOk, List.nil_append]
+    · -- validateDefinition
+      intro index definition h
+      cases definition with
+      | operation operation =>
+        obtain ⟨operationType, name, variableDefinitions, directives, selectionSet⟩ := operation
+        simp only [DefinitionAccepted] at h
+        obtain ⟨hdir, hvars, hroot⟩ := h
+        cases operationType with
+        | query =>
+          simp only [operationRootParent] at hroot
+          cases hrootCase : objectRootOperationName context.schema .query with
+          | none =>
+            rw [hrootCase] at hroot
+            exact absurd hroot (by simp)
+          | some root =>
+            rw [hrootCase] at hroot
+            obtain ⟨hrootOp, objectDefinition, htype⟩ := objectRootOperationName_some hrootCase
+            simp only [validateDefinition, hdir, hvars, validateDirectivesAt_nil,
+              validateVariableDirectives]
+            rw [hrootOp]
+            dsimp only
+            rw [htype]
+            dsimp only
+            simp only [pureOk, bindOk]
+            rw [ihSel (some root) ([LocationStep.definition index] ++ [LocationStep.selectionSet])
+              selectionSet hroot]
+            simp only [bindOk, List.nil_append]
+        | mutation =>
+          simp only [operationRootParent] at hroot
+          cases hrootCase : objectRootOperationName context.schema .mutation with
+          | none =>
+            rw [hrootCase] at hroot
+            exact absurd hroot (by simp)
+          | some root =>
+            rw [hrootCase] at hroot
+            obtain ⟨hrootOp, objectDefinition, htype⟩ := objectRootOperationName_some hrootCase
+            simp only [validateDefinition, hdir, hvars, validateDirectivesAt_nil,
+              validateVariableDirectives]
+            rw [hrootOp]
+            dsimp only
+            rw [htype]
+            dsimp only
+            simp only [pureOk, bindOk]
+            rw [ihSel (some root) ([LocationStep.definition index] ++ [LocationStep.selectionSet])
+              selectionSet hroot]
+            simp only [bindOk, List.nil_append]
+        | subscription =>
+          simp only [operationRootParent] at hroot
+          cases hrootCase : objectRootOperationName context.schema .subscription with
+          | none =>
+            rw [hrootCase] at hroot
+            exact absurd hroot (by simp)
+          | some root =>
+            rw [hrootCase] at hroot
+            obtain ⟨hrootOp, objectDefinition, htype⟩ := objectRootOperationName_some hrootCase
+            simp only [validateDefinition, hdir, hvars, validateDirectivesAt_nil,
+              validateVariableDirectives]
+            rw [hrootOp]
+            dsimp only
+            rw [htype]
+            dsimp only
+            simp only [pureOk, bindOk]
+            rw [ihSel (some root) ([LocationStep.definition index] ++ [LocationStep.selectionSet])
+              selectionSet hroot]
+            simp only [bindOk, List.nil_append]
+      | fragment fragment =>
+        simp only [DefinitionAccepted] at h
+    · -- validateSelections
+      intro parentType selectionSetPath selectionSet h
+      have hmerge := validateSelectionsMerge_eq_ok context.schema context.located
+        context.fragments context.mergeFuel parentType selectionSetPath selectionSet h
+      have haux := ihAux parentType selectionSetPath selectionSet 0 h
+      simp only [validateSelections, hmerge, haux, bindOk, List.nil_append]
+    · -- validateSelectionsAux
+      intro parentType path selectionSet index h
+      cases h with
+      | nil => rfl
+      | cons _ _ _ selection rest _hfieldOnly _hkeys hselection hrest =>
+        have hhere := ihOne parentType (path ++ [LocationStep.selection index]) selection hselection
+        have hthere := ihAux parentType path rest (index + 1) hrest
+        simp only [validateSelectionsAux, hhere, hthere, bindOk, List.nil_append]
+    · -- validateSelection
+      intro parentType path selection h
+      cases selection with
+      | field alias name arguments directives selectionSet =>
+        have hdir := selectionAccepted_directives context.schema context.located parentType path
+          alias name arguments directives selectionSet h
+        have hfield := ihField parentType path alias name arguments directives selectionSet h
+        simp only [validateSelection, hdir, validateDirectivesAt_nil, bindOk]
+        rw [hfield]
+        simp only [bindOk, List.nil_append]
+      | inlineFragment typeCondition directives inner =>
+        cases h
+      | fragmentSpread spread =>
+        cases h
+    · -- validateField
+      intro parentType path alias name arguments directives selectionSet h
+      cases h with
+      | fieldNoParent _ _ _ _ _ hdir =>
+          rfl
+      | fieldNoParentEmpty _ _ _ _ _ hdir =>
+          rfl
+      | fieldNoParentNested _ _ _ _ _ inner hdir hne hacc =>
+          cases inner with
+          | nil => exact absurd rfl hne
+          | cons first rest =>
+              exact ihSel none (path ++ [LocationStep.selectionSet]) (first :: rest) hacc
+      | fieldNonComposite parentName _ _ _ _ _ hdir hcomp =>
+          simp only [validateField, hcomp, Bool.false_eq_true, ite_false]
+      | fieldNonCompositeEmpty parentName _ _ _ _ _ hdir hcomp =>
+          simp only [validateField, hcomp, Bool.false_eq_true, ite_false]
+      | fieldNonCompositeNested parentName _ _ _ _ _ inner hdir hcomp hne hacc =>
+          cases inner with
+          | nil => exact absurd rfl hne
+          | cons first rest =>
+              simp only [validateField, hcomp, Bool.false_eq_true, ite_false]
+              exact ihSel (some parentName) (path ++ [LocationStep.selectionSet]) (first :: rest) hacc
+      | fieldComposite parentName _ _ _ _ _ hdir hcomp hdef =>
+          obtain ⟨definition, hdefEq, hargs, hshape⟩ := hdef
+          have hargOk := validateFieldArguments_eq_ok context.schema context.located path name
+            arguments definition hargs
+          have hshapeOk := validateSelectionShape_eq_ok context.schema context.located path name
+            definition.typeRef none hshape
+          have hnested := validateNestedCompositeSelections_eq_ok context fuel definition.typeRef
+            path none (fun inner _hkind hsome _hne => by cases hsome)
+          simp only [validateField, hcomp, hdefEq, hargOk, hshapeOk]
+          repeat (split <;> simp_all [bindOk, List.nil_append])
+      | fieldCompositeEmpty parentName _ _ _ _ _ hdir hcomp hdef =>
+          obtain ⟨definition, hdefEq, hargs, hshape⟩ := hdef
+          have hargOk := validateFieldArguments_eq_ok context.schema context.located path name
+            arguments definition hargs
+          have hshapeOk := validateSelectionShape_eq_ok context.schema context.located path name
+            definition.typeRef (some []) hshape
+          have hnested := validateNestedCompositeSelections_eq_ok context fuel definition.typeRef
+            path (some []) (fun inner _hkind hsome hne => by
+              cases hsome
+              exact absurd rfl hne)
+          simp only [validateField, hcomp, hdefEq, hargOk, hshapeOk]
+          repeat (split <;> simp_all [bindOk, List.nil_append])
+      | fieldCompositeNested parentName _ _ _ _ _ definition inner hdir hcomp hdef hargs hshape hne
+          hacc =>
+          have hargOk := validateFieldArguments_eq_ok context.schema context.located path name
+            arguments definition hargs
+          have hshapeOk := validateSelectionShape_eq_ok context.schema context.located path name
+            definition.typeRef (some inner) hshape
+          have hnested := validateNestedCompositeSelections_eq_ok context fuel definition.typeRef
+            path (some inner) (fun inner' _hkind hsome _hne => by
+              cases hsome
+              exact ihSel (some (namedTypeOf definition.typeRef))
+                (path ++ [LocationStep.selectionSet]) inner hacc)
+          simp only [validateField, hcomp, hdef, hargOk, hshapeOk]
+          repeat (split <;> simp_all [bindOk, List.nil_append])
+
+
+
+
+
+/-- The field layer accepts a field-only document: every operation selects fields on the object
+type the schema supplies as its root, carries no directive and declares no variable, every
+selected field occurrence resolves on the parent that statically contains it to a declared
+field whose supplied arguments are declared, unique, complete and compatible with their
+declared types at resolving positions, and whose written selection shape matches its resolved
+output type, with no two direct field occurrences of a selection set sharing a response key. -/
+theorem validateFields_ok_of_fieldOnly (schema : Schema) (located : LocatedDocument)
+    (h : FieldOnlyDocumentAccepted schema located) :
+    validateFields schema located = .ok #[] := by
+  have hdefs : validateDefinitions
+      { schema := schema
+        located := located
+        fragments := fragmentDefinitions located.document
+        mergeFuel := (located.document.definitions.length +
+            documentSelectionCount located.document + 1) *
+          (located.document.definitions.length + documentSelectionCount located.document + 1) *
+          (located.document.definitions.length + documentSelectionCount located.document + 1) *
+          (located.document.definitions.length + documentSelectionCount located.document + 1) + 1 }
+      (8 * (located.document.definitions.length + documentSelectionCount located.document + 1) + 8)
+      0 located.document.definitions = .ok [] := by
+    refine (validateFields_accepts_core _ _).1 0 located.document.definitions ?_
+    intro offset definition hmem
+    have := h offset definition hmem
+    simpa using this
+  simp only [validateFields]
+  rw [hdefs]
+  rfl
+
 end GraphQL.Validation
