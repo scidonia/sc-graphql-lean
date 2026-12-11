@@ -43,17 +43,22 @@
  *             it, acknowledge it, then initiate a close with code 4002 and reason
  *             `t3b-li9-peer-close`, report the close frame it sent, and require the client's
  *             masked empty close reply
+ *   li10      echo the actual offered subprotocol, parse the client's `connection_init`, report
+ *             it, acknowledge it, then shut its write side down and close the socket without
+ *             sending a WebSocket Close frame; report `CARRIER_EOF` after the close and do not
+ *             wait for another client frame
  *
  * Output rows: `PORT <port>`, `OFFER [hex]`, `SELECTED [hex]`, `TEXT <hex octets>`,
- * `CLOSE <code> <hex reason>`, `CLIENT_CLOSE_EMPTY`, and `ERROR <detail>` before a nonzero exit.
- * The `li3`, `li4`, `li5`, `li6`, `li7`, `li8` and `li9` scripts do not print the
+ * `CLOSE <code> <hex reason>`, `CLIENT_CLOSE_EMPTY`, `CARRIER_EOF`, and `ERROR <detail>` before a
+ * nonzero exit.
+ * The `li3`, `li4`, `li5`, `li6`, `li7`, `li8`, `li9` and `li10` scripts do not print the
  * `OFFER`/`SELECTED` rows, so their row stream starts with the handshake frames.
  *
  * Every client frame must be masked, as RFC 6455 requires; an unmasked frame is reported as an
  * ERROR rather than accepted.
  *
  * Usage:
- *   peer <li1|li2-none|li2-wrong|li3|li4|li5|li6|li7|li8|li9>
+ *   peer <li1|li2-none|li2-wrong|li3|li4|li5|li6|li7|li8|li9|li10>
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -580,7 +585,7 @@ static int send_upgrade(int fd, const char *accept, const char *protocol) {
 
 int main(int argc, char **argv) {
   if (argc != 2) {
-    return fail("usage: peer <li1|li2-none|li2-wrong|li3|li4|li5|li6|li7|li8|li9>");
+    return fail("usage: peer <li1|li2-none|li2-wrong|li3|li4|li5|li6|li7|li8|li9|li10>");
   }
   const char *mode = argv[1];
   int script_li1 = strcmp(mode, "li1") == 0;
@@ -593,8 +598,9 @@ int main(int argc, char **argv) {
   int script_li7 = strcmp(mode, "li7") == 0;
   int script_li8 = strcmp(mode, "li8") == 0;
   int script_li9 = strcmp(mode, "li9") == 0;
+  int script_li10 = strcmp(mode, "li10") == 0;
   if (!script_li1 && !script_none && !script_wrong && !script_li3 && !script_li4 && !script_li5 &&
-      !script_li6 && !script_li7 && !script_li8 && !script_li9) {
+      !script_li6 && !script_li7 && !script_li8 && !script_li9 && !script_li10) {
     char detail[128];
     snprintf(detail, sizeof(detail), "unknown script %s", mode);
     return fail(detail);
@@ -652,13 +658,13 @@ int main(int argc, char **argv) {
                   offered[0] != '\0';
   const char *selected = NULL;
   if (script_li1 || script_li3 || script_li4 || script_li5 || script_li6 || script_li7 ||
-      script_li8 || script_li9) {
+      script_li8 || script_li9 || script_li10) {
     selected = has_offer ? offered : NULL;
   } else if (script_wrong) {
     selected = wrong_protocol;
   }
   if (!script_li3 && !script_li4 && !script_li5 && !script_li6 && !script_li7 && !script_li8 &&
-      !script_li9) {
+      !script_li9 && !script_li10) {
     report_field("OFFER", has_offer ? offered : NULL);
     report_field("SELECTED", selected);
   }
@@ -668,7 +674,7 @@ int main(int argc, char **argv) {
   }
 
   if (!script_li1 && !script_li3 && !script_li4 && !script_li5 && !script_li6 && !script_li7 &&
-      !script_li8 && !script_li9) {
+      !script_li8 && !script_li9 && !script_li10) {
     /* The upgrade is refused by the client below; release the connection cleanly. */
     close(fd);
     return 0;
@@ -692,6 +698,18 @@ int main(int argc, char **argv) {
   free_frame(&frame);
   if (send_text(fd, ack_message) != 0) {
     return fail("the peer could not write connection_ack");
+  }
+  if (script_li10) {
+    /* End the carrier cleanly without a WebSocket Close frame: send FIN on the write side, close
+     * the socket, then report the end. Do not wait for another client frame. */
+    if (shutdown(fd, SHUT_WR) != 0) {
+      close(fd);
+      return fail("the peer could not shut down its write side");
+    }
+    close(fd);
+    printf("CARRIER_EOF\n");
+    fflush(stdout);
+    return 0;
   }
   if (script_li9) {
     /* Initiate the close immediately after the acknowledgement. The row reports the exact frame

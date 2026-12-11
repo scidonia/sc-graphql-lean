@@ -59,6 +59,10 @@ The cases:
   `t3b-li9-peer-close`, reports the close frame it sent, and observes the client's masked empty
   close reply. The public `Session.receive` returns `Inbound.closed` carrying that same parsed code
   and reason, and the returned session's connection phase is `closed`.
+* `LI10`: after the handshake the peer shuts its write side down and closes the connection without
+  sending a WebSocket close frame, reporting `CARRIER_EOF` once it has done so. The public
+  `Session.receive` reports that clean carrier end as `Inbound.ended`, and the phase read from the
+  same returned session's connection is `closed`.
 
 The clock is read only by the transport's own read bounds and by the compile wait. A correct
 exchange finishes well inside the carrier reads established at connect. Every case's peer is
@@ -67,7 +71,7 @@ step that cannot be confirmed is reported and the run stops there instead of sta
 case, so a miss cannot leave a process behind or race a later case.
 
 Run one case with its name, or every case with no argument:
-  transport-ws-leanin-check [LI1|LI2|LI3|LI4|LI5|LI6|LI7|LI8|LI9]
+  transport-ws-leanin-check [LI1|LI2|LI3|LI4|LI5|LI6|LI7|LI8|LI9|LI10]
 -/
 
 open Lean (Json)
@@ -848,6 +852,27 @@ private def caseLi9 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : I
         (some (some peerCode, peerReason), Phase.closed)
         (reportedInbound? inbound, (TransportWsLeanin.Session.connection returned).phase)
 
+/-- After the handshake the peer shuts its write side down and closes the connection without
+sending a WebSocket close frame, reporting `CARRIER_EOF` once it has done so. A public
+`Session.receive` then returns a clean end, and the phase read from that same returned session's
+connection must be `closed`. The assertion compares the returned classification and the returned
+phase together, so an end that leaves the protocol state unchanged fails here. -/
+private def caseLi10 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Unit := do
+  withPeerProgram 120000 "LI10" fun executable => do
+    withPeer "LI10" executable "li10" fun peer => do
+      let session ← readySession lp e peer
+      let (returned, inbound) ←
+        match ← runEA lp e (TransportWsLeanin.Session.receive session) with
+        | .error error =>
+          throw (IO.userError s!"the client receives the clean carrier end: {error}")
+        | .ok result => pure result
+      expectBareRow peer "CARRIER_EOF"
+        "the peer reports the clean carrier end after the acknowledgement"
+      expectEq
+        "a clean carrier end is reported and closes the returned protocol state"
+        (.ended, Phase.closed)
+        (inbound, (TransportWsLeanin.Session.connection returned).phase)
+
 /-! ## Entry point -/
 
 private def runSelected (cases : List (String × IO Bool)) (only? : Option String) : IO UInt32 := do
@@ -869,7 +894,8 @@ def runCases (only? : Option String) : IO UInt32 := do
     ("LI6", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI6" (caseLi6 lp e)),
     ("LI7", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI7" (caseLi7 lp e)),
     ("LI8", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI8" (caseLi8 lp e)),
-    ("LI9", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI9" (caseLi9 lp e))]
+    ("LI9", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI9" (caseLi9 lp e)),
+    ("LI10", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI10" (caseLi10 lp e))]
   match only? with
   | some requested =>
       if cases.any (fun entry => entry.1 == requested) then
@@ -887,7 +913,7 @@ def run (args : List String) : IO UInt32 :=
   | [name] => runCases (some name)
   | _ => do
       IO.println "FAIL CASE: pass at most one case name \
-        (LI1, LI2, LI3, LI4, LI5, LI6, LI7, LI8, or LI9)"
+        (LI1, LI2, LI3, LI4, LI5, LI6, LI7, LI8, LI9, or LI10)"
       pure 1
 
 end TransportWsLeaninCheck
