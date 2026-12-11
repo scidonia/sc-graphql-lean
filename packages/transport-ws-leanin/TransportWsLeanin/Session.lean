@@ -31,6 +31,7 @@ inductive Inbound where
   frame with one empty Close frame and releases the connection, and the session returned with this
   result is in the `.closed` phase. -/
   | closed (code : Option Nat) (reason : String)
+  /-- The client reported no message because the carrier ended or the client was already closed. -/
   | ended
 deriving Repr, BEq
 
@@ -141,7 +142,10 @@ private def writeAll (session : Session) : List Message → EA Unit
   The call waits until the carrier delivers something, bounded by the controls `connect` was
   given. Text that is not a protocol message and a binary frame are reported without releasing
   the carrier. A peer's Close frame is returned as `Inbound.closed` with the peer's code and
-  reason and a session in the `.closed` phase. -/
+  reason and a session in the `.closed` phase. When the client reports no message because the
+  carrier ended or was already closed, the result is `Inbound.ended` with a returned session whose
+  connection phase is `.closed`; on clean EOF with no partial frame/fragment, the client releases
+  the carrier before returning no message. -/
 def receive (session : Session) : EA (Session × Inbound) := do
   match ← liftClient Error.receive (WebSocketLeanin.receive? (impl session).client) with
   | none =>
