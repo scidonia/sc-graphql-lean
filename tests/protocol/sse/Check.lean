@@ -1,3 +1,4 @@
+import GraphQL.Incremental
 import GraphQL.Protocol.Sse
 import Lean
 
@@ -10,6 +11,10 @@ protocol API.
 Boundary: the module's public `Parser.initial`, `Parser.feed`, `Parser.finish`, `serialize`,
 `encode`, `decode`, `Stream.initial`, `Stream.step`, `Stream.apply`, and `postRequest` entry
 points, plus the compiler-resolved import closure of `GraphQL.Protocol.Sse`.
+
+The incremental cases I1–I20 act at `GraphQL.Incremental`'s public boundary: the payload
+decoders `decodeIncremental`, `decodeInitial`, and `decodeSubsequent`; the merge's `start` and
+`apply`; their result and payload types; and that module's compiler-resolved import closure.
 
 Each case prints one result and the run exits nonzero when any case does not hold. The inputs are
 inline values; no fixture, clock, network, or external service is involved.
@@ -547,6 +552,573 @@ private unsafe def checkSseImportClosure : IO (Except String Unit) := do
   else
     return .error (String.intercalate "; " failures.toList)
 
+/-! ## I1–I15 — the incremental merge -/
+
+/-- The public merge error at its short name. -/
+private abbrev MergeError := GraphQL.Incremental.MergeError
+
+/-- The public initial payload at its short name. -/
+private abbrev Initial := GraphQL.Incremental.Initial
+
+/-- One public incremental entry at its short name. -/
+private abbrev Entry := GraphQL.Incremental.Incremental
+
+/-- The public subsequent payload at its short name. -/
+private abbrev Subsequent := GraphQL.Incremental.Subsequent
+
+/-- The public merge state at its short name. -/
+private abbrev MergeState := GraphQL.Incremental.MergeState
+
+/-- Parse one inline JSON value. -/
+private def parseJsonText (text : String) : Except String Json :=
+  match Json.parse text with
+  | .error message => .error s!"the inline JSON does not parse: {message}"
+  | .ok json => .ok json
+
+/-- Render a decoded data state for a diagnostic. -/
+private def describeData : GraphQL.Response.Data Json → String
+  | .absent => "absent"
+  | .null => "null"
+  | .value value => s!"value({value.compress})"
+
+/-- Render an error array for a diagnostic. -/
+private def describeErrors (errors : Array GraphQL.Response.Error) : String := reprStr errors
+
+/-- Render an optional JSON member for a diagnostic. -/
+private def describeOptionJson : Option Json → String
+  | none => "none"
+  | some value => s!"some({value.compress})"
+
+/-- Render one incremental entry for a diagnostic. -/
+private def describeEntry (entry : Entry) : String :=
+  match entry with
+  | .defer label path data errors extensions =>
+    "defer(label := " ++ reprStr label ++ ", path := " ++ reprStr path
+      ++ ", data := " ++ describeOptionJson data
+      ++ ", errors := " ++ describeErrors errors
+      ++ ", extensions := " ++ describeOptionJson extensions ++ ")"
+  | .stream label path items errors extensions =>
+    let renderedItems := items.toList.map fun item => item.compress
+    "stream(label := " ++ reprStr label ++ ", path := " ++ reprStr path
+      ++ ", items := [" ++ String.intercalate ", " renderedItems
+      ++ "], errors := " ++ describeErrors errors
+      ++ ", extensions := " ++ describeOptionJson extensions ++ ")"
+
+/-- Render a decoded initial payload for a diagnostic. -/
+private def describeInitial (initial : Initial) : String :=
+  "{ data := " ++ describeData initial.data
+    ++ ", errors := " ++ describeErrors initial.errors
+    ++ ", extensions := " ++ describeOptionJson initial.extensions
+    ++ ", hasNext := " ++ toString initial.hasNext ++ " }"
+
+/-- Render a decoded subsequent payload for a diagnostic. -/
+private def describeSubsequent (subsequent : Subsequent) : String :=
+  "{ incremental := [" ++ String.intercalate ", "
+      (subsequent.incremental.toList.map describeEntry)
+    ++ "], errors := " ++ describeErrors subsequent.errors
+    ++ ", extensions := " ++ describeOptionJson subsequent.extensions
+    ++ ", hasNext := " ++ toString subsequent.hasNext ++ " }"
+
+/-- Render a merge state for a diagnostic. -/
+private def describeState (state : MergeState) : String :=
+  "{ data := " ++ describeData state.data
+    ++ ", errors := " ++ describeErrors state.errors
+    ++ ", extensions := " ++ describeOptionJson state.extensions
+    ++ ", hasNext := " ++ toString state.hasNext ++ " }"
+
+/-- Render an initial decode result for a diagnostic. -/
+private def describeInitialOutcome (result : Except MergeError Initial) : String :=
+  match result with
+  | .ok initial => "ok (" ++ describeInitial initial ++ ")"
+  | .error error => "error " ++ reprStr error
+
+/-- Render a subsequent decode result for a diagnostic. -/
+private def describeSubsequentOutcome (result : Except MergeError Subsequent) : String :=
+  match result with
+  | .ok subsequent => "ok (" ++ describeSubsequent subsequent ++ ")"
+  | .error error => "error " ++ reprStr error
+
+/-- Render a merge result for a diagnostic. -/
+private def describeMergeOutcome (result : Except MergeError MergeState) : String :=
+  match result with
+  | .ok state => "ok (" ++ describeState state ++ ")"
+  | .error error => "error " ++ reprStr error
+
+/-- Compare two initial decode results, since `Except` carries no `BEq` instance. -/
+private def initialEqual (left right : Except MergeError Initial) : Bool :=
+  match left, right with
+  | .ok left, .ok right => left == right
+  | .error left, .error right => left == right
+  | _, _ => false
+
+/-- Compare two subsequent decode results, since `Except` carries no `BEq` instance. -/
+private def subsequentEqual (left right : Except MergeError Subsequent) : Bool :=
+  match left, right with
+  | .ok left, .ok right => left == right
+  | .error left, .error right => left == right
+  | _, _ => false
+
+/-- Compare two merge results, since `Except` carries no `BEq` instance. -/
+private def mergeEqual (left right : Except MergeError MergeState) : Bool :=
+  match left, right with
+  | .ok left, .ok right => left == right
+  | .error left, .error right => left == right
+  | _, _ => false
+
+/-- Decode an initial payload and a subsequent payload for a merge case. -/
+private def decodeMergeInputs (initialJson subsequentJson : Json) :
+    Except String (Initial × Subsequent) := do
+  let initial ←
+    match GraphQL.Incremental.decodeInitial initialJson with
+    | .error error => throw s!"the initial payload was refused with {repr error}"
+    | .ok initial => pure initial
+  let subsequent ←
+    match GraphQL.Incremental.decodeSubsequent subsequentJson with
+    | .error error => throw s!"the subsequent payload was refused with {repr error}"
+    | .ok subsequent => pure subsequent
+  pure (initial, subsequent)
+
+/-- I1 — DecodeInitialPayload. Actor: a Lean package consumer parsing an initial payload.
+Boundary: `decodeInitial`. Outcome: the decoded `data`, errors, extensions, and `hasNext` equal
+the fields the inline JSON carries. -/
+private def checkDecodeInitialPayload : Except String Unit := do
+  let json ← parseJsonText <| String.intercalate ""
+    [ "{\"data\":{\"hero\":{\"name\":\"Aria\"}},"
+    , "\"errors\":[{\"message\":\"boom\",\"path\":[\"hero\",\"name\"],"
+    , "\"locations\":[{\"line\":2,\"column\":5}]}],"
+    , "\"extensions\":{\"trace\":\"t1\"},\"hasNext\":true}" ]
+  let expected : Initial :=
+    { data := .value (Json.mkObj [("hero", Json.mkObj [("name", Json.str "Aria")])])
+      errors :=
+        #[ { message := "boom"
+             path := #[.field "hero", .field "name"]
+             locations := #[{ line := 2, column := 5 }] } ]
+      extensions := some (Json.mkObj [("trace", Json.str "t1")])
+      hasNext := true }
+  let actual := GraphQL.Incremental.decodeInitial json
+  if initialEqual actual (.ok expected) then pure ()
+  else
+    throw s!"decodeInitial returned {describeInitialOutcome actual}, expected \
+      ok ({describeInitial expected})"
+
+/-- I2 — DecodeSubsequentPayload. Actor: a Lean package consumer parsing a subsequent payload.
+Boundary: `decodeSubsequent`. Outcome: the ordered defer and stream entries, the top-level
+errors, the extensions, and `hasNext` equal the typed structures the inline JSON carries. -/
+private def checkDecodeSubsequentPayload : Except String Unit := do
+  let json ← parseJsonText <| String.intercalate ""
+    [ "{\"incremental\":["
+    , "{\"label\":\"d1\",\"path\":[\"hero\"],\"data\":{\"name\":\"Aria\"},"
+    , "\"errors\":[{\"message\":\"partial\"}],\"extensions\":{\"x\":1}},"
+    , "{\"label\":\"s1\",\"path\":[\"hero\",\"friends\"],"
+    , "\"items\":[{\"name\":\"Bo\"},{\"name\":\"Cy\"}]}"
+    , "],"
+    , "\"errors\":[{\"message\":\"top\",\"path\":[\"items\",2]}],"
+    , "\"extensions\":{\"trace\":\"t2\"},\"hasNext\":true}" ]
+  let expected : Subsequent :=
+    { incremental :=
+        #[ .defer (some "d1") #[.field "hero"]
+              (some (Json.mkObj [("name", Json.str "Aria")]))
+              #[{ message := "partial" }]
+              (some (Json.mkObj [("x", Json.num 1)]))
+         , .stream (some "s1") #[.field "hero", .field "friends"]
+              #[ Json.mkObj [("name", Json.str "Bo")]
+               , Json.mkObj [("name", Json.str "Cy")] ]
+              #[] none ]
+      errors := #[{ message := "top", path := #[.field "items", .index 2] }]
+      extensions := some (Json.mkObj [("trace", Json.str "t2")])
+      hasNext := true }
+  let actual := GraphQL.Incremental.decodeSubsequent json
+  if subsequentEqual actual (.ok expected) then pure ()
+  else
+    throw s!"decodeSubsequent returned {describeSubsequentOutcome actual}, expected \
+      ok ({describeSubsequent expected})"
+
+/-- I3 — MissingHasNextDefaultsFalse. Actor: a Lean package consumer parsing payloads that omit
+`hasNext`. Boundary: `decodeInitial` and `decodeSubsequent`. Outcome: both decoded payloads
+carry `hasNext = false`. -/
+private def checkMissingHasNextDefaultsFalse : Except String Unit := do
+  let initialJson ← parseJsonText "{\"data\":{}}"
+  let subsequentJson ← parseJsonText "{\"incremental\":[]}"
+  match GraphQL.Incremental.decodeInitial initialJson with
+  | .error error => throw s!"decodeInitial was refused with {repr error}"
+  | .ok initial =>
+    match GraphQL.Incremental.decodeSubsequent subsequentJson with
+    | .error error => throw s!"decodeSubsequent was refused with {repr error}"
+    | .ok subsequent =>
+      if initial.hasNext == false && subsequent.hasNext == false then pure ()
+      else
+        throw s!"decodeInitial.hasNext = {initial.hasNext} and decodeSubsequent.hasNext = \
+          {subsequent.hasNext}, expected false and false"
+
+/-- I4 — OrderedDeferAndStreamMerge. Actor: a Lean package consumer applying a defer that adds a
+nested collection, a stream that appends to it, and a defer that updates one appended item.
+Boundary: `start` then `apply`. Outcome: the exact accumulated document preserves the initial
+`user.id` and `user.name`, adds the deferred `friends` array, appends the streamed item in
+order, and merges the later defer into the appended item, retaining its `id` while updating
+`name` and adding `age`; the returned state reports `hasNext = false`. -/
+private def checkOrderedDeferAndStreamMerge : Except String Unit := do
+  let initialJson ← parseJsonText
+    "{\"data\":{\"user\":{\"id\":\"u1\",\"name\":\"Aria\"}},\"hasNext\":true}"
+  let subsequentJson ← parseJsonText <| String.intercalate ""
+    [ "{\"incremental\":["
+    , "{\"path\":[\"user\"],\"data\":{\"friends\":[{\"id\":1,\"name\":\"Bo\"}]}},"
+    , "{\"path\":[\"user\",\"friends\"],\"items\":[{\"id\":2,\"name\":\"Cy\"}]},"
+    , "{\"path\":[\"user\",\"friends\",1],\"data\":{\"name\":\"Cyrus\",\"age\":8}}"
+    , "],\"hasNext\":false}" ]
+  let (initial, subsequent) ← decodeMergeInputs initialJson subsequentJson
+  match GraphQL.Incremental.apply (GraphQL.Incremental.start initial) subsequent with
+  | .error error => throw s!"the merge was refused with {repr error}"
+  | .ok state =>
+    let expected : Json :=
+      Json.mkObj
+        [ ("user",
+            Json.mkObj
+              [ ("id", Json.str "u1")
+              , ("name", Json.str "Aria")
+              , ("friends", Json.arr
+                  #[ Json.mkObj [("id", Json.num 1), ("name", Json.str "Bo")]
+                   , Json.mkObj
+                       [ ("id", Json.num 2)
+                       , ("name", Json.str "Cyrus")
+                       , ("age", Json.num 8) ] ]) ]) ]
+    combineAssertions
+      [ if state.data == .value expected then .ok ()
+        else
+          .error s!"the merged document was {describeData state.data}, expected \
+            value({expected.compress})"
+      , if state.hasNext then
+          .error "the returned state reported hasNext = true, expected false"
+        else .ok () ]
+
+/-- I5 — EmptyPathMergesObjectRoot. Actor: a Lean package consumer applying a defer whose path
+is empty and whose data is an object. Boundary: `apply`. Outcome: the exact resulting document
+contains both the prior root's member and the supplied one. -/
+private def checkEmptyPathMergesObjectRoot : Except String Unit := do
+  let initialJson ← parseJsonText "{\"data\":{\"a\":1},\"hasNext\":true}"
+  let subsequentJson ← parseJsonText
+    "{\"incremental\":[{\"path\":[],\"data\":{\"b\":2}}],\"hasNext\":false}"
+  let (initial, subsequent) ← decodeMergeInputs initialJson subsequentJson
+  match GraphQL.Incremental.apply (GraphQL.Incremental.start initial) subsequent with
+  | .error error => throw s!"the merge was refused with {repr error}"
+  | .ok state =>
+    let expected : Json := Json.mkObj [("a", Json.num 1), ("b", Json.num 2)]
+    if state.data == .value expected then pure ()
+    else
+      throw s!"the merged document was {describeData state.data}, expected \
+        value({expected.compress})"
+
+/-- I6 — ErrorPathsAndArrivalOrder. Actor: a Lean package consumer merging an initial error and
+a subsequent payload whose top-level and entry errors carry paths. Boundary: `apply`. Outcome:
+the accumulated errors equal the arrival order, with the decoded `["items", 2]` path bound as
+`#[.field "items", .index 2]`. -/
+private def checkErrorPathsAndArrivalOrder : Except String Unit := do
+  let initialJson ← parseJsonText <| String.intercalate ""
+    [ "{\"data\":{\"hero\":{\"name\":\"Aria\"}},"
+    , "\"errors\":[{\"message\":\"initial\"}],\"hasNext\":true}" ]
+  let subsequentJson ← parseJsonText <| String.intercalate ""
+    [ "{\"incremental\":[{\"path\":[\"hero\"],"
+    , "\"errors\":[{\"message\":\"entry-one\",\"path\":[\"hero\",\"name\"]}]}],"
+    , "\"errors\":[{\"message\":\"top\",\"path\":[\"items\",2]}],\"hasNext\":false}" ]
+  let (initial, subsequent) ← decodeMergeInputs initialJson subsequentJson
+  match GraphQL.Incremental.apply (GraphQL.Incremental.start initial) subsequent with
+  | .error error => throw s!"the merge was refused with {repr error}"
+  | .ok state =>
+    let expected : Array GraphQL.Response.Error :=
+      #[ { message := "initial" }
+       , { message := "top", path := #[.field "items", .index 2] }
+       , { message := "entry-one", path := #[.field "hero", .field "name"] } ]
+    let expectedBoundPath : GraphQL.Response.Path := #[.field "items", .index 2]
+    let decodedTopPath : GraphQL.Response.Path :=
+      match subsequent.errors[0]? with
+      | some error => error.path
+      | none => #[]
+    combineAssertions
+      [ if state.errors == expected then .ok ()
+        else
+          .error s!"the accumulated errors were {repr state.errors}, expected \
+            {repr expected}"
+      , if decodedTopPath == expectedBoundPath then .ok ()
+        else
+          .error s!"the decoded top-level path was {repr decodedTopPath}, expected \
+            {repr expectedBoundPath}" ]
+
+/-- I7 — ApplyAfterCompletion. Actor: a Lean package consumer applying a subsequent payload to a
+state that reported `hasNext = false`. Boundary: `apply`. Outcome: the result is exactly
+`.error .afterCompletion`. -/
+private def checkApplyAfterCompletion : Except String Unit := do
+  let initialJson ← parseJsonText "{\"data\":{},\"hasNext\":false}"
+  let subsequentJson ← parseJsonText
+    "{\"incremental\":[{\"path\":[\"items\"],\"items\":[1]}],\"hasNext\":false}"
+  let (initial, subsequent) ← decodeMergeInputs initialJson subsequentJson
+  let actual := GraphQL.Incremental.apply (GraphQL.Incremental.start initial) subsequent
+  if mergeEqual actual (.error .afterCompletion) then pure ()
+  else
+    throw s!"apply returned {describeMergeOutcome actual}, expected error (afterCompletion)"
+
+/-- I8 — MissingPath. Actor: a Lean package consumer applying a defer whose traversal path names
+a missing member. Boundary: `apply`. Outcome: the result is exactly `.error .noSuchPath`. -/
+private def checkMissingPath : Except String Unit := do
+  let initialJson ← parseJsonText "{\"data\":{\"hero\":{\"name\":\"Aria\"}},\"hasNext\":true}"
+  let subsequentJson ← parseJsonText
+    "{\"incremental\":[{\"path\":[\"villain\",\"name\"],\"data\":\"Nobody\"}],\
+      \"hasNext\":false}"
+  let (initial, subsequent) ← decodeMergeInputs initialJson subsequentJson
+  let actual := GraphQL.Incremental.apply (GraphQL.Incremental.start initial) subsequent
+  if mergeEqual actual (.error .noSuchPath) then pure ()
+  else
+    throw s!"apply returned {describeMergeOutcome actual}, expected error (noSuchPath)"
+
+/-- I9 — StreamTargetNotArray. Actor: a Lean package consumer applying a stream entry whose path
+resolves to a non-array value. Boundary: `apply`. Outcome: the result is exactly
+`.error .notAnArray`. -/
+private def checkStreamTargetNotArray : Except String Unit := do
+  let initialJson ← parseJsonText "{\"data\":{\"hero\":{\"name\":\"Aria\"}},\"hasNext\":true}"
+  let subsequentJson ← parseJsonText
+    "{\"incremental\":[{\"path\":[\"hero\"],\"items\":[1]}],\"hasNext\":false}"
+  let (initial, subsequent) ← decodeMergeInputs initialJson subsequentJson
+  let actual := GraphQL.Incremental.apply (GraphQL.Incremental.start initial) subsequent
+  if mergeEqual actual (.error .notAnArray) then pure ()
+  else
+    throw s!"apply returned {describeMergeOutcome actual}, expected error (notAnArray)"
+
+/-- I10 — WrongFinalContainer. Actor: a Lean package consumer applying a defer whose final field
+segment is reached at a non-object container. Boundary: `apply`. Outcome: the result is exactly
+`.error .cannotSet`. -/
+private def checkWrongFinalContainer : Except String Unit := do
+  let initialJson ← parseJsonText "{\"data\":{\"hero\":\"Aria\"},\"hasNext\":true}"
+  let subsequentJson ← parseJsonText
+    "{\"incremental\":[{\"path\":[\"hero\",\"name\"],\"data\":\"Aria\"}],\"hasNext\":false}"
+  let (initial, subsequent) ← decodeMergeInputs initialJson subsequentJson
+  let actual := GraphQL.Incremental.apply (GraphQL.Incremental.start initial) subsequent
+  if mergeEqual actual (.error .cannotSet) then pure ()
+  else
+    throw s!"apply returned {describeMergeOutcome actual}, expected error (cannotSet)"
+
+/-- I11 — MalformedPath. Actor: a Lean package consumer decoding an entry whose path holds an
+invalid segment. Boundary: `decodeSubsequent`. Outcome: the result is
+`.error (.malformedPayload _)`. -/
+private def checkMalformedPath : Except String Unit := do
+  let json ← parseJsonText
+    "{\"incremental\":[{\"path\":[\"items\",true],\"data\":[]}]}"
+  match GraphQL.Incremental.decodeSubsequent json with
+  | .error (.malformedPayload _) => pure ()
+  | other =>
+    .error s!"decodeSubsequent returned {describeSubsequentOutcome other}, expected \
+      error (malformedPayload _)"
+
+/-- I12 — MalformedHasNext. Actor: a Lean package consumer decoding a payload whose `hasNext`
+is not a boolean. Boundary: `decodeInitial`. Outcome: the result is
+`.error (.malformedPayload _)`. -/
+private def checkMalformedHasNext : Except String Unit := do
+  let json ← parseJsonText "{\"data\":{},\"hasNext\":\"yes\"}"
+  match GraphQL.Incremental.decodeInitial json with
+  | .error (.malformedPayload _) => pure ()
+  | other =>
+    .error s!"decodeInitial returned {describeInitialOutcome other}, expected \
+      error (malformedPayload _)"
+
+/-- I13 — DataAndItemsTogether. Actor: a Lean package consumer decoding an entry carrying both
+`data` and `items`. Boundary: `decodeSubsequent`. Outcome: the result is
+`.error (.malformedPayload _)`. -/
+private def checkDataAndItemsTogether : Except String Unit := do
+  let json ← parseJsonText
+    "{\"incremental\":[{\"path\":[\"items\"],\"data\":{},\"items\":[]}]}"
+  match GraphQL.Incremental.decodeSubsequent json with
+  | .error (.malformedPayload _) => pure ()
+  | other =>
+    .error s!"decodeSubsequent returned {describeSubsequentOutcome other}, expected \
+      error (malformedPayload _)"
+
+/-- I14 — RefusedMergeHasNoPartialResult. Actor: a Lean package consumer applying a payload whose
+first entry would update the document and whose later entry addresses a missing path. Boundary:
+`apply`. Outcome: the result is exactly `.error .noSuchPath`, not an accepted state, so no
+partially merged document is returned. -/
+private def checkRefusedMergeHasNoPartialResult : Except String Unit := do
+  let initialJson ← parseJsonText "{\"data\":{\"hero\":{}},\"hasNext\":true}"
+  let subsequentJson ← parseJsonText <| String.intercalate ""
+    [ "{\"incremental\":["
+    , "{\"path\":[\"hero\"],\"data\":{\"name\":\"Aria\"}},"
+    , "{\"path\":[\"villain\",\"name\"],\"data\":\"Nobody\"}"
+    , "],\"hasNext\":false}" ]
+  let (initial, subsequent) ← decodeMergeInputs initialJson subsequentJson
+  let state := GraphQL.Incremental.start initial
+  let actual := GraphQL.Incremental.apply state subsequent
+  match actual with
+  | .error .noSuchPath => pure ()
+  | other =>
+    .error s!"apply returned {describeMergeOutcome other}, expected \
+      error (noSuchPath) with no merged state"
+
+/-- I16 — EmptyPathNullReplacesRoot. Actor: a Lean package consumer applying a defer whose path
+is empty and whose data is null. Boundary: `apply`. Outcome: the final document is exactly
+`Data.null`, replacing the prior root. -/
+private def checkEmptyPathNullReplacesRoot : Except String Unit := do
+  let initialJson ← parseJsonText "{\"data\":{\"a\":1},\"hasNext\":true}"
+  let subsequentJson ← parseJsonText
+    "{\"incremental\":[{\"path\":[],\"data\":null}],\"hasNext\":false}"
+  let (initial, subsequent) ← decodeMergeInputs initialJson subsequentJson
+  match GraphQL.Incremental.apply (GraphQL.Incremental.start initial) subsequent with
+  | .error error => throw s!"the merge was refused with {repr error}"
+  | .ok state =>
+    if state.data == .null then pure ()
+    else throw s!"the merged document was {describeData state.data}, expected null"
+
+/-- I17 — NestedObjectDeferMergesRecursively. Actor: a Lean package consumer applying object
+defer data to an existing nested object. Boundary: `apply`. Outcome: the exact final document
+preserves the omitted sibling keys at each level, updates the supplied nested key, and adds the
+previously absent field. -/
+private def checkNestedObjectDeferMergesRecursively : Except String Unit := do
+  let initialJson ← parseJsonText
+    "{\"data\":{\"profile\":{\"id\":\"p1\",\"settings\":{\"theme\":\"light\",\
+      \"locale\":\"en\"}}},\"hasNext\":true}"
+  let subsequentJson ← parseJsonText
+    "{\"incremental\":[{\"path\":[\"profile\"],\"data\":{\"settings\":{\"theme\":\"dark\"},\
+      \"nickname\":\"Nia\"}}],\"hasNext\":false}"
+  let (initial, subsequent) ← decodeMergeInputs initialJson subsequentJson
+  match GraphQL.Incremental.apply (GraphQL.Incremental.start initial) subsequent with
+  | .error error => throw s!"the merge was refused with {repr error}"
+  | .ok state =>
+    let expected : Json :=
+      Json.mkObj
+        [ ("profile",
+            Json.mkObj
+              [ ("id", Json.str "p1")
+              , ("settings",
+                  Json.mkObj [("theme", Json.str "dark"), ("locale", Json.str "en")])
+              , ("nickname", Json.str "Nia") ]) ]
+    if state.data == .value expected then pure ()
+    else
+      throw s!"the merged document was {describeData state.data}, expected \
+        value({expected.compress})"
+
+/-- I18 — ArrayDeferReplacesArray. Actor: a Lean package consumer applying array defer data at an
+existing field. Boundary: `apply`. Outcome: the exact final document carries the supplied array,
+replacing the prior array rather than concatenating with it. -/
+private def checkArrayDeferReplacesArray : Except String Unit := do
+  let initialJson ← parseJsonText "{\"data\":{\"tags\":[\"old\"]},\"hasNext\":true}"
+  let subsequentJson ← parseJsonText
+    "{\"incremental\":[{\"path\":[\"tags\"],\"data\":[\"new\"]}],\"hasNext\":false}"
+  let (initial, subsequent) ← decodeMergeInputs initialJson subsequentJson
+  match GraphQL.Incremental.apply (GraphQL.Incremental.start initial) subsequent with
+  | .error error => throw s!"the merge was refused with {repr error}"
+  | .ok state =>
+    let expected : Json := Json.mkObj [("tags", Json.arr #[Json.str "new"])]
+    if state.data == .value expected then pure ()
+    else
+      throw s!"the merged document was {describeData state.data}, expected \
+        value({expected.compress})"
+
+/-- I19 — ScalarDeferReplacesValue. Actor: a Lean package consumer applying scalar defer data to
+an existing object-valued field. Boundary: `apply`. Outcome: the exact final document carries
+the supplied scalar at that field. -/
+private def checkScalarDeferReplacesValue : Except String Unit := do
+  let initialJson ← parseJsonText "{\"data\":{\"score\":{\"value\":1}},\"hasNext\":true}"
+  let subsequentJson ← parseJsonText
+    "{\"incremental\":[{\"path\":[\"score\"],\"data\":7}],\"hasNext\":false}"
+  let (initial, subsequent) ← decodeMergeInputs initialJson subsequentJson
+  match GraphQL.Incremental.apply (GraphQL.Incremental.start initial) subsequent with
+  | .error error => throw s!"the merge was refused with {repr error}"
+  | .ok state =>
+    let expected : Json := Json.mkObj [("score", Json.num 7)]
+    if state.data == .value expected then pure ()
+    else
+      throw s!"the merged document was {describeData state.data}, expected \
+        value({expected.compress})"
+
+/-- I20 — NullDeferSetsNull. Actor: a Lean package consumer applying null defer data at a
+nonempty path. Boundary: `apply`. Outcome: the exact final document carries null at that path. -/
+private def checkNullDeferSetsNull : Except String Unit := do
+  let initialJson ← parseJsonText
+    "{\"data\":{\"user\":{\"nickname\":\"Nia\"}},\"hasNext\":true}"
+  let subsequentJson ← parseJsonText
+    "{\"incremental\":[{\"path\":[\"user\",\"nickname\"],\"data\":null}],\"hasNext\":false}"
+  let (initial, subsequent) ← decodeMergeInputs initialJson subsequentJson
+  match GraphQL.Incremental.apply (GraphQL.Incremental.start initial) subsequent with
+  | .error error => throw s!"the merge was refused with {repr error}"
+  | .ok state =>
+    let expected : Json := Json.mkObj [("user", Json.mkObj [("nickname", Json.null)])]
+    if state.data == .value expected then pure ()
+    else
+      throw s!"the merged document was {describeData state.data}, expected \
+        value({expected.compress})"
+
+/-- The entry decoder at its exact public type. -/
+private def publicDecodeIncremental :
+    Json → Except GraphQL.Incremental.MergeError GraphQL.Incremental.Incremental :=
+  GraphQL.Incremental.decodeIncremental
+
+/-- The initial decoder at its exact public type. -/
+private def publicDecodeInitial :
+    Json → Except GraphQL.Incremental.MergeError GraphQL.Incremental.Initial :=
+  GraphQL.Incremental.decodeInitial
+
+/-- The subsequent decoder at its exact public type. -/
+private def publicDecodeSubsequent :
+    Json → Except GraphQL.Incremental.MergeError GraphQL.Incremental.Subsequent :=
+  GraphQL.Incremental.decodeSubsequent
+
+/-- The merge start at its exact public type. -/
+private def publicIncrementalStart :
+    GraphQL.Incremental.Initial → GraphQL.Incremental.MergeState :=
+  GraphQL.Incremental.start
+
+/-- The merge step at its exact public type. -/
+private def publicIncrementalApply :
+    GraphQL.Incremental.MergeState → GraphQL.Incremental.Subsequent →
+      Except GraphQL.Incremental.MergeError GraphQL.Incremental.MergeState :=
+  GraphQL.Incremental.apply
+
+/-- The public incremental signature bindings. -/
+private def checkIncrementalPublicSignatures : Except String Unit := do
+  let _decodeIncremental := publicDecodeIncremental
+  let _decodeInitial := publicDecodeInitial
+  let _decodeSubsequent := publicDecodeSubsequent
+  let _start := publicIncrementalStart
+  let _apply := publicIncrementalApply
+  pure ()
+
+/-- Actor: a Lean package consumer loading `GraphQL.Incremental`. Boundary: the module's
+compiler-resolved import closure. Outcome: the closure contains `GraphQL.Response`, excludes
+`Http.Sse`, and contains no session, engine, or transport adapter module. -/
+private unsafe def checkIncrementalImportClosure : IO (Except String Unit) := do
+  let forbiddenControl : Array Lean.Name := #[`Http.Session, `Http.Engine]
+  if !forbiddenControl.all forbiddenModule then
+    return .error "the detector does not flag every forbidden control name"
+  let closure ← loadClosure `GraphQL.Incremental
+  let mut failures : Array String := #[]
+  if !closure.contains `GraphQL.Response then
+    failures := failures.push
+      "GraphQL.Incremental's closure does not contain GraphQL.Response"
+  if closure.contains `Http.Sse then
+    failures := failures.push
+      "GraphQL.Incremental's closure contains Http.Sse; the incremental merge must not import \
+        the SSE transport module"
+  let offending := closure.filter forbiddenModule
+  if !offending.isEmpty then
+    failures := failures.push
+      s!"GraphQL.Incremental's closure contains forbidden modules: \
+        {String.intercalate ", " (offending.toList.map fun name => name.toString)}"
+  if failures.isEmpty then
+    return .ok ()
+  else
+    return .error (String.intercalate "; " failures.toList)
+
+/-- I15 — IncrementalPublicSignaturesAndImportClosure. Actor: a Lean package consumer importing
+`GraphQL.Incremental`. Boundary: the decoders and merge bind at their exact public types, and
+the module's compiler-resolved import closure excludes `Http.Sse`, the session and engine
+modules, and the transport adapter modules. Outcome: both structural conditions hold. -/
+private unsafe def checkIncrementalPublicSignaturesAndImportClosure :
+    IO (Except String Unit) := do
+  let signatures := checkIncrementalPublicSignatures
+  let closure ← checkIncrementalImportClosure
+  let combined : Except String Unit :=
+    match signatures, closure with
+    | .ok (), .ok () => .ok ()
+    | .error message, .ok () => .error message
+    | .ok (), .error message => .error message
+    | .error left, .error right => .error s!"{left}; {right}"
+  return combined
+
 /-! ## Entry point -/
 
 private def report (label : String) (result : Except String Unit) : IO Bool := do
@@ -577,6 +1149,26 @@ unsafe def main : IO Unit := do
   let postMappingResult := checkSsePostRequestMapping
   let publicSignaturesResult := checkSsePublicSignatures
   let closureResult ← checkSseImportClosure
+  let decodeInitialResult := checkDecodeInitialPayload
+  let decodeSubsequentResult := checkDecodeSubsequentPayload
+  let missingHasNextResult := checkMissingHasNextDefaultsFalse
+  let orderedMergeResult := checkOrderedDeferAndStreamMerge
+  let emptyPathResult := checkEmptyPathMergesObjectRoot
+  let errorOrderResult := checkErrorPathsAndArrivalOrder
+  let afterCompletionResult := checkApplyAfterCompletion
+  let missingPathResult := checkMissingPath
+  let notAnArrayResult := checkStreamTargetNotArray
+  let cannotSetResult := checkWrongFinalContainer
+  let malformedPathResult := checkMalformedPath
+  let malformedHasNextResult := checkMalformedHasNext
+  let dataAndItemsResult := checkDataAndItemsTogether
+  let refusedMergeResult := checkRefusedMergeHasNoPartialResult
+  let emptyPathNullResult := checkEmptyPathNullReplacesRoot
+  let nestedMergeResult := checkNestedObjectDeferMergesRecursively
+  let arrayReplacementResult := checkArrayDeferReplacesArray
+  let scalarReplacementResult := checkScalarDeferReplacesValue
+  let nullValueResult := checkNullDeferSetsNull
+  let incrementalClosureResult ← checkIncrementalPublicSignaturesAndImportClosure
   let lineEndingsOk ← report "LineEndingsAndSplitCRLF" lineEndingsResult
   let bomCommentsOk ← report "BomCommentsStateAndMultilineData" bomCommentsResult
   let blankLineOk ← report "BlankLineWithoutDataDoesNotDispatch" blankLineResult
@@ -595,11 +1187,37 @@ unsafe def main : IO Unit := do
   let postMappingOk ← report "SsePostRequestMapping" postMappingResult
   let publicSignaturesOk ← report "SsePublicSignatures" publicSignaturesResult
   let closureOk ← report "SseImportClosure" closureResult
+  let decodeInitialOk ← report "DecodeInitialPayload" decodeInitialResult
+  let decodeSubsequentOk ← report "DecodeSubsequentPayload" decodeSubsequentResult
+  let missingHasNextOk ← report "MissingHasNextDefaultsFalse" missingHasNextResult
+  let orderedMergeOk ← report "OrderedDeferAndStreamMerge" orderedMergeResult
+  let emptyPathOk ← report "EmptyPathMergesObjectRoot" emptyPathResult
+  let errorOrderOk ← report "ErrorPathsAndArrivalOrder" errorOrderResult
+  let afterCompletionOk ← report "ApplyAfterCompletion" afterCompletionResult
+  let missingPathOk ← report "MissingPath" missingPathResult
+  let notAnArrayOk ← report "StreamTargetNotArray" notAnArrayResult
+  let cannotSetOk ← report "WrongFinalContainer" cannotSetResult
+  let malformedPathOk ← report "MalformedPath" malformedPathResult
+  let malformedHasNextOk ← report "MalformedHasNext" malformedHasNextResult
+  let dataAndItemsOk ← report "DataAndItemsTogether" dataAndItemsResult
+  let refusedMergeOk ← report "RefusedMergeHasNoPartialResult" refusedMergeResult
+  let emptyPathNullOk ← report "EmptyPathNullReplacesRoot" emptyPathNullResult
+  let nestedMergeOk ← report "NestedObjectDeferMergesRecursively" nestedMergeResult
+  let arrayReplacementOk ← report "ArrayDeferReplacesArray" arrayReplacementResult
+  let scalarReplacementOk ← report "ScalarDeferReplacesValue" scalarReplacementResult
+  let nullValueOk ← report "NullDeferSetsNull" nullValueResult
+  let incrementalClosureOk ←
+    report "IncrementalPublicSignaturesAndImportClosure" incrementalClosureResult
   if lineEndingsOk && bomCommentsOk && blankLineOk && serializeRoundTripOk && nextRoundTripOk
       && completeRoundTripOk && errorRoundTripOk && multilineJsonOk && unsupportedTypeOk
       && nextAfterCompleteOk && completeCarriesDataOk && errorWithoutErrorsOk
       && eventAfterErrorOk && malformedJsonOk && postMappingOk && publicSignaturesOk
-      && closureOk then
+      && closureOk && decodeInitialOk && decodeSubsequentOk && missingHasNextOk
+      && orderedMergeOk && emptyPathOk && errorOrderOk && afterCompletionOk && missingPathOk
+      && notAnArrayOk && cannotSetOk && malformedPathOk && malformedHasNextOk
+      && dataAndItemsOk && refusedMergeOk && emptyPathNullOk && nestedMergeOk
+      && arrayReplacementOk && scalarReplacementOk && nullValueOk
+      && incrementalClosureOk then
     IO.println "all SSE protocol checks passed"
   else
     IO.println "SSE protocol checks failed"
