@@ -3,8 +3,9 @@
 Status: implementation continuing. The language, schema, validation, response, pagination,
 HTTP mapping, code generation, and the pure SSE, incremental, and WebSocket protocol cores are
 landed, together with the `graphql-transport-ws` adapters over the `websocket-std` and
-`websocket-leanin` clients and the SSE/incremental adapter over the LeanIn carrier
-(`transport-leanin`). The verified core has six
+`websocket-leanin` clients, the SSE/incremental adapter over the LeanIn carrier
+(`transport-leanin`), and the LeanIn service-model client (`packages/client-service-leanin`).
+The verified core has six
 landed proofs and more in progress. This note records what the library has to
 contain, what it can borrow, what it must not own, and the order in which the risky parts
 should be proved.

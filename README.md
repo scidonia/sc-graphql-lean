@@ -9,8 +9,9 @@ operation, decodes a response envelope, and maps a request and response over HTT
 adapters and code generation sit above it: `packages/transport-ws-std` and
 `packages/transport-ws-leanin` run the `graphql-transport-ws` protocol core over the
 `websocket-std` and `websocket-leanin` clients respectively, `packages/transport-sse` runs the
-SSE and incremental-delivery core over the LeanIn carrier (`transport-leanin`), and the code
-generator is its own package. A client for a particular service belongs in its own
+SSE and incremental-delivery core over the LeanIn carrier (`transport-leanin`),
+`packages/client-service-leanin` runs the client as a LeanIn service (operations as service
+requests, subscriptions as service handles), and the code generator is its own package. A client for a particular service belongs in its own
 repository.
 
 Status: early. The layer order and the open decisions are in [ROADMAP.md](ROADMAP.md).
