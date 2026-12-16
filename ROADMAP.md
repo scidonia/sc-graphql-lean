@@ -567,13 +567,14 @@ well-understood and small.
 
 Status: the generator covers named query and mutation operations over the built-in scalars,
 enums (open output decode, closed input encode), caller-mapped custom scalars, input objects
-with presence-aware variable encoders, list and nested variable types, aliases, same-type named
-fragments, and a variable-controlled `@include`/`@skip` on a field; it emits the operation's
-types, decoders, variable encoder, and `gqlDocument` text. Six fixtures with their generated
-modules and check files are tracked under `fixtures/codegen/` and `tests/codegen/`. The broader
-design in this section is the intended full-generator direction; remaining in this wave is
-abstract-type support (CG2), the GitHub-schema acceptance (CG3), and the corpus sweep (CG4).
-The generator does not map transports.
+with presence-aware variable encoders, list and nested variable types, aliases, inline and
+compatible named fragments, abstract interface/union selections (with an injected `__typename`
+and a `__typename`-discriminated sum type plus an `other` fallback), and a variable-controlled
+`@include`/`@skip` on a field; it emits the operation's types, decoders, variable encoder, and
+`gqlDocument` text. Seven fixtures with their generated modules and check files are tracked
+under `fixtures/codegen/` and `tests/codegen/`. The broader design in this section is the
+intended full-generator direction; remaining in this wave are the GitHub-schema acceptance
+(CG3) and the corpus sweep (CG4). The generator does not map transports.
 
 Generation is an ordinary Lean program, not a macro. A Lake executable in its own package
 (`codegen`) imports the core's parser, schema model, and validator, reads the pinned SDL
@@ -602,8 +603,9 @@ ordinary types give the same field-level checking with none of that.
 What one operation generates (the example below is target design; the landed generator emits
 `namespace Generated_<Operation>` with `GqlObject_<n>`, `GqlVariables_<Operation>`,
 `GqlDecode_<Operation>`, `GqlEncodeVariables_<Operation>`, and a `gqlDocument : String`
-binding, plus `GqlEnum_<Name>`/`GqlDecodeEnum_<Name>`/`GqlEncodeEnum_<Name>` and
-`GqlInput_<Name>`/`GqlEncodeInput_<Name>` where the operation uses them):
+binding, plus `GqlEnum_<Name>`/`GqlDecodeEnum_<Name>`/`GqlEncodeEnum_<Name>`,
+`GqlInput_<Name>`/`GqlEncodeInput_<Name>`, and the public `GqlAbstract_<id>` sum type (with a
+private `GqlDecodeAbstract_<id>` decoder) where the operation uses them):
 
 ```lean
 namespace GraphQL.Generated.GetOrder
