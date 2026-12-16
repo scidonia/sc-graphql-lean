@@ -10,9 +10,9 @@ should be proved.
 
 Revisions this note was measured against:
 
-- `sc-http-lean` `v0.18.0` (`2039905`), Lean `v4.35.0`. The checkout has newer work on
+- `sc-http-lean` `v0.21.0` (`200560a`), Lean `v4.35.0`. The checkout has newer work on
   `dag/*` and `wi/*` branches, so the release tag is the boundary used here.
-- `transport-leanin` pins LeanIn `v0.12.0` and `sc-tls-lean` `v0.6.0`.
+- `transport-leanin` pins LeanIn `v0.18.0` and `sc-tls-lean` `v0.7.0`.
 - GraphQL specification, September 2026 edition; GraphQL over HTTP, September 2026 edition
   (the first edition of that specification).
 
@@ -534,7 +534,7 @@ These are the constraints the new package must respect, verified in the `v0.13.0
 | `websocket-std` and `websocket-leanin` expose `connect` / `sendText` / `receive?` / `close`, with `Config.subprotocol` and an exact-echo handshake check | The `graphql-transport-ws` adapter is a JSON codec plus a state machine, not new transport work. |
 | JSON is `Lean.Json` (`Json.parse`, `Json.compress`, `ToJson`/`FromJson`) | No new JSON dependency. It is a whole-document parser; incremental or multipart parsing needs a byte-level reader. |
 | `ScCrypto.sha256` and `base64` exist | A persisted-operation hash or an `@defer` multipart boundary helper can reuse them. |
-| Lean `v4.35.0`, `transport-leanin` pins LeanIn `v0.9.1` | The new repo must pin the same toolchain; do not track `main` of a sibling. |
+| Lean `v4.35.0`, `transport-leanin` pins LeanIn `v0.18.0` | The new repo must pin the same toolchain; do not track `main` of a sibling. |
 
 The last row matters because the local checkouts are ahead of their release tags in places. Every
 dependency should be a tag, and the generated code should record which schema snapshot produced
