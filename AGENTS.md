@@ -44,6 +44,10 @@
   `tests/transport/ws-leanin/.lake/build/bin/transport-ws-leanin-check` from the repository
   root or from the package directory; each case compiles the tracked
   `fixtures/transport/ws-leanin/peer.c` with `cc` and starts it on `127.0.0.1`.
+- The dependency pin check is a fifth exception: `tests/integration/DepsCheck.lean` is not part
+  of the `integration-check` executable. Run it from the repository root with
+  `nix develop "path:$PWD" -c lake env lean --run tests/integration/DepsCheck.lean`, because it
+  reads the tracked lakefiles and `lake-manifest.json` files by relative path.
 - A check names the actor, the boundary, and the observable outcome. It exits nonzero on a
   mismatch and prints one result per case.
 - A public route is proved by an executed check over its public entry point. A build or a type
