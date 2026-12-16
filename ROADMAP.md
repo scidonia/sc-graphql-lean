@@ -695,9 +695,10 @@ Then, in order:
 L1–L7 are the library. A protocol-specific client is a separate repository on top of it, not a
 stage here. L8–L9 are optional.
 
-Deferred until there is demand: multiplexed queue policy,
-reconnect and resubscribe, incremental delivery, macros, pagination conventions, and the server
-WebSocket integration. None is needed to settle the core contracts.
+Deferred until there is demand: multiplexed queue policy, active-stream reconnect and
+resubscribe (the SSE adapter offers a caller-triggered fresh open carrying `Last-Event-ID`), the
+`multipart/mixed` reader, macros, pagination conventions, and the server WebSocket integration.
+None is needed to settle the core contracts.
 
 If a server-side subscription path is wanted before the WebSocket server exists, SSE is the
 cheaper first step: it is an `Http.Server.Handler` with a streaming body, not a `101` takeover.
@@ -712,8 +713,13 @@ cheaper first step: it is an `Http.Server.Handler` with a streaming body, not a 
   classification is driven by the response's declared media type. An absent or unsupported
   `Content-Type` is an HTTP failure with no body sniffing, and only a declared
   `application/json` at 200 is decoded.
-- Is the LeanIn driver first-class and the std driver maintained only for the operations it
-  advertises, or are both held at parity? The core does not care; only the adapter does.
+- ~~Is the LeanIn driver first-class and the std driver maintained only for the operations it
+  advertises, or are both held at parity?~~ Resolved: the LeanIn carriers are first-class for
+  every long-running exchange (WebSocket subscriptions, SSE and incremental delivery, the
+  service-model client). The std carrier is kept only for the simple request/response operations
+  it advertises (`packages/transport-ws-std`, the integration check): `Std.Async` has no prompt
+  client-socket close, so an open stream there drains to the exchange deadline and cannot
+  express caller-driven cancellation.
 - Where does a downstream consumer's concurrency governor live? A service-wide budget is not a
   per-client semaphore, so that seam belongs to the consumer, not this package.
 
