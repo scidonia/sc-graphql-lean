@@ -571,10 +571,12 @@ with presence-aware variable encoders, list and nested variable types, aliases, 
 compatible named fragments, abstract interface/union selections (with an injected `__typename`
 and a `__typename`-discriminated sum type plus an `other` fallback), and a variable-controlled
 `@include`/`@skip` on a field; it emits the operation's types, decoders, variable encoder, and
-`gqlDocument` text. Seven fixtures with their generated modules and check files are tracked
-under `fixtures/codegen/` and `tests/codegen/`. The broader design in this section is the
-intended full-generator direction; remaining in this wave are the GitHub-schema acceptance
-(CG3) and the corpus sweep (CG4). The generator does not map transports.
+`gqlDocument` text. Nine fixtures with their generated modules and check files are tracked
+under `fixtures/codegen/` and `tests/codegen/`, including the tracked GitHub schema snapshot
+(`fixtures/codegen/github-schema.graphql`, provenance and the scalar mapping in
+`fixtures/codegen/github-schema.md`) with generated GitHub query and mutation operations. The
+broader design in this section is the intended full-generator direction; remaining in this
+wave is the corpus sweep (CG4). The generator does not map transports.
 
 Generation is an ordinary Lean program, not a macro. A Lake executable in its own package
 (`codegen`) imports the core's parser, schema model, and validator, reads the pinned SDL
