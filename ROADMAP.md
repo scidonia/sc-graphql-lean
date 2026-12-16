@@ -575,8 +575,11 @@ and a `__typename`-discriminated sum type plus an `other` fallback), and a varia
 under `fixtures/codegen/` and `tests/codegen/`, including the tracked GitHub schema snapshot
 (`fixtures/codegen/github-schema.graphql`, provenance and the scalar mapping in
 `fixtures/codegen/github-schema.md`) with generated GitHub query and mutation operations. The
-broader design in this section is the intended full-generator direction; remaining in this
-wave is the corpus sweep (CG4). The generator does not map transports.
+broader design in this section is the intended full-generator direction; the codegen corpus
+sweep (CG4) classifies 278 tracked spec-corpus cases (75 generate and render, 203 refused with
+a recorded stage, category, and diagnostic, and 8 sampled generated modules compile), with the
+remaining unsupported features listed in `tests/codegen-corpus/README.md`. The generator does
+not map transports.
 
 Generation is an ordinary Lean program, not a macro. A Lake executable in its own package
 (`codegen`) imports the core's parser, schema model, and validator, reads the pinned SDL
