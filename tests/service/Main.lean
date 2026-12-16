@@ -73,6 +73,16 @@ The cases:
   non-blocking publication probe observes no publication (the cancelled entry's typed stopped
   handler result is dropped by the shell); and the peer's release reports `END` having observed
   only the upgrade and `connection_init`, with no `subscribe` frame.
+* `C7 exchange to a closed port publishes its typed carrier failure`: the harness binds a control
+  listener on `127.0.0.1`, records its ephemeral port, closes it, re-binds a probe socket to the
+  same port and closes it again — the affirmative control that the port was free immediately before
+  the attempt — then submits an `.exchange` operation to an endpoint on that port. The published
+  value is exactly `Result.transportError` carrying the carrier adapter's connect-class failure,
+  bound by constructor pattern; no HTTP request bytes reach any peer.
+* `C7 subscribe to a closed port publishes its typed adapter failure`: the same bind-close-rebind
+  precondition on a second closed port, then a `.subscribe` request to an endpoint on that port.
+  The published value is exactly `Result.subscriptionError` carrying the WebSocket adapter's typed
+  connect failure, bound by constructor pattern; no protocol frames reach any peer.
 
 The HTTP peer is a deterministic in-process listener bound to `127.0.0.1` on an ephemeral port: the
 listener is bound and listening before the port is returned, so readiness is the bind and no
@@ -635,6 +645,51 @@ private def expectWsClose (peer : WsPeer) (detail : String) (code : Nat) (reason
           s!"{detail}: expected CLOSE {code} {reprStr reason}, got CLOSE {actualCode} \
             {reprStr actualReason}")
   | _ => throw (IO.userError s!"{detail}: the peer reported a non-CLOSE row")
+
+/-! ## Closed-port precondition -/
+
+/-- Bind a control listener on `127.0.0.1`, record its ephemeral port, close it, then re-bind a
+probe socket to the same port and close it again: the affirmative control that the port was free
+immediately before the failing request is driven at it. The default runtime loop is drained after
+the probe close so the closed sockets are released before the service attempts its connect. -/
+private def closedLoopbackPort (detail : String) : IO Nat := do
+  let control ← LeanIn.Runtime.Listener.bind (LeanIn.Runtime.loopback 0)
+  let port ←
+    match ← LeanIn.Runtime.Listener.sockName control with
+    | .v4 address => pure address.port.toNat
+    | .v6 _ =>
+        throw (IO.userError s!"{detail}: the control listener bound a non-IPv4 address")
+  LeanIn.Runtime.Listener.close control
+  let probe ←
+    try
+      LeanIn.Runtime.Listener.bind (LeanIn.Runtime.loopback (UInt16.ofNat port))
+    catch error =>
+      throw (IO.userError s!"{detail}: the probe could not re-bind port {port}: {error}")
+  let probePort ←
+    match ← LeanIn.Runtime.Listener.sockName probe with
+    | .v4 address => pure address.port.toNat
+    | .v6 _ =>
+        throw (IO.userError s!"{detail}: the probe listener bound a non-IPv4 address")
+  unless probePort == port do
+    throw (IO.userError
+      s!"{detail}: the probe listener bound port {probePort} instead of {port}")
+  LeanIn.Runtime.Listener.close probe
+  LeanIn.Runtime.Io.stop
+  pure port
+
+/-- The loopback endpoint at the closed port, bound to the precondition's port before any request
+is driven at it: scheme `http`, host `127.0.0.1`, the recorded port, and path `/graphql`. -/
+private def closedEndpoint (detail : String) (port : Nat) : IO _root_.Http.Url := do
+  let endpoint ←
+    match _root_.Http.Url.parse? s!"http://127.0.0.1:{port}/graphql" with
+    | some url => pure url
+    | none =>
+        throw (IO.userError s!"{detail}: the closed-port endpoint for port {port} did not parse")
+  unless endpoint.scheme == "http" && endpoint.host == "127.0.0.1"
+      && endpoint.port == some port && endpoint.path == "/graphql" do
+    throw (IO.userError
+      s!"{detail}: the driven endpoint {_root_.Http.Url.render endpoint} is not the closed loopback port {port}")
+  pure endpoint
 
 /-- One raw response for the tracked fixture, as `application/graphql-response+json`. -/
 private def fixtureResponse (body : ByteArray) : ByteArray :=
@@ -1336,13 +1391,79 @@ private def subscriptionCancellationCase : IO Unit := do
           expectWsEnd peer
             "C6 cancellation: the peer observed only the upgrade and connection_init before END"
 
+/-- An exchange to a closed loopback port publishes its typed carrier connect failure. The port is
+proven free by the bind-close-rebind control immediately before the request; a successful exchange
+fails the case loudly. -/
+private def exchangeClosedPortCase : IO Unit := do
+  let detail := "C7 exchange"
+  let port ← closedLoopbackPort detail
+  let endpoint ← closedEndpoint detail port
+  let document ← parseOperation detail "query C7Closed { ping }"
+  let operation : ClientServiceLeanin.Operation :=
+    { document := document, operationName := some "C7Closed" }
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush executor
+  let config ← ClientServiceLeanin.Config.live endpoint
+    (readDeadline := some (Std.Time.Millisecond.Offset.ofNat 10000))
+  let publications ← LeanIn.Task.Sync.Channel.new ClientServiceLeanin.Result 8
+  let service ← ClientServiceLeanin.Service.new config
+    (publishTo publications none) reportFault push 4
+  LeanIn.Runtime.run executor do
+    let accepted ← ClientServiceLeanin.Service.accept service operation
+    match accepted with
+    | .accepted _ => pure ()
+    | .full => failTask s!"{detail}: the service refused the exchange request: the dispatch queue is full"
+    | .closed => failTask s!"{detail}: the service refused the exchange request: it is draining"
+    let published ← awaitPublication publications
+    match published with
+    | .transportError error =>
+        match error with
+        | .connectFailed _ => pure ()
+        | other => failTask s!"{detail}: expected the carrier connect-class failure from {_root_.Http.Url.render endpoint}, got {toString other}"
+    | other => failTask s!"{detail}: expected Result.transportError from {_root_.Http.Url.render endpoint}, got {describeResult other}"
+    ClientServiceLeanin.Service.drain service
+
+/-- A subscribe to a closed loopback port publishes its typed WebSocket adapter connect failure. The
+port is proven free by the bind-close-rebind control immediately before the request; no protocol
+frames reach any peer. -/
+private def subscribeClosedPortCase : IO Unit := do
+  let detail := "C7 subscribe"
+  let port ← closedLoopbackPort detail
+  let endpoint ← closedEndpoint detail port
+  let document ← parseOperation detail "subscription C7Closed { serviceTicks { seq } }"
+  let operation : ClientServiceLeanin.Operation :=
+    { document := document, operationName := some "C7Closed" }
+  let request : ClientServiceLeanin.Request :=
+    .subscribe { id := "c7-sub", operation := operation }
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush executor
+  let config ← ClientServiceLeanin.Config.live endpoint
+    (readDeadline := some (Std.Time.Millisecond.Offset.ofNat 10000))
+  let publications ← LeanIn.Task.Sync.Channel.new ClientServiceLeanin.Result 8
+  let service ← ClientServiceLeanin.Service.new config
+    (publishTo publications none) reportFault push 4
+  LeanIn.Runtime.run executor do
+    let accepted ← ClientServiceLeanin.Service.accept service request
+    match accepted with
+    | .accepted _ => pure ()
+    | .full => failTask s!"{detail}: the service refused the subscribe request: the dispatch queue is full"
+    | .closed => failTask s!"{detail}: the service refused the subscribe request: it is draining"
+    let published ← awaitPublication publications
+    match published with
+    | .subscriptionError error =>
+        match error with
+        | .connect (.transport (.connectFailed _)) => pure ()
+        | other => failTask s!"{detail}: expected the WebSocket adapter connect-class failure from {_root_.Http.Url.render endpoint}, got {toString other}"
+    | other => failTask s!"{detail}: expected Result.subscriptionError from {_root_.Http.Url.render endpoint}, got {describeResult other}"
+    ClientServiceLeanin.Service.drain service
+
 def runChecks : IO UInt32 := do
   let fixture := (← IO.FS.readFile "fixtures/service/response.json").toUTF8
   let expected ← expectedClassification fixture
   let queryOk ← runCase "C1 query"
     (exchangeCase "C1 query" "query GetUser { user { id name } }" (some "GetUser") fixture expected)
-  let mutationOk ← runCase "C1 mutation"
-    (exchangeCase "C1 mutation" "mutation UpdateName { updateName(name: \"Ada\") { id } }"
+  let mutationOk ← runCase "C2 mutation"
+    (exchangeCase "C2 mutation" "mutation UpdateName { updateName(name: \"Ada\") { id } }"
       (some "UpdateName") fixture expected)
   let refusalOk ← runCase "C3 selected-subscription refusal"
     (subscriptionRefusalCase fixture expected)
@@ -1354,8 +1475,12 @@ def runChecks : IO UInt32 := do
     subscriptionCase
   let subscriptionCancellationOk ← runCase "C6 service cancellation of a parked subscribe"
     subscriptionCancellationCase
+  let exchangeClosedPortOk ← runCase "C7 exchange to a closed port publishes its typed carrier failure"
+    exchangeClosedPortCase
+  let subscribeClosedPortOk ← runCase "C7 subscribe to a closed port publishes its typed adapter failure"
+    subscribeClosedPortCase
   if queryOk && mutationOk && refusalOk && cancellationOk && drainOk && subscriptionOk
-      && subscriptionCancellationOk then
+      && subscriptionCancellationOk && exchangeClosedPortOk && subscribeClosedPortOk then
     return 0
   else
     return 1
