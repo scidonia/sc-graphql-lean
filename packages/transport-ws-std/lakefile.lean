@@ -26,15 +26,15 @@ package «transport-ws-std» where
 require graphql from "../.."
 
 /-- The shared HTTP package the WebSocket client builds on, pinned by the root package's tag. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git"@"v0.18.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git"@"v0.21.0"
 
 /-- The `Std.Async` HTTP carrier the WebSocket client upgrades. -/
 require «transport-std» from
-  git "https://github.com/scidonia/sc-http-lean.git"@"v0.18.0" / "packages/transport-std"
+  git "https://github.com/scidonia/sc-http-lean.git"@"v0.21.0" / "packages/transport-std"
 
 /-- The RFC 6455 client whose public operations this driver calls. -/
 require «websocket-std» from
-  git "https://github.com/scidonia/sc-http-lean.git"@"v0.18.0" / "packages/websocket-std"
+  git "https://github.com/scidonia/sc-http-lean.git"@"v0.21.0" / "packages/websocket-std"
 
 /-- The driver library. The root module is `TransportWsStd`, and the submodule glob adds every
 module under `TransportWsStd/`. -/

@@ -35,19 +35,19 @@ package «transport-ws-leanin» where
 require graphql from "../.."
 
 /-- The shared HTTP package the WebSocket client builds on, pinned by the root package's tag. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git"@"v0.18.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git"@"v0.21.0"
 
 /-- The LeanIn HTTP carrier the WebSocket client upgrades, whose controls this driver's
 operations are run under. -/
 require «transport-leanin» from
-  git "https://github.com/scidonia/sc-http-lean.git"@"v0.18.0" / "packages/transport-leanin"
+  git "https://github.com/scidonia/sc-http-lean.git"@"v0.21.0" / "packages/transport-leanin"
 
 /-- The RFC 6455 client whose public operations this driver calls. -/
 require «websocket-leanin» from
-  git "https://github.com/scidonia/sc-http-lean.git"@"v0.18.0" / "packages/websocket-leanin"
+  git "https://github.com/scidonia/sc-http-lean.git"@"v0.21.0" / "packages/websocket-leanin"
 
 /-- The LeanIn runtime the client and this driver's effects run on, pinned to its release tag. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.12.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.18.0"
 
 /-- The driver library. The root module is `TransportWsLeanin`, and the submodule glob adds every
 module under `TransportWsLeanin/`. -/

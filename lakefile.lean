@@ -22,7 +22,7 @@ package graphql where
   licenseFiles := #["LICENSE", "NOTICE"]
   fixedToolchain := true
 
-require http from git "https://github.com/scidonia/sc-http-lean"@"v0.18.0"
+require http from git "https://github.com/scidonia/sc-http-lean"@"v0.21.0"
 
 /-- The GraphQL library. Its root module is `GraphQL`, and the submodule glob adds every module
 under `GraphQL/` as the language, schema, validation, response, and protocol work lands it. Test

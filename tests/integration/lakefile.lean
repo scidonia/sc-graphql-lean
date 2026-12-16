@@ -23,13 +23,13 @@ require graphql from "../.."
 /-- The shared HTTP package, pinned by the same tag the adapter requires. Naming it directly keeps
 this package's lock portable: a consumer inherits the git pin rather than a path into a build
 directory. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git"@"v0.18.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git"@"v0.21.0"
 
 /-- The shared `Std.Async` adapter, pinned by the same tag as the root package. The adapter's own
 `require http from "../.."` resolves to the `http` package pinned above, so both share one HTTP
 source tree. -/
 require «transport-std» from
-  git "https://github.com/scidonia/sc-http-lean.git"@"v0.18.0" / "packages/transport-std"
+  git "https://github.com/scidonia/sc-http-lean.git"@"v0.21.0" / "packages/transport-std"
 
 /-- The tracked generated module. It is compiled from its source location without being edited. -/
 lean_lib Generated where
