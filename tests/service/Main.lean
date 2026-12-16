@@ -1,5 +1,6 @@
 import GraphQL.Language.Parser
 import GraphQL.Protocol.Http
+import GraphQL.Protocol.Ws
 import ClientServiceLeanin
 import LeanIn
 import LeanIn.Async
@@ -55,17 +56,38 @@ The cases:
   their publications are in flight. Releasing the gate lets the publications finish and `drain`
   return; `outstanding` reaches 0. A further `accept` on the drained service returns `.closed`,
   leaves `outstanding` at 0, publishes nothing, and contacts no peer.
+* `C6 subscription service handle`: a subscription document is submitted through the service's
+  subscribe path with an operation id and variables. The handler connects a `TransportWsLeanin`
+  session to the compiled loopback peer on `127.0.0.1`, initiates the protocol connection,
+  receives the acknowledgement, subscribes, and publishes `Result.subscription`. The case drains
+  the service and observes the subscription unit settled at publication (`outstanding` 0) with the
+  handle still live, binds the peer's observed `connection_init` and `subscribe` frames to the
+  submitted request, drives `Subscription.next` twice binding each delivered payload to the peer's
+  exact `SENT` script rows, cancels through `Subscription.cancel` and binds the peer's observed
+  `complete`, then closes through `Subscription.close` and binds the peer's observed `CLOSE` row.
+* `C6 subscription service cancellation`: the same subscribe request is submitted on a fresh
+  service and peer in withhold-`connection_ack` mode, so the handler parks waiting for the
+  acknowledgement — readiness is the harness's observation of the peer's `connection_init` and
+  withheld acknowledgement, never a timeout. `Service.cancel` on the accepted entry returns true;
+  `Service.drain` returns without waiting for the cancelled unit and `outstanding` reads 0; the
+  non-blocking publication probe observes no publication (the cancelled entry's typed stopped
+  handler result is dropped by the shell); and the peer's release reports `END` having observed
+  only the upgrade and `connection_init`, with no `subscribe` frame.
 
-The peer is a deterministic in-process listener bound to `127.0.0.1` on an ephemeral port: the
+The HTTP peer is a deterministic in-process listener bound to `127.0.0.1` on an ephemeral port: the
 listener is bound and listening before the port is returned, so readiness is the bind and no
 timeout is part of any assertion. It reports each recorded request on an explicit row channel
 carrying the parsed `operationName` and whether the response is withheld, and a withheld response
-waits for the harness's explicit release control rather than elapsed time. Each case prints one
-result and the run exits nonzero when any case does not hold. No public network, DNS, or external
-service is involved, and every fixture read is tracked.
+waits for the harness's explicit release control rather than elapsed time. The subscription peer is
+the tracked `fixtures/service/peer.c` compiled with `cc` into a temporary directory and spawned as
+a loopback process; its rows are parsed and a bounded output watchdog turns a stalled peer into a
+setup failure, never an assertion. Each case prints one result and the run exits nonzero when any
+case does not hold. No public network, DNS, or external service is involved, and every fixture read
+is tracked.
 -/
 
 open Lean (Json)
+open GraphQL.Protocol.Ws
 
 namespace ServiceCheck
 
@@ -81,6 +103,10 @@ private def runCase (name : String) (body : IO Unit) : IO Bool := do
   catch error => do
     IO.println s!"FAIL {name}: {error}"
     pure false
+
+/-- Fail one `Task.Async` step with a loud case assertion message. -/
+private def failTask (message : String) : LeanIn.Task.Async Unit :=
+  LeanIn.Task.Async.ofIO (throw (IO.userError message))
 
 /-! ## Loopback peer
 
@@ -331,6 +357,285 @@ private def withPeer (push : LeanIn.Task.Item → BaseIO Unit)
   finally
     stopPeer peer
 
+/-! ## Loopback WebSocket peer
+
+The subscription case compiles the tracked `fixtures/service/peer.c` with `cc` into a temporary
+directory, spawns it as a loopback process on `127.0.0.1`, and parses every row it prints: `TEXT`
+rows are the client frames the peer read, `SENT` rows are the exact scripted messages it wrote, and
+`CLOSE` rows are the client's close frame. A bounded output watchdog turns a stalled peer into a
+setup failure; no assertion depends on elapsed time. -/
+
+/-- The tracked WebSocket peer source, found from the repository root or the check package. -/
+private def locateServicePeerSource : IO System.FilePath := do
+  let cwd ← IO.currentDir
+  let candidates : Array System.FilePath := #[
+    cwd / "fixtures" / "service" / "peer.c",
+    cwd / ".." / ".." / "fixtures" / "service" / "peer.c",
+    cwd / ".." / ".." / ".." / "fixtures" / "service" / "peer.c" ]
+  let mut found : Option System.FilePath := none
+  for candidate in candidates do
+    if found.isNone && (← System.FilePath.pathExists candidate) then
+      found := some candidate
+  match found with
+  | some source => pure source
+  | none => throw (IO.userError s!"the loopback WebSocket peer source was not found from {cwd}")
+
+/-- Wait up to `millis` for a child process to exit, returning its status or `none`. -/
+private def awaitProcessExit {cfg : IO.Process.StdioConfig} (child : IO.Process.Child cfg)
+    (millis : Nat) : IO (Option UInt32) := do
+  let deadline := (← IO.monoMsNow) + millis
+  let mut status? : Option UInt32 := none
+  while status?.isNone && (← IO.monoMsNow) < deadline do
+    match ← child.tryWait with
+    | some status => status? := some status
+    | none => IO.sleep 5
+  pure status?
+
+/-- Compile the tracked WebSocket peer with `cc` into a temporary directory and run `body` with the
+executable, removing the directory afterwards. -/
+private def withServiceWsProgram {α : Type} (label : String)
+    (body : System.FilePath → IO α) : IO α := do
+  let source ← locateServicePeerSource
+  let tempDir ← IO.FS.createTempDir
+  try
+    let executable := tempDir / "service-ws-peer"
+    let compiler ←
+      try
+        IO.Process.spawn {
+          cmd := "cc"
+          args := #["-O2", "-std=c11", "-Wall", "-Wextra",
+            "-o", executable.toString, source.toString]
+          stdin := .null
+          stdout := .null
+          stderr := .piped
+          setsid := true }
+      catch error =>
+        throw (IO.userError s!"{label}: cc could not be started: {error}")
+    match ← awaitProcessExit compiler 120000 with
+    | none => do
+        try compiler.kill catch _ => pure ()
+        let _ ← awaitProcessExit compiler 5000
+        throw (IO.userError s!"{label}: cc did not finish within 120000 ms")
+    | some status => do
+        let stderr ← compiler.stderr.readToEnd
+        if status != 0 then
+          throw (IO.userError
+            s!"{label}: cc failed to build the loopback WebSocket peer: {stderr.trimAscii.toString}")
+    body executable
+  finally
+    IO.FS.removeDirAll tempDir
+
+/-- Read one line from a pipe one byte at a time, so a read cannot pass the newline. -/
+private def readLineFromHandle (handle : IO.FS.Handle) (limit : Nat) : IO String := do
+  let mut bytes : Array UInt8 := #[]
+  let mut go := true
+  while go && bytes.size < limit do
+    let chunk ← handle.read 1
+    if chunk.size == 0 then
+      go := false
+    else if chunk.get! 0 == 10 then
+      go := false
+    else
+      bytes := bytes.push (chunk.get! 0)
+  pure (String.fromUTF8? (ByteArray.mk bytes) |>.getD "")
+
+/-- One started WebSocket peer: its ephemeral port, its next reported row, and the harness release
+control for a script that waits for it. -/
+private structure WsPeer where
+  port : Nat
+  nextLine : IO String
+  release : IO Unit
+
+/-- Start one fresh WebSocket peer process in `mode` for `body`, stop and reap it afterwards, and
+bound every peer-output read so a stalled peer becomes a setup failure instead of holding the check
+open. -/
+private def withWsPeer (label : String) (executable : System.FilePath) (mode : String)
+    (body : WsPeer → IO Unit) : IO Unit := do
+  let child ←
+    try
+      IO.Process.spawn {
+        cmd := executable.toString
+        args := #[mode]
+        stdin := .piped
+        stdout := .piped
+        stderr := .null }
+    catch error =>
+      throw (IO.userError s!"{label}: the loopback WebSocket peer could not be started: {error}")
+  let stopped ← IO.mkRef false
+  let stop : IO Unit := do
+    unless ← stopped.get do
+      stopped.set true
+      match ← child.tryWait with
+      | some _ => pure ()
+      | none => do
+          try child.kill catch _ => pure ()
+          let _ ← awaitProcessExit child 5000
+          pure ()
+  let release : IO Unit := do
+    try
+      child.stdin.putStr "release\n"
+      child.stdin.flush
+    catch error =>
+      throw (IO.userError s!"{label}: could not release the peer: {error}")
+  let readRow (limit : Nat) : IO String := do
+    let task ← IO.asTask (readLineFromHandle child.stdout limit)
+    let deadline := (← IO.monoMsNow) + 15000
+    let mut finished := false
+    while !finished && (← IO.monoMsNow) < deadline do
+      match ← IO.getTaskState task with
+      | .finished => finished := true
+      | _ => IO.sleep 5
+    if finished then
+      match ← IO.wait task with
+      | .ok row => pure (row.trimAscii.toString)
+      | .error error => throw (IO.userError s!"{label}: reading a peer row failed: {error}")
+    else do
+      stop
+      throw (IO.userError
+        s!"{label}: harness/setup failure: the peer printed no row within 15000 ms")
+  try
+    let portRow ← readRow 128
+    let port? : Option Nat :=
+      if portRow.startsWith "PORT " then (portRow.drop 5).toString.toNat? else none
+    match port? with
+    | none =>
+        throw (IO.userError
+          s!"{label}: the loopback peer printed {reprStr portRow} instead of a port row")
+    | some port => body { port := port, nextLine := readRow 65536, release := release }
+  finally
+    stop
+
+/-- Decode one hexadecimal octet string into bytes. -/
+private def decodeHex (text : String) : Option ByteArray :=
+  let hexDigit? (character : Char) : Option Nat :=
+    let value := character.toNat
+    if 48 ≤ value && value ≤ 57 then some (value - 48)
+    else if 97 ≤ value && value ≤ 102 then some (value - 87)
+    else if 65 ≤ value && value ≤ 70 then some (value - 55)
+    else none
+  let rec go (characters : List Char) (bytes : ByteArray) : Option ByteArray :=
+    match characters with
+    | [] => some bytes
+    | high :: low :: rest => do
+        let high ← hexDigit? high
+        let low ← hexDigit? low
+        go rest (bytes.push (UInt8.ofNat (high * 16 + low)))
+    | _ => none
+  go text.toList ByteArray.empty
+
+private inductive WsPeerRow where
+  | text (text : String)
+  | sent (text : String)
+  | withheld (label : String)
+  | close (code : Nat) (reason : String)
+  | end
+
+private def parseWsPeerRow (detail : String) (row : String) : IO WsPeerRow := do
+  let decode (hex : String) : IO String := do
+    match decodeHex hex with
+    | none => throw (IO.userError s!"{detail}: the peer row is not hexadecimal: {row}")
+    | some bytes =>
+        match String.fromUTF8? bytes with
+        | none => throw (IO.userError s!"{detail}: the peer row is not UTF-8: {row}")
+        | some text => pure text
+  match row.splitOn " " with
+  | ["TEXT", hex] => return .text (← decode hex)
+  | ["SENT", hex] => return .sent (← decode hex)
+  | ["WITHHELD", label] => return .withheld label
+  | ["END"] => return .end
+  | ["CLOSE", codeText] => do
+      match codeText.toNat? with
+      | some code => return .close code ""
+      | none => throw (IO.userError s!"{detail}: the peer's CLOSE code is not a number: {row}")
+  | ["CLOSE", codeText, hex] => do
+      let code ←
+        match codeText.toNat? with
+        | some code => pure code
+        | none => throw (IO.userError s!"{detail}: the peer's CLOSE code is not a number: {row}")
+      return .close code (← decode hex)
+  | _ =>
+      throw (IO.userError s!"{detail}: the peer reported {reprStr row} as an unknown row")
+
+/-- Wait for one peer row without blocking the LeanIn carrier loop, using the runtime's leaf seam. -/
+private def WsPeer.nextLineAsync (peer : WsPeer) (hooks : LeanIn.Runtime.Hooks) :
+    LeanIn.Task.Async String := do
+  let task ← LeanIn.Task.Async.ofIO (IO.asTask peer.nextLine)
+  let result ← LeanIn.Runtime.awaitTaskE hooks task
+  match result with
+  | .ok row => pure row
+  | .error error => LeanIn.Task.Async.ofIO (throw error)
+
+/-- Assert one parsed peer row is a TEXT frame carrying exactly `expected`. -/
+private def checkWsTextRow (detail : String) (row : String) (expected : Message) : IO Unit := do
+  match ← parseWsPeerRow detail row with
+  | .text text =>
+      match Message.parse text with
+      | .ok actual =>
+          unless actual == expected do
+            throw (IO.userError
+              s!"{detail}: expected {Message.render expected}, got {Message.render actual}")
+      | .error error =>
+          throw (IO.userError
+            s!"{detail}: the peer's text is not a protocol message ({repr error}): {reprStr text}")
+  | _ => throw (IO.userError s!"{detail}: the peer reported a non-text row")
+
+/-- Assert the peer's next row is one TEXT frame decoded as exactly `expected`. -/
+private def expectWsText (peer : WsPeer) (detail : String) (expected : Message) : IO Unit := do
+  checkWsTextRow detail (← peer.nextLine) expected
+
+/-- Await the peer's next row on the runtime and assert it is the expected TEXT frame. -/
+private def expectWsTextAsync (peer : WsPeer) (hooks : LeanIn.Runtime.Hooks)
+    (detail : String) (expected : Message) : LeanIn.Task.Async Unit := do
+  let row ← peer.nextLineAsync hooks
+  LeanIn.Task.Async.ofIO (checkWsTextRow detail row expected)
+
+/-- Take the peer's next SENT row as the protocol message it wrote. -/
+private def takeSentMessage (peer : WsPeer) (detail : String) : IO Message := do
+  match ← parseWsPeerRow detail (← peer.nextLine) with
+  | .sent text =>
+      match Message.parse text with
+      | .ok message => pure message
+      | .error error =>
+          throw (IO.userError
+            s!"{detail}: the peer's SENT text is not a protocol message ({repr error}): \
+              {reprStr text}")
+  | _ => throw (IO.userError s!"{detail}: the peer reported a non-SENT row")
+
+/-- Assert one parsed peer row reports a withheld protocol message. -/
+private def checkWsWithheldRow (detail : String) (row : String) (label : String) : IO Unit := do
+  match ← parseWsPeerRow detail row with
+  | .withheld actual =>
+      unless actual == label do
+        throw (IO.userError s!"{detail}: expected WITHHELD {label}, got WITHHELD {actual}")
+  | _ => throw (IO.userError s!"{detail}: the peer reported a non-WITHHELD row")
+
+/-- Assert the peer's next row reports one withheld protocol message. -/
+private def expectWsWithheld (peer : WsPeer) (detail : String) (label : String) : IO Unit := do
+  checkWsWithheldRow detail (← peer.nextLine) label
+
+/-- Await the peer's next row on the runtime and assert one withheld protocol message. -/
+private def expectWsWithheldAsync (peer : WsPeer) (hooks : LeanIn.Runtime.Hooks)
+    (detail : String) (label : String) : LeanIn.Task.Async Unit := do
+  let row ← peer.nextLineAsync hooks
+  LeanIn.Task.Async.ofIO (checkWsWithheldRow detail row label)
+
+/-- Assert the peer's next row is `END`, the harness release acknowledgement. -/
+private def expectWsEnd (peer : WsPeer) (detail : String) : IO Unit := do
+  match ← parseWsPeerRow detail (← peer.nextLine) with
+  | .end => pure ()
+  | _ => throw (IO.userError s!"{detail}: the peer reported a row before END")
+
+/-- Assert the peer's next row is one CLOSE frame with the requested code and reason. -/
+private def expectWsClose (peer : WsPeer) (detail : String) (code : Nat) (reason : String) :
+    IO Unit := do
+  match ← parseWsPeerRow detail (← peer.nextLine) with
+  | .close actualCode actualReason =>
+      unless actualCode == code && actualReason == reason do
+        throw (IO.userError
+          s!"{detail}: expected CLOSE {code} {reprStr reason}, got CLOSE {actualCode} \
+            {reprStr actualReason}")
+  | _ => throw (IO.userError s!"{detail}: the peer reported a non-CLOSE row")
+
 /-- One raw response for the tracked fixture, as `application/graphql-response+json`. -/
 private def fixtureResponse (body : ByteArray) : ByteArray :=
   responseBytes "200 OK" #[("Content-Type", "application/graphql-response+json")] body
@@ -450,6 +755,11 @@ private def classificationFailure? (detail : String) (published : ClientServiceL
   | .transportError error =>
       some s!"{detail}: expected the classified response, got Result.transportError \
         ({toString error})"
+  | .subscription _ =>
+      some s!"{detail}: expected the classified response, got Result.subscription"
+  | .subscriptionError error =>
+      some s!"{detail}: expected the classified response, got Result.subscriptionError \
+        ({toString error})"
 
 /-! ## Published results -/
 
@@ -474,6 +784,14 @@ private def endpointFor (peer : Peer) : IO _root_.Http.Url :=
   | some url => pure url
   | none =>
       throw (IO.userError s!"the loopback endpoint for port {peer.port} did not parse")
+
+/-- The loopback endpoint for a WebSocket peer's port: the HTTP endpoint the service derives its
+subscription URL from (`http` becomes `ws`, keeping host, port, and path). -/
+private def endpointAtPort (detail : String) (port : Nat) : IO _root_.Http.Url :=
+  match _root_.Http.Url.parse? s!"http://127.0.0.1:{port}/graphql" with
+  | some url => pure url
+  | none =>
+      throw (IO.userError s!"{detail}: the loopback endpoint for port {port} did not parse")
 
 /-- The publication computation: hand the result to the case through the channel the case reads.
 When the rig holds publications, wait for one release token before returning, so the case can
@@ -647,6 +965,12 @@ private def subscriptionRefusalCase (fixture : ByteArray)
       | .transportError error =>
           failures := failures.push
             s!"the selected subscription was published as Result.transportError ({toString error}) instead of Result.unsupportedSubscription"
+      | .subscription _ =>
+          failures := failures.push
+            "the selected subscription was published as Result.subscription instead of Result.unsupportedSubscription"
+      | .subscriptionError error =>
+          failures := failures.push
+            s!"the selected subscription was published as Result.subscriptionError ({toString error}) instead of Result.unsupportedSubscription"
       if after != before then
         let detail ←
           match requests.toList.drop before with
@@ -667,6 +991,8 @@ private def describeResult : ClientServiceLeanin.Result → String
   | .classified _ => "Result.classified"
   | .unsupportedSubscription => "Result.unsupportedSubscription"
   | .transportError error => s!"Result.transportError ({toString error})"
+  | .subscription _ => "Result.subscription"
+  | .subscriptionError error => s!"Result.subscriptionError ({toString error})"
 
 /-- Non-blocking completion probe of a spawned task handle: `none` while the handle's cell holds
 no published value (pending), `some value` once the handle has completed. It reads the handle's
@@ -847,6 +1173,169 @@ private def drainCase (fixture : ByteArray)
         throw (IO.userError s!"C5 drain: the drained service contacted the peer for the refused \
           operation: expected 2 recorded requests, got {requests.size}"))
 
+/-- The subscription service handle end to end: a subscribe request connects the session, publishes
+the opaque handle, and the service unit is settled at publication while the handle stays live. The
+case binds the peer's observed frames, drives two `Subscription.next` steps against the peer's
+scripted `SENT` rows, cancels through `Subscription.cancel` and observes the peer's `complete`, and
+closes through `Subscription.close` and observes the peer's `CLOSE` frame. -/
+private def subscriptionCase : IO Unit := do
+  let detail := "C6"
+  let document ← parseOperation detail "subscription WatchTicks { serviceTicks { seq label } }"
+  let variables := Json.mkObj [("channel", Json.str "c6")]
+  let operation : ClientServiceLeanin.Operation :=
+    { document := document
+      operationName := some "WatchTicks"
+      variables := some variables }
+  let operationId := "c6-sub"
+  let request : ClientServiceLeanin.Request :=
+    .subscribe { id := operationId, operation := operation }
+  let expectedPayload : GraphQL.Protocol.Ws.SubscribePayload :=
+    { query := GraphQL.Language.printDocument document
+      operationName := operation.operationName
+      variables := operation.variables
+      extensions := operation.extensions }
+  let closeCode := 4000
+  let closeReason := "c6-service-close"
+  withServiceWsProgram detail fun executable =>
+    withWsPeer detail executable "c6" fun peer => do
+      let endpoint ← endpointAtPort detail peer.port
+      let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let push := LeanIn.Runtime.sharedPush executor
+      let config ← ClientServiceLeanin.Config.live endpoint
+        (readDeadline := some (Std.Time.Millisecond.Offset.ofNat 10000))
+      let publications ← LeanIn.Task.Sync.Channel.new ClientServiceLeanin.Result 8
+      let service ← ClientServiceLeanin.Service.new config
+        (publishTo publications none) reportFault push 4
+      LeanIn.Runtime.run executor do
+        let accepted ← ClientServiceLeanin.Service.accept service request
+        match accepted with
+        | .accepted _ => pure ()
+        | .full => failTask "C6: the service refused the subscribe request: the dispatch queue is full"
+        | .closed => failTask "C6: the service refused the subscribe request: it is draining"
+        let published ← awaitPublication publications
+        let handle ← LeanIn.Task.Async.ofIO do
+          match published with
+          | .subscription handle => pure handle
+          | other =>
+              throw (IO.userError
+                s!"C6: expected the published Result.subscription, got {describeResult other}")
+        ClientServiceLeanin.Service.drain service
+        let outstanding ← LeanIn.Task.Async.ofIO (ClientServiceLeanin.Service.outstanding service)
+        unless outstanding == 0 do
+          failTask s!"C6: outstanding after drain with the published handle still live: expected 0, got {outstanding}"
+        LeanIn.Task.Async.ofIO do
+          expectWsText peer "C6: the peer observes connection_init with no payload"
+            (.connectionInit none)
+          expectWsText peer
+            "C6: the peer observes the subscribe with the requested id, document, selection, and variables"
+            (.subscribe operationId expectedPayload)
+        for index in ([0, 1] : List Nat) do
+          let sent ← LeanIn.Task.Async.ofIO (takeSentMessage peer s!"C6: peer result {index + 1}")
+          let sentId ← LeanIn.Task.Async.ofIO do
+            match sent with
+            | .next sentId _ => pure sentId
+            | other =>
+                throw (IO.userError
+                  s!"C6: peer result {index + 1} is not a next message: {Message.type other}")
+          let sentPayload ← LeanIn.Task.Async.ofIO do
+            match sent with
+            | .next _ payload => pure payload
+            | _ => throw (IO.userError "C6: unreachable peer result kind")
+          let step ← ClientServiceLeanin.Subscription.next handle
+          match step with
+          | .error error => failTask s!"C6: Subscription.next failed: {toString error}"
+          | .ok (.message outcome) =>
+              match outcome with
+              | .delivered delivered payload =>
+                  LeanIn.Task.Async.ofIO do
+                    unless delivered.id == sentId && delivered.id == operationId
+                        && delivered.state == GraphQL.Protocol.Ws.SubscriptionState.active
+                        && payload == sentPayload do
+                      throw (IO.userError
+                        s!"C6: step {index + 1} did not deliver the peer's scripted next for {operationId} with the peer's payload")
+              | .completed _ => failTask s!"C6: step {index + 1} completed instead of delivering the scripted result"
+              | .failed _ _ => failTask s!"C6: step {index + 1} failed instead of delivering the scripted result"
+              | .refused _ reason => failTask s!"C6: step {index + 1} was refused ({repr reason}) instead of delivering the scripted result"
+          | .ok (.closed _ _) => failTask s!"C6: step {index + 1} reported a peer close instead of the scripted result"
+          | .ok .ended => failTask s!"C6: step {index + 1} reported a carrier end instead of the scripted result"
+        let cancelled ← ClientServiceLeanin.Subscription.cancel handle
+        match cancelled with
+        | .error error => failTask s!"C6: Subscription.cancel failed: {toString error}"
+        | .ok () => pure ()
+        LeanIn.Task.Async.ofIO do
+          expectWsText peer "C6: the peer observes the protocol complete for the cancelled operation"
+            (.complete operationId)
+        let closed ← ClientServiceLeanin.Subscription.close handle (some closeCode) closeReason
+        match closed with
+        | .error error => failTask s!"C6: Subscription.close failed: {toString error}"
+        | .ok () => pure ()
+        LeanIn.Task.Async.ofIO do
+          expectWsClose peer "C6: the peer observes the close frame" closeCode closeReason
+
+/-- The subscription unit's cancellation half: a subscribe request is submitted against a peer
+that withholds `connection_ack`, so the handler parks in the acknowledgement receive. The readiness
+observation is the peer's reported `connection_init` and `WITHHELD connection_ack` rows, awaited on
+the runtime rather than by elapsed time. `Service.cancel` returns true, `drain` returns without
+waiting, `outstanding` reaches 0, no publication arrives, and the released peer reports `END`
+without having observed a subscribe frame. -/
+private def subscriptionCancellationCase : IO Unit := do
+  let detail := "C6 cancellation"
+  let document ← parseOperation detail "subscription WatchTicks { serviceTicks { seq label } }"
+  let operation : ClientServiceLeanin.Operation :=
+    { document := document
+      operationName := some "WatchTicks" }
+  let request : ClientServiceLeanin.Request :=
+    .subscribe { id := "c6-sub", operation := operation }
+  withServiceWsProgram detail fun executable =>
+    withWsPeer detail executable "withhold-ack" fun peer => do
+      let endpoint ← endpointAtPort detail peer.port
+      let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let push := LeanIn.Runtime.sharedPush executor
+      let config ← ClientServiceLeanin.Config.live endpoint
+        (readDeadline := some (Std.Time.Millisecond.Offset.ofNat 10000))
+      let publications ← LeanIn.Task.Sync.Channel.new ClientServiceLeanin.Result 8
+      let service ← ClientServiceLeanin.Service.new config
+        (publishTo publications none) reportFault push 4
+      LeanIn.Runtime.run executor do
+        let accepted ← ClientServiceLeanin.Service.accept service request
+        let entry ← LeanIn.Task.Async.ofIO do
+          match accepted with
+          | .accepted entry => pure entry
+          | .full => throw (IO.userError
+              "C6 cancellation: the service refused the subscribe request: the dispatch queue is full")
+          | .closed => throw (IO.userError
+              "C6 cancellation: the service refused the subscribe request: it is draining")
+        expectWsTextAsync peer config.hooks
+          "C6 cancellation: the peer observes connection_init with no payload"
+          (.connectionInit none)
+        expectWsWithheldAsync peer config.hooks
+          "C6 cancellation: the peer withholds connection_ack after connection_init"
+          "connection_ack"
+        let cancelled ← LeanIn.Task.Async.ofIO (ClientServiceLeanin.Service.cancel service entry)
+        unless cancelled do
+          failTask "C6 cancellation: cancelling the parked subscribe entry did not return true"
+        ClientServiceLeanin.Service.drain service
+        let outstanding ← LeanIn.Task.Async.ofIO (ClientServiceLeanin.Service.outstanding service)
+        unless outstanding == 0 do
+          failTask s!"C6 cancellation: outstanding after the cancelled subscribe unit and drain: expected 0, got {outstanding}"
+        let publication ← LeanIn.Task.Async.ofIO do
+          match ← LeanIn.Task.Sync.Channel.tryRecv publications push with
+          | .value result => pure (some result)
+          | .empty => pure none
+          | .closed =>
+              throw (IO.userError
+                "C6 cancellation: the publication channel closed before the case probed it")
+        match publication with
+        | some result =>
+            LeanIn.Task.Async.ofIO
+              (throw (IO.userError
+                s!"C6 cancellation: the cancelled subscribe entry published {describeResult result}"))
+        | none => pure ()
+        LeanIn.Task.Async.ofIO peer.release
+        LeanIn.Task.Async.ofIO do
+          expectWsEnd peer
+            "C6 cancellation: the peer observed only the upgrade and connection_init before END"
+
 def runChecks : IO UInt32 := do
   let fixture := (← IO.FS.readFile "fixtures/service/response.json").toUTF8
   let expected ← expectedClassification fixture
@@ -861,7 +1350,12 @@ def runChecks : IO UInt32 := do
     (cancellationCase fixture expected)
   let drainOk ← runCase "C5 drain waits through handlers and publications"
     (drainCase fixture expected)
-  if queryOk && mutationOk && refusalOk && cancellationOk && drainOk then
+  let subscriptionOk ← runCase "C6 subscription service handle"
+    subscriptionCase
+  let subscriptionCancellationOk ← runCase "C6 service cancellation of a parked subscribe"
+    subscriptionCancellationCase
+  if queryOk && mutationOk && refusalOk && cancellationOk && drainOk && subscriptionOk
+      && subscriptionCancellationOk then
     return 0
   else
     return 1

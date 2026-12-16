@@ -31,6 +31,9 @@ require http from git "https://github.com/scidonia/sc-http-lean.git"@"v0.21.0"
 require «transport-leanin» from
   git "https://github.com/scidonia/sc-http-lean.git"@"v0.21.0" / "packages/transport-leanin"
 
+/-- The graphql-transport-ws adapter subscription sessions run over. -/
+require «transport-ws-leanin» from "../transport-ws-leanin"
+
 /-- The concurrency runtime whose service shell accepts and dispatches the operations. -/
 require leanin from git "https://github.com/scidonia/leanin"@"v0.18.0"
 
