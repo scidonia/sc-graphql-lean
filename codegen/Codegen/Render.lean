@@ -7,11 +7,13 @@ The renderer turns a `Codegen.TypedOperation` into one Lean source file.
 
 The output order is fixed: the module header, then only the helpers the operation needs, then
 one inductive, open decoder, and closed encoder per used enum, then each input object structure
-with its presence-aware encoder in dependency order, then each object structure with its decoder
-in dependency order, then the variables structure and its encoder, then the response entry
-point, then the `gqlDocument` operation document text. Every declaration is scoped to a
-namespace named after the operation, and every response key and variable name is emitted as a
-structure field through
+with its presence-aware encoder in dependency order, then each object and abstract selection
+shape with its decoder in dependency order, then the variables structure and its encoder, then
+the response entry point, then the `gqlDocument` operation document text. An abstract selection
+shape renders a `GqlAbstract_<id>` sum discriminated by `__typename`, with one variant per
+selected concrete type plus an `other` fallback carrying the common object's typename and
+common fields. Every declaration is scoped to a namespace named after the operation, and every
+response key and variable name is emitted as a structure field through
 `fieldLabel`, which puts the `gql_` category prefix in front of the unchanged GraphQL spelling
 and so cannot collide with a Lean keyword or another generated name. A response key inside the
 JSON it addresses is emitted through `stringLiteral`, so the key never becomes source syntax.
@@ -53,6 +55,7 @@ def typeAtom : OutputShape → String
   | .customScalar mapping => s!"({mapping.leanType})"
   | .enum definition => definition.leanType
   | .object id => s!"GqlObject_{id}"
+  | .abstract id => s!"GqlAbstract_{id}"
   | .array element => s!"(Array {typeAtom element})"
   | .nullable inner => s!"(Option {typeAtom inner})"
 
@@ -99,6 +102,7 @@ private partial def nonNullDecoderExpr (shape : OutputShape) : String :=
   | .customScalar mapping => s!"({mapping.decoder})"
   | .enum definition => s!"GqlDecodeEnum_{definition.name}"
   | .object id => s!"GqlDecodeObject_{id}"
+  | .abstract id => s!"GqlDecodeAbstract_{id}"
   | .array element => s!"(GqlDecodeArray {decoderExpr element})"
   | .nullable inner => s!"(nullable {nonNullDecoderExpr inner})"
 
@@ -115,6 +119,7 @@ private def shapeUsesArray : OutputShape → Bool
   | .customScalar _ => false
   | .enum _ => false
   | .object _ => false
+  | .abstract _ => false
   | .array _ => true
   | .nullable inner => shapeUsesArray inner
 
@@ -125,6 +130,7 @@ private def shapeUsesFloat : OutputShape → Bool
   | .customScalar _ => false
   | .enum _ => false
   | .object _ => false
+  | .abstract _ => false
   | .array element => shapeUsesFloat element
   | .nullable inner => shapeUsesFloat inner
 
@@ -284,17 +290,43 @@ private def objectBlock (object : OutputObject) : List String :=
     [literal, ""]
   structureLines ++ decoder
 
+/-- The Lean constructor name of one declared enum value or selected concrete type. The declared
+GraphQL spelling is kept and escaped as a Lean identifier, except a spelling literally named
+`other`, which gets a distinct name so it cannot collide with the open-output fallback
+constructor `other`. -/
+private def escapedConstructorName (value : String) : String :=
+  if value == "other" then "«other!»" else s!"«{value}»"
+
+/-- One abstract selection's sum inductive and `__typename`-discriminated decoder. Each selected
+concrete type gets a constructor carrying the decoded common object and its concrete-specific
+object; any other typename decodes to `other`, carrying the common object's typename and common
+fields. -/
+private def abstractBlock (abstract : OutputAbstract) : List String :=
+  let abstractType := s!"GqlAbstract_{abstract.id}"
+  let commonType := s!"GqlObject_{abstract.commonId}"
+  let inductiveLines :=
+    [s!"inductive {abstractType} where"]
+    ++ abstract.variants.toList.map (fun variant =>
+      s!"  | {escapedConstructorName variant.typeName} (gqlCommon : {commonType}) (gqlSpecific : GqlObject_{variant.specificId})")
+    ++ [s!"  | other (gqlCommon : {commonType})", "deriving Repr, BEq", ""]
+  let variantArm (variant : OutputVariant) : List String :=
+    [ s!"  | {stringLiteral variant.typeName} => do"
+    , s!"      let gqlSpecific ← GqlDecodeObject_{variant.specificId} gqlJson"
+    , s!"      pure (.{escapedConstructorName variant.typeName} gqlCommon gqlSpecific)" ]
+  let decoderLines :=
+    [ s!"private def GqlDecodeAbstract_{abstract.id} (gqlJson : Json) :"
+    , s!"    Except DecodeError {abstractType} := do"
+    , s!"  let gqlCommon ← GqlDecodeObject_{abstract.commonId} gqlJson"
+    , "  match gqlCommon.gql___typename with" ]
+    ++ abstract.variants.toList.flatMap variantArm
+    ++ [ "  | _ => pure (.other gqlCommon)", "" ]
+  inductiveLines ++ decoderLines
+
 /-- The Lean type of one variable: a required variable is its declared type, and an omittable
 variable is a presence value whose payload keeps a nullable value inside the presence. -/
 private def variableType (input : InputVariable) : String :=
   if input.required then inputTypeExpr input.inputType
   else s!"GqlPresence {inputTypeAtom input.inputType}"
-
-/-- The Lean constructor name of one declared enum value. The declared spelling is kept and
-escaped as a Lean identifier, except a declared value literally named `other`, which gets a
-distinct name so it cannot collide with the open-output fallback constructor `other`. -/
-private def enumConstructorName (value : String) : String :=
-  if value == "other" then "«other!»" else s!"«{value}»"
 
 /-- One enum's inductive, open output decoder, and closed input encoder. The decoder maps a
 declared value string to its constructor and any other string to `other`, carrying the raw
@@ -304,10 +336,10 @@ private def enumBlock (enum : EnumType) : List String :=
   let typeName := enum.leanType
   let inductiveLines :=
     [s!"inductive {typeName} where"]
-    ++ enum.values.map (fun value => s!"  | {enumConstructorName value}")
+    ++ enum.values.map (fun value => s!"  | {escapedConstructorName value}")
     ++ ["  | other (raw : String)", "deriving Repr, BEq", ""]
   let decoderArm (value : String) : String :=
-    s!"  | {stringLiteral value} => .ok (.{enumConstructorName value})"
+    s!"  | {stringLiteral value} => .ok (.{escapedConstructorName value})"
   let decoderLines :=
     [s!"def GqlDecodeEnum_{enum.name} (gqlJson : Json) : Except DecodeError {typeName} := do"
     , "  let gqlText ← asString gqlJson"
@@ -315,7 +347,7 @@ private def enumBlock (enum : EnumType) : List String :=
     ++ enum.values.map decoderArm
     ++ ["  | gqlOther => .ok (.other gqlOther)", ""]
   let encoderArm (value : String) : String :=
-    s!"  | .{enumConstructorName value} => .ok (Json.str {stringLiteral value})"
+    s!"  | .{escapedConstructorName value} => .ok (Json.str {stringLiteral value})"
   let encoderLines :=
     [s!"def GqlEncodeEnum_{enum.name} (gqlValue : {typeName}) : Except String Json :="
     , "  match gqlValue with"]
@@ -560,6 +592,13 @@ private def shapeObjectId? : OutputShape → Option Nat
   | .nullable inner => shapeObjectId? inner
   | _ => none
 
+/-- The id of the abstract shape a field selects through its output shape, if it selects one. -/
+private def shapeAbstractId? : OutputShape → Option Nat
+  | .abstract id => some id
+  | .array element => shapeAbstractId? element
+  | .nullable inner => shapeAbstractId? inner
+  | _ => none
+
 /-- The directive list a field's presence condition renders as. -/
 private def fieldDirectives : PresenceCondition → List Directive
   | .always => []
@@ -567,18 +606,39 @@ private def fieldDirectives : PresenceCondition → List Directive
     [{ name := directive, arguments := [{ name := "if", value := .variable conditionVariable }] }]
 
 /-- One output field as a document selection, with the field's alias, arguments, directives, and
-the merged selection set of the object shape it names. The fuel bounds the selection tree by the
-model's object count, so the recursion is structural over the fuel rather than partial. -/
+the merged selection set of the object or abstract shape it names. An abstract shape's selection
+set is its common object's fields (including the injected `__typename`), followed by one inline
+fragment per selected concrete variant. The fuel bounds the selection tree by the model's shape
+count, so the recursion is structural over the fuel. -/
 private def documentSelection (fuel : Nat) (operation : TypedOperation) (field : OutputField) :
     Selection :=
   let alias := if field.key == field.fieldName then none else some field.key
-  let selectionSet := match fuel, shapeObjectId? field.shape with
-    | 0, _ => none
-    | fuel + 1, some id =>
-      match operation.objects.find? (fun object => object.id == id) with
-      | some object => some (object.fields.toList.map (documentSelection fuel operation))
-      | none => none
-    | _, none => none
+  let selectionSet := match fuel with
+    | 0 => none
+    | fuel + 1 =>
+      match shapeObjectId? field.shape with
+      | some id =>
+        match operation.objects.find? (fun object => object.id == id) with
+        | some object => some (object.fields.toList.map (documentSelection fuel operation))
+        | none => none
+      | none =>
+        match shapeAbstractId? field.shape with
+        | some id =>
+          match operation.abstracts.find? (fun abstract => abstract.id == id) with
+          | some abstract =>
+            let common :=
+              match operation.objects.find? (fun object => object.id == abstract.commonId) with
+              | some object => object.fields.toList.map (documentSelection fuel operation)
+              | none => []
+            let variants := abstract.variants.toList.map fun variant =>
+              let specific :=
+                match operation.objects.find? (fun object => object.id == variant.specificId) with
+                | some object => object.fields.toList.map (documentSelection fuel operation)
+                | none => []
+              .inlineFragment (some variant.typeName) [] specific
+            some (common ++ variants)
+          | none => none
+        | none => none
   .field alias field.fieldName field.arguments (fieldDirectives field.condition) selectionSet
 
 /-- The operation definition the model reconstructs: its kind, name, variable definitions with
@@ -587,7 +647,7 @@ private def documentOperation (operation : TypedOperation) : OperationDefinition
   let operationType : OperationType := match operation.operationType with
     | .query => .query
     | .mutation => .mutation
-  let fuel := operation.objects.size + 1
+  let fuel := operation.objects.size + operation.abstracts.size + 1
   let rootSelections :=
     match operation.objects.find? (fun object => object.id == operation.root) with
     | some object => object.fields.toList.map (documentSelection fuel operation)
@@ -611,6 +671,68 @@ private def operationDocumentText (operation : TypedOperation) : String :=
 private def documentBlock (operation : TypedOperation) : List String :=
   [ "", s!"def gqlDocument : String := {stringLiteral (operationDocumentText operation)}" ]
 
+/-! ## Declaration order -/
+
+mutual
+
+/-- Emit the declaration blocks a shape depends on, before the block that names it. -/
+private partial def emitShapeBlocks (operation : TypedOperation) (shape : OutputShape)
+    (emitted : List String) (blocks : List String) : List String × List String :=
+  match shape with
+  | .object id => emitObjectBlock operation id emitted blocks
+  | .abstract id => emitAbstractBlock operation id emitted blocks
+  | .array element => emitShapeBlocks operation element emitted blocks
+  | .nullable inner => emitShapeBlocks operation inner emitted blocks
+  | _ => (emitted, blocks)
+
+/-- Emit one object shape's nested declarations and then its own block. -/
+private partial def emitObjectBlock (operation : TypedOperation) (id : Nat)
+    (emitted : List String) (blocks : List String) : List String × List String :=
+  let key := s!"o{id}"
+  if emitted.contains key then (emitted, blocks)
+  else
+    match operation.objects.find? (fun object => object.id == id) with
+    | none => (emitted, blocks)
+    | some object =>
+      let (emitted, blocks) :=
+        object.fields.toList.foldl
+          (fun state field =>
+            match state with
+            | (seen, out) => emitShapeBlocks operation field.shape seen out)
+          (emitted, blocks)
+      (key :: emitted, blocks ++ objectBlock object)
+
+/-- Emit one abstract shape's common and variant object blocks, then its own sum block. -/
+private partial def emitAbstractBlock (operation : TypedOperation) (id : Nat)
+    (emitted : List String) (blocks : List String) : List String × List String :=
+  let key := s!"a{id}"
+  if emitted.contains key then (emitted, blocks)
+  else
+    match operation.abstracts.find? (fun abstract => abstract.id == id) with
+    | none => (emitted, blocks)
+    | some abstract =>
+      let (emitted, blocks) :=
+        emitObjectBlock operation abstract.commonId emitted blocks
+      let (emitted, blocks) :=
+        abstract.variants.toList.foldl
+          (fun state variant =>
+            match state with
+            | (seen, out) => emitObjectBlock operation variant.specificId seen out)
+          (emitted, blocks)
+      (key :: emitted, blocks ++ abstractBlock abstract)
+
+end
+
+/-- The declaration blocks of the operation in dependency order. Without abstract shapes this is
+the object array order; with abstract shapes it is a dependency traversal from the root object. -/
+private def outputBlocks (operation : TypedOperation) : List String :=
+  if operation.abstracts.isEmpty then
+    operation.objects.toList.flatMap objectBlock
+  else
+    match operation.objects.find? (fun object => object.id == operation.root) with
+    | some root => (emitObjectBlock operation root.id [] []).2
+    | none => []
+
 /-- Render the whole generated module. -/
 def render (operation : TypedOperation) : String :=
   let helpers :=
@@ -623,9 +745,9 @@ def render (operation : TypedOperation) : String :=
     (if usesFloatInput operation then floatEncoder else [])
   let enums := (usedEnums operation).flatMap enumBlock
   let inputObjects := operation.inputObjects.toList.flatMap inputObjectBlock
-  let objects := operation.objects.toList.flatMap objectBlock
+  let outputs := outputBlocks operation
   let lines :=
-    header operation ++ helpers ++ enums ++ inputObjects ++ objects ++ variablesBlock operation ++
+    header operation ++ helpers ++ enums ++ inputObjects ++ outputs ++ variablesBlock operation ++
       entryPoint operation ++ documentBlock operation
   String.intercalate "\n" lines ++ "\n"
 

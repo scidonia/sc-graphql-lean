@@ -14,8 +14,9 @@ The model keeps the facts the generated code needs:
   its presence condition, and its arguments, so the renderer can emit the field's selection
   with its alias, arguments, and directives as well as decode its response value;
 * an output shape records the built-in scalar kind, a mapped custom scalar, an enum with its
-  declared value list, the id of a nested object shape, a list element, or nullability, so the
-  renderer can emit `Option`/`Array` types and decoders without looking at the schema again;
+  declared value list, the id of a nested object shape, the id of an abstract shape, a list
+  element, or nullability, so the renderer can emit `Option`/`Array` types and decoders without
+  looking at the schema again;
 * a variable records its name, its declared type as a tree over list and nullable wrappers with
   a leaf that is a built-in scalar, a mapped custom scalar, an enum carrying its declared value
   list, or an input object named by its type, its default value, and whether it is required (a
@@ -28,31 +29,36 @@ The model keeps the facts the generated code needs:
   omitted non-required field so the server applies its declared default, and keeps a present
   null distinct from an absent member.
 
-The supported first-slice boundary is one named query or mutation, concrete object selections,
-the built-in scalars `String`, `ID`, `Boolean`, `Int`, and `Float`, custom scalars the caller
-maps to a Lean type, decoder, and encoder, enums in output and variables carrying their
-declared values, nested nullable and list output, response aliases, compatible same-type
-named-fragment merges, list and nested variable types over those scalar leaves, input objects
-as variables and nested inside input objects, and one variable-controlled `@include` or `@skip`
-on a field. A query resolves its root through the schema's query root and a mutation through
+The supported boundary is one named query or mutation, object selections, selections on
+abstract interface and union types, the built-in scalars `String`, `ID`, `Boolean`, `Int`, and
+`Float`, custom scalars the caller maps to a Lean type, decoder, and encoder, enums in output
+and variables carrying their declared values, nested nullable and list output, response aliases,
+inline fragments on compatible types, named fragments on compatible types anywhere in a
+selection, list and nested variable types over those scalar leaves, input objects as variables
+and nested inside input objects, and one variable-controlled `@include` or `@skip` on a field.
+A selection on an abstract interface or union type is modelled as a common-field shape plus a
+concrete-specific shape for each selected concrete type, discriminated by an injected
+`__typename`. A query resolves its root through the schema's query root and a mutation through
 its mutation root. Everything outside that boundary is refused with a diagnostic rather than
-modelled approximately: multiple or anonymous operations, subscriptions, inline fragments,
-fragments on another type, abstract interface and union selections, recursive input objects,
-unmapped custom scalars, directives other than a field-level variable-controlled
-`@include`/`@skip`, and a field selected both unconditionally and under a variable condition
-with different child selections.
+modelled approximately: multiple or anonymous operations, subscriptions, recursive input
+objects, unmapped custom scalars, directives on fragments or fragment spreads, directives other
+than a field-level variable-controlled `@include`/`@skip`, and a field selected both
+unconditionally and under a variable condition with different child selections.
 
 Every generated field and variable projection carries a `gql_` category prefix in front of its
 unchanged GraphQL spelling, so the generated name is injective and cannot coincide with a Lean
 keyword or a declaration the renderer generates; the rendered declarations are scoped to a
 namespace named after the operation.
 
-Object shape ids are assigned in preorder from the operation's root selection set, and the
-object list is kept in dependency order (a nested object's definition precedes the definition
-that names it), so the renderer emits structures in an order Lean accepts without `mutual`.
-Input object definitions are kept in dependency order the same way (a nested input object's
-definition precedes the definition that names it) and deduplicated by type name, holding only
-the input objects the variables reference.
+Object and abstract shape ids are assigned in one shared preorder from the operation's root
+selection set. An abstract shape names a common object shape carrying the injected
+`__typename` and common fields plus one concrete-specific object shape per selected concrete
+type. The object list is kept in dependency order (a nested object's definition precedes the
+definition that names it) and the renderer emits abstract declarations after the object shapes
+they reference and before the shape that names them, so Lean accepts the order without
+`mutual`. Input object definitions are kept in dependency order the same way (a nested input
+object's definition precedes the definition that names it) and deduplicated by type name,
+holding only the input objects the variables reference.
 
 Traversal and merge are functions of the source order of the operation and its reachable
 fragments; no hash map, clock, or absolute path takes part, so the same inputs always produce
@@ -209,8 +215,8 @@ def PresenceCondition.isConditional : PresenceCondition → Bool
 
 /-! ## Model -/
 
-/-- An output shape: a scalar leaf, an enum leaf, a nested object shape, a list, or a nullable
-wrapper. -/
+/-- An output shape: a scalar leaf, an enum leaf, a nested object shape, an abstract shape, a
+list, or a nullable wrapper. -/
 inductive OutputShape where
   /-- A built-in scalar leaf. -/
   | scalar (kind : ScalarKind)
@@ -220,6 +226,8 @@ inductive OutputShape where
   | enum (definition : EnumType)
   /-- A nested object shape, named by its preorder id. -/
   | object (id : Nat)
+  /-- An abstract interface or union selection, named by its preorder id. -/
+  | abstract (id : Nat)
   /-- A list whose element has its own shape. -/
   | array (element : OutputShape)
   /-- A nullable value. -/
@@ -246,6 +254,27 @@ structure OutputObject where
   id : Nat
   /-- The object's fields. -/
   fields : Array OutputField
+deriving Repr, BEq
+
+/-- One selected concrete variant of an abstract shape: its concrete GraphQL type name and the
+object shape carrying the fields selected only for that concrete type. -/
+structure OutputVariant where
+  /-- The concrete GraphQL object type name that this variant's `__typename` names. -/
+  typeName : String
+  /-- The preorder id of the object shape holding the concrete-specific fields. -/
+  specificId : Nat
+deriving Repr, BEq
+
+/-- One abstract interface or union selection shape: the preorder id of the common object
+shape (holding the discriminator `__typename` and the common fields) and the selected concrete
+variants in first-seen order. -/
+structure OutputAbstract where
+  /-- The preorder id, rendered as the suffix of `GqlAbstract_<id>`. -/
+  id : Nat
+  /-- The preorder id of the object shape holding the typename and common fields. -/
+  commonId : Nat
+  /-- The selected concrete variants, in first-seen type order. -/
+  variants : Array OutputVariant
 deriving Repr, BEq
 
 /-- One operation variable. -/
@@ -277,6 +306,8 @@ structure TypedOperation where
   /-- The input object definitions the variables reference, each nested definition before the
   one that names it. -/
   inputObjects : Array InputObject := #[]
+  /-- The abstract shapes of the operation, in construction order. -/
+  abstracts : Array OutputAbstract := #[]
 deriving Repr, BEq
 
 /-! ## Merge state -/
@@ -301,6 +332,8 @@ structure BuildState where
   nextId : Nat := 0
   /-- The object shapes built so far, in dependency order. -/
   objects : Array OutputObject := #[]
+  /-- The abstract shapes built so far, in construction order. -/
+  abstracts : Array OutputAbstract := #[]
 
 /-- The schema and fragment environment a build reads. -/
 structure Context where
@@ -321,6 +354,85 @@ private def ensure (condition : Bool) (message : String) : Except String Unit :=
 private def findMapping (mappings : List ScalarMapping) (name : String) :
     Option ScalarMapping :=
   mappings.find? fun mapping => mapping.name == name
+
+/-! ## Schema type relations -/
+
+/-- Whether `target` is reached through the `implements` clauses from one of `interfaces`,
+including a direct `target` entry. `visited` bounds a cyclic interface declaration, and the fuel
+bounds the traversal over the schema's declared types. -/
+private def interfaceReaches (schema : Schema) (target : String) :
+    Nat → List String → List String → Bool
+  | 0, _, _ => false
+  | _, _, [] => false
+  | fuel + 1, visited, name :: rest =>
+    if name == target then true
+    else if visited.contains name then
+      interfaceReaches schema target fuel visited rest
+    else
+      match schema.findType name with
+      | some (.interface definition) =>
+        interfaceReaches schema target fuel (name :: visited)
+          (rest ++ definition.interfaces.filter fun next =>
+            !visited.contains next && !rest.contains next)
+      | _ => interfaceReaches schema target fuel visited rest
+
+/-- Whether a type declaring `interfaces` implements `target` directly or through an interface
+that itself implements `target`. -/
+private def interfaceImplements (schema : Schema) (interfaces : List String)
+    (target : String) : Bool :=
+  interfaceReaches schema target (interfaces.length + schema.types.length + 1) []
+    interfaces
+
+/-- Whether a name denotes a declared object, interface, or union schema type. -/
+private def isCompositeTypeName (schema : Schema) (name : String) : Bool :=
+  match schema.findType name with
+  | some (.object _) | some (.interface _) | some (.union _) => true
+  | _ => false
+
+/-- Whether a concrete object type satisfies a fragment type condition: it is the condition
+object itself, it implements the condition interface, or it is a member of the condition union. -/
+private def typeSatisfies (schema : Schema) (concreteType conditionType : String) : Bool :=
+  if concreteType == conditionType then true
+  else
+    match schema.findType conditionType with
+    | some (.object _) => false
+    | some (.interface _) =>
+      match schema.findType concreteType with
+      | some (.object definition) =>
+        interfaceImplements schema definition.interfaces conditionType
+      | _ => false
+    | some (.union definition) => definition.members.contains concreteType
+    | _ => false
+
+/-- The concrete object types a named schema type can resolve to: an object is itself, an
+interface's possible types are the declared objects implementing it, and a union's are its
+declared members. -/
+private def possibleTypes (schema : Schema) (typeName : String) : List String :=
+  match schema.findType typeName with
+  | some (.object _) => [typeName]
+  | some (.interface _) =>
+    schema.types.filterMap fun definition =>
+      match definition with
+      | .object objectDefinition =>
+        if interfaceImplements schema objectDefinition.interfaces typeName then
+          some objectDefinition.name
+        else none
+      | _ => none
+  | some (.union definition) => definition.members
+  | _ => []
+
+/-- Whether a fragment type condition applies to every concrete possible type of an abstract
+parent by schema structure, so its fields are common fields rather than a narrowing variant. A
+concrete type condition never covers an abstract parent this way, even when it happens to be
+the only declared implementation, so a later schema addition still decodes through `other`. -/
+private def conditionCoversParent (schema : Schema) (parentType conditionType : String) :
+    Bool :=
+  if parentType == conditionType then true
+  else
+    match schema.findType parentType, schema.findType conditionType with
+    | some (.interface parentDefinition), some (.interface _) =>
+      interfaceImplements schema parentDefinition.interfaces conditionType
+    | _, _ => false
 
 /-! ## Selection normalization -/
 
@@ -386,12 +498,14 @@ private def resolveFragment (fragments : List FragmentDefinition) (name : String
   | [] => .error s!"the document declares no fragment named {name}"
   | _ => .error s!"the document declares more than one fragment named {name}"
 
-/-- Expand a selection set into merged fields, following same-type named fragments. `stack` holds
-the fragments currently being expanded, so a document with a cycle is refused instead of
-recursing without bound. -/
-private partial def expandSelections (fragments : List FragmentDefinition) (stack : List String)
-    (parentType : String) (accumulated : List MergedField) (selections : List Selection) :
-    Except String (List MergedField) :=
+/-- Expand a selection set under a concrete object type into merged fields, following inline and
+named fragments whose type condition is compatible with that concrete type. Fragments that do
+not apply to the concrete runtime type are skipped, as GraphQL field collection skips them.
+`stack` holds the fragments currently being expanded, so a document with a cycle is refused
+instead of recursing without bound. -/
+private partial def expandSelections (schema : Schema) (fragments : List FragmentDefinition)
+    (stack : List String) (parentType : String) (accumulated : List MergedField)
+    (selections : List Selection) : Except String (List MergedField) :=
   match selections with
   | [] => .ok accumulated
   | selection :: rest =>
@@ -405,9 +519,19 @@ private partial def expandSelections (fragments : List FragmentDefinition) (stac
           arguments := arguments
           condition := condition
           children := children.getD [] }
-      expandSelections fragments stack parentType accumulated rest
-    | .inlineFragment _ _ _ =>
-      .error "an inline fragment is not supported; use a named fragment spread"
+      expandSelections schema fragments stack parentType accumulated rest
+    | .inlineFragment typeCondition directives selectionSet => do
+      ensure directives.isEmpty
+        "an inline fragment carries a directive; directives on an inline fragment are not supported"
+      let condition := typeCondition.getD parentType
+      ensure (isCompositeTypeName schema condition)
+        s!"inline fragment type condition {condition} is not a declared composite type"
+      if typeSatisfies schema parentType condition then do
+        let accumulated ← expandSelections schema fragments stack parentType accumulated
+          selectionSet
+        expandSelections schema fragments stack parentType accumulated rest
+      else
+        expandSelections schema fragments stack parentType accumulated rest
     | .fragmentSpread spread => do
       ensure spread.directives.isEmpty
         s!"fragment spread {spread.name} carries a directive; directives on a spread are not supported"
@@ -416,35 +540,157 @@ private partial def expandSelections (fragments : List FragmentDefinition) (stac
       let fragment ← resolveFragment fragments spread.name
       ensure fragment.directives.isEmpty
         s!"fragment {fragment.name} carries a directive; directives on a fragment definition are not supported"
-      ensure (fragment.typeCondition == parentType)
-        s!"fragment {fragment.name} is on {fragment.typeCondition} but is spread under {parentType}; only a same-type fragment is supported"
-      let accumulated ← expandSelections fragments (spread.name :: stack) parentType accumulated
-        fragment.selectionSet
-      expandSelections fragments stack parentType accumulated rest
+      ensure (isCompositeTypeName schema fragment.typeCondition)
+        s!"fragment {fragment.name} has a non-composite type condition {fragment.typeCondition}"
+      if typeSatisfies schema parentType fragment.typeCondition then do
+        let accumulated ← expandSelections schema fragments (spread.name :: stack) parentType
+          accumulated fragment.selectionSet
+        expandSelections schema fragments stack parentType accumulated rest
+      else
+        expandSelections schema fragments stack parentType accumulated rest
+
+/-- The normalized selection of an abstract parent type: merged fields common to every possible
+concrete type and, per selected concrete type in first-seen order, the merged fields that apply
+only to that concrete type. -/
+private structure AbstractSelections where
+  /-- The fields common to every concrete type. -/
+  common : List MergedField := []
+  /-- The concrete-specific fields, keyed by concrete GraphQL type name. -/
+  variants : List (String × List MergedField) := []
+
+/-- Merge one concrete type's fields into the variant list, preserving first-seen type order. -/
+private partial def mergeVariantFields (variants : List (String × List MergedField))
+    (typeName : String) (fields : List MergedField) :
+    Except String (List (String × List MergedField)) :=
+  match variants with
+  | [] => .ok [(typeName, fields)]
+  | (existingType, existingFields) :: rest =>
+    if existingType == typeName then do
+      let merged ← fields.foldlM (fun accumulated field => mergeOne accumulated field)
+        existingFields
+      .ok ((existingType, merged) :: rest)
+    else do
+      let rest ← mergeVariantFields rest typeName fields
+      .ok ((existingType, existingFields) :: rest)
+
+/-- Add one concrete type's selected fields to the abstract selection, skipping an empty
+contribution. -/
+private def addVariantFields (accumulated : AbstractSelections) (typeName : String)
+    (fields : List MergedField) : Except String AbstractSelections := do
+  if fields.isEmpty then
+    .ok accumulated
+  else do
+    let variants ← mergeVariantFields accumulated.variants typeName fields
+    .ok { accumulated with variants }
+
+mutual
+
+/-- Expand a selection set under an abstract interface or union parent into common fields and
+concrete-specific variants. Fragment selections whose type condition covers the whole abstract
+parent stay common; any other compatible fragment is expanded under each concrete type it
+matches and contributes that concrete type's variant. -/
+private partial def expandAbstractSelections (schema : Schema)
+    (fragments : List FragmentDefinition) (stack : List String) (parentType : String)
+    (accumulated : AbstractSelections) (selections : List Selection) :
+    Except String AbstractSelections :=
+  match selections with
+  | [] => .ok accumulated
+  | selection :: rest =>
+    match selection with
+    | .field alias name arguments directives children => do
+      let key := alias.getD name
+      let condition ← presenceCondition key directives
+      let common ← mergeOne accumulated.common
+        { key := key
+          fieldName := name
+          arguments := arguments
+          condition := condition
+          children := children.getD [] }
+      expandAbstractSelections schema fragments stack parentType
+        { accumulated with common } rest
+    | .inlineFragment typeCondition directives selectionSet => do
+      ensure directives.isEmpty
+        "an inline fragment carries a directive; directives on an inline fragment are not supported"
+      let condition := typeCondition.getD parentType
+      ensure (isCompositeTypeName schema condition)
+        s!"inline fragment type condition {condition} is not a declared composite type"
+      let accumulated ← applyAbstractFragment schema fragments stack parentType condition
+        selectionSet accumulated
+      expandAbstractSelections schema fragments stack parentType accumulated rest
+    | .fragmentSpread spread => do
+      ensure spread.directives.isEmpty
+        s!"fragment spread {spread.name} carries a directive; directives on a spread are not supported"
+      ensure (!stack.contains spread.name)
+        s!"fragment {spread.name} is spread recursively; a fragment cycle is not supported"
+      let fragment ← resolveFragment fragments spread.name
+      ensure fragment.directives.isEmpty
+        s!"fragment {fragment.name} carries a directive; directives on a fragment definition are not supported"
+      ensure (isCompositeTypeName schema fragment.typeCondition)
+        s!"fragment {fragment.name} has a non-composite type condition {fragment.typeCondition}"
+      let accumulated ← applyAbstractFragment schema fragments (spread.name :: stack) parentType
+        fragment.typeCondition fragment.selectionSet accumulated
+      expandAbstractSelections schema fragments stack parentType accumulated rest
+
+/-- Apply one inline or named fragment under an abstract parent: a condition covering the parent
+stays common, and a narrowing condition contributes its fields to each matching concrete type. -/
+private partial def applyAbstractFragment (schema : Schema)
+    (fragments : List FragmentDefinition) (stack : List String) (parentType : String)
+    (condition : String) (selectionSet : List Selection) (accumulated : AbstractSelections) :
+    Except String AbstractSelections :=
+  if conditionCoversParent schema parentType condition then
+    expandAbstractSelections schema fragments stack parentType accumulated selectionSet
+  else do
+    let possible := possibleTypes schema parentType
+    let matching := possible.filter fun typeName =>
+      typeSatisfies schema typeName condition
+    ensure (!matching.isEmpty)
+      s!"a fragment on {condition} selects no concrete type of {parentType}"
+    applyAbstractNarrowing schema fragments stack matching selectionSet accumulated
+
+/-- Expand one narrowing fragment's selection set under each concrete type it matches, merging
+the resulting fields into that concrete type's variant. -/
+private partial def applyAbstractNarrowing (schema : Schema)
+    (fragments : List FragmentDefinition) (stack : List String)
+    (types : List String) (selectionSet : List Selection)
+    (accumulated : AbstractSelections) : Except String AbstractSelections :=
+  match types with
+  | [] => .ok accumulated
+  | typeName :: rest => do
+    let fields ← expandSelections schema fragments stack typeName [] selectionSet
+    let accumulated ← addVariantFields accumulated typeName fields
+    applyAbstractNarrowing schema fragments stack rest selectionSet accumulated
+
+end
 
 /-! ## Shape construction -/
-
-/-- The object definition a schema declares under a name, if it declares one. -/
-private def objectDefinition? (schema : Schema) (typeName : String) :
-    Option ObjectTypeDefinition :=
-  match schema.findType typeName with
-  | some (.object definition) => some definition
-  | _ => none
 
 /-- The enum type an enum definition declares: its name and its declared value names. -/
 private def enumType (definition : EnumTypeDefinition) : EnumType :=
   { name := definition.name
     values := definition.values.map (fun value => value.name) }
 
-/-- The field definition a merged field names on its parent object type. -/
+/-- The field definition a merged field names on its parent object, interface, or union type.
+`__typename` is declared on every composite type; a union declares no other field. -/
 private def requireField (schema : Schema) (typeName : String) (field : MergedField) :
     Except String FieldDefinition :=
-  match objectDefinition? schema typeName with
-  | none => .error s!"{typeName} is not an object type the schema declares"
-  | some definition =>
-    match definition.fields.find? (fun candidate => candidate.name == field.fieldName) with
-    | some fieldDefinition => .ok fieldDefinition
-    | none => .error s!"field {field.fieldName} is not declared on {typeName}"
+  if field.fieldName == "__typename" then
+    match schema.findType typeName with
+    | some (.object _) | some (.interface _) | some (.union _) =>
+      .ok { name := "__typename", typeRef := .nonNull (.named "String") }
+    | _ => .error s!"{typeName} is not a composite type the schema declares"
+  else
+    match schema.findType typeName with
+    | some (.object definition) =>
+      match definition.fields.find? (fun candidate => candidate.name == field.fieldName) with
+      | some fieldDefinition => .ok fieldDefinition
+      | none => .error s!"field {field.fieldName} is not declared on {typeName}"
+    | some (.interface definition) =>
+      match definition.fields.find? (fun candidate => candidate.name == field.fieldName) with
+      | some fieldDefinition => .ok fieldDefinition
+      | none => .error s!"field {field.fieldName} is not declared on {typeName}"
+    | some (.union _) =>
+      .error s!"field {field.fieldName} is not declared on union type {typeName}; a union selection selects only __typename and fragments"
+    | _ => .error s!"{typeName} is not an object or interface type the schema declares"
 
 mutual
 
@@ -480,8 +726,14 @@ private partial def buildNamed (context : Context) (state : BuildState) (name : 
       ensure (!children.isEmpty) s!"object type {name} is selected without a selection set"
       let (state, id) ← buildObject context state name children
       .ok (state, if nullable then .nullable (.object id) else .object id)
-    | some (.interface _) => .error s!"interface type {name} is not supported in a response shape"
-    | some (.union _) => .error s!"union type {name} is not supported in a response shape"
+    | some (.interface _) => do
+      ensure (!children.isEmpty) s!"interface type {name} is selected without a selection set"
+      let (state, id) ← buildAbstract context state name children
+      .ok (state, if nullable then .nullable (.abstract id) else .abstract id)
+    | some (.union _) => do
+      ensure (!children.isEmpty) s!"union type {name} is selected without a selection set"
+      let (state, id) ← buildAbstract context state name children
+      .ok (state, if nullable then .nullable (.abstract id) else .abstract id)
     | some (.enum definition) => do
       ensure children.isEmpty s!"enum type {name} is selected with a selection set"
       let definition := enumType definition
@@ -512,16 +764,60 @@ private partial def buildFields (context : Context) (state : BuildState) (typeNa
                           condition := field.condition
                           arguments := field.arguments })
 
-/-- Build one object shape: assign its preorder id, build its fields, then append its definition
-after the definitions its fields need. -/
-private partial def buildObject (context : Context) (state : BuildState) (typeName : String)
-    (selections : List Selection) : Except String (BuildState × Nat) := do
-  let merged ← expandSelections context.fragments [] typeName [] selections
+/-- Build one object shape from merged fields at its assigned preorder id, building its fields
+first so every nested definition precedes the definition that names it. -/
+private partial def buildObjectAt (context : Context) (state : BuildState) (typeName : String)
+    (id : Nat) (merged : List MergedField) : Except String (BuildState × Nat) := do
   ensure (!merged.isEmpty) s!"{typeName} is selected with an empty selection set"
-  let id := state.nextId
   let (state, fields) ← buildFields context { state with nextId := state.nextId + 1 }
     typeName merged #[]
   .ok ({ state with objects := state.objects.push { id, fields } }, id)
+
+/-- Build one object shape: expand its selections, then build it at the next preorder id. -/
+private partial def buildObject (context : Context) (state : BuildState) (typeName : String)
+    (selections : List Selection) : Except String (BuildState × Nat) := do
+  let merged ← expandSelections context.schema context.fragments [] typeName [] selections
+  buildObjectAt context state typeName state.nextId merged
+
+/-- Build the concrete variant shapes of one abstract selection, in normalized type order. -/
+private partial def buildVariants (context : Context) (state : BuildState) (variants : List (String × List MergedField))
+    (accumulated : Array OutputVariant) :
+    Except String (BuildState × Array OutputVariant) :=
+  match variants with
+  | [] => .ok (state, accumulated)
+  | (typeName, fields) :: rest => do
+    let filtered := fields.filter fun field =>
+      !(field.key == "__typename" && field.fieldName == "__typename")
+    let specific := if filtered.isEmpty then fields else filtered
+    if specific.isEmpty then
+      buildVariants context state rest accumulated
+    else do
+      let specificId := state.nextId
+      let (state, specificId) ← buildObjectAt context state typeName specificId specific
+      let accumulated := accumulated.push { typeName := typeName, specificId := specificId }
+      buildVariants context state rest accumulated
+
+/-- Build one abstract interface or union shape: inject unconditional `__typename` into the
+common selection, build the common object shape and each selected concrete variant shape, then
+append the abstract definition at its preorder id. -/
+private partial def buildAbstract (context : Context) (state : BuildState) (typeName : String)
+    (children : List Selection) : Except String (BuildState × Nat) := do
+  ensure (!children.isEmpty) s!"abstract type {typeName} is selected without a selection set"
+  let abstractId := state.nextId
+  let typenameField : MergedField :=
+    { key := "__typename"
+      fieldName := "__typename"
+      arguments := []
+      condition := .always
+      children := [] }
+  let normalized ← expandAbstractSelections context.schema context.fragments [] typeName
+    { common := [typenameField], variants := [] } children
+  let stateAfterId := { state with nextId := abstractId + 1 }
+  let (state, commonId) ← buildObjectAt context stateAfterId typeName stateAfterId.nextId
+    normalized.common
+  let (state, variants) ← buildVariants context state normalized.variants #[]
+  let abstract : OutputAbstract := { id := abstractId, commonId, variants }
+  .ok ({ state with abstracts := state.abstracts.push abstract }, abstractId)
 
 end
 
@@ -711,6 +1007,7 @@ def buildOperation (schema : Schema) (document : Document) (name : String)
         root := root
         objects := state.objects
         variables := variables.toArray
-        inputObjects := inputState.inputObjects }
+        inputObjects := inputState.inputObjects
+        abstracts := state.abstracts }
 
 end Codegen

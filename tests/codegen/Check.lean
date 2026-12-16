@@ -345,17 +345,25 @@ private def checkRefusal (directory : System.FilePath) (label derived fileStem d
 /-- Actor: a package consumer invoking the built executable.
 Boundary: the codegen CLI over an operation derived from the tracked one by adding a same-type
 inline fragment under `user`.
-Outcome: the input parses and validates, and the generator refuses it explicitly with a nonzero
-exit, a distinguishing unsupported-shape diagnostic, and no output artifact. -/
-private def checkInlineFragmentRefusal : IO (Except String Unit) := do
+Outcome: the input parses and validates, and the generator accepts it, exiting 0 and writing the
+requested output artifact. -/
+private def checkInlineFragmentGeneration : IO (Except String Unit) := do
   let source ← IO.FS.readFile operationFixture
   match derive source "  user(id: $id) {\n" "  user(id: $id) {\n    ... on User { id }\n"
       "the inline-fragment operation" with
   | .error message => pure (.error message)
   | .ok inlineDerived =>
-    IO.FS.withTempDir fun directory =>
-      checkRefusal directory "the inline-fragment operation" inlineDerived
-        "inline_fragment" "an inline fragment is not supported"
+    IO.FS.withTempDir fun directory => do
+      let operation := directory / "inline_fragment.graphql"
+      let output := directory / "inline_fragment.lean"
+      IO.FS.writeFile operation inlineDerived
+      let run ← runCodegen schemaFixture operation.toString "GetUser" output.toString
+      let wroteOutput ← output.pathExists
+      pure do
+        let _ ← expect (run.exitCode == 0)
+          s!"the inline-fragment operation exited {run.exitCode}, expected 0: {run.stderr}"
+        expect wroteOutput
+          s!"the CLI exited 0 but wrote no {output} for the inline-fragment operation"
 
 /-- Actor: a package consumer invoking the built executable.
 Boundary: the codegen CLI over an operation derived from the tracked one by adding a
@@ -641,7 +649,7 @@ def main : IO Unit := do
     ("CG4 partial list data keeps its null element and indexed error path", checkPartialData),
     ("CG5 variable defaults and nullable presence encode distinctly", checkVariableEncoding),
     ("CG6 regeneration is deterministic and matches the checked-in module", checkRegeneration),
-    ("CG7a an inline fragment is refused through the public CLI", checkInlineFragmentRefusal),
+    ("CG7a an inline fragment generates through the public CLI", checkInlineFragmentGeneration),
     ("CG7b a guarded same-key child selection is refused through the public CLI",
       checkGuardedSameKeyRefusal),
     ("VT1 a mapped custom scalar generates through the public CLI",
