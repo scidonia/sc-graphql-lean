@@ -3,7 +3,8 @@
 Status: implementation continuing. The language, schema, validation, response, pagination,
 HTTP mapping, code generation, and the pure SSE, incremental, and WebSocket protocol cores are
 landed, together with the `graphql-transport-ws` adapters over the `websocket-std` and
-`websocket-leanin` clients; the SSE transport adapter is in progress. The verified core has six
+`websocket-leanin` clients and the SSE/incremental adapter over the LeanIn carrier
+(`transport-leanin`). The verified core has six
 landed proofs and more in progress. This note records what the library has to
 contain, what it can borrow, what it must not own, and the order in which the risky parts
 should be proved.
@@ -318,7 +319,7 @@ message and fragment bounds, automatic pong replies to WebSocket control pings, 
 idempotent close handshake. The JSON message codec and the protocol state machine live in the pure
 `GraphQL.Protocol.Ws` core, and `packages/transport-ws-std` drives them over the `websocket-std`
 client and `packages/transport-ws-leanin` over the `websocket-leanin` client, each on a
-caller-owned loop; what remains is the queue-backed pull handle and the SSE transport adapter.
+caller-owned loop; what remains is the queue-backed pull handle.
 
 Control-frame pings are answered inside the client and are not surfaced: the application-visible
 `Message` is text, binary, or close. That split is correct for this protocol. RFC 6455 requires
@@ -359,7 +360,7 @@ deferred.
 Incremental delivery is the same shape: a stream of JSON payloads, each merged into the prior
 response tree. The merge is pure and testable; the read loop belongs to the adapter. Both cores are built as items T2 (WebSocket) and T2b (SSE/incremental) over that pure-merge shape;
 the WebSocket adapters over `websocket-std` (T3a) and `websocket-leanin` (T3b) landed, and the
-SSE transport adapter still follows.
+SSE/incremental adapter over the LeanIn carrier landed as item T5.
 
 ### 5.2.1 The transport choice is not an HTTP/2 question
 
@@ -389,8 +390,8 @@ so it stays behind the same transport seam. The HTTP primitive now exists in sc-
 (`Http.Sse`: the event-stream parser, serializer, and reconnection state, with
 `Carrier.exchangeStream` providing incremental response pieces on `transport-std` and
 `transport-leanin`, not `transport-curl`). The GraphQL SSE and incremental-delivery core
-landed as item T2b over that seam; the transport adapter follows. Keep the subscription machine's
-inbound generic enough that an SSE driver can feed it.
+landed as item T2b over that seam, and the adapter landed as item T5 over the LeanIn carrier
+(`transport-leanin`), whose pooled stream closes promptly on the caller's close.
 
 ### 5.2.2 Capability differences are contract-visible
 
