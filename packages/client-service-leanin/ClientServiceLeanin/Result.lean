@@ -99,7 +99,10 @@ private opaque subscriptionSpec : SubscriptionSpec := subscriptionSpecImpl
 /-- **A live subscription service handle.** Published by a subscribe request; opaque, so the session
 and core operation handle behind it are reachable only through `Subscription.next`,
 `Subscription.cancel`, and `Subscription.close`. The consumer drives and closes it; the library owns
-no loop. -/
+no loop. The handle's operations are a single-sequential-consumer contract: each operation reads the
+state cell, awaits the adapter operation, and writes the resulting session and core handle back;
+concurrent operations on one handle are not supported, so the consumer drives `next`, `cancel`, and
+`close` sequentially. -/
 def Subscription : Type := subscriptionSpec.ty
 
 /-- What one accepted request produced: the classified response, the refusal of a subscription,

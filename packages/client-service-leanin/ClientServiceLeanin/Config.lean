@@ -39,9 +39,9 @@ structure Config where
   This package opens both on `clientKind := .ordinary`, forcing it over a caller-set kind; the
   default records that decision. -/
   transport : TransportLeanin.Config := { clientKind := .ordinary }
-  /-- The WebSocket session bounds. Its carrier fields are taken from `transport` with
-  `clientKind := .ordinary`, so `transport` stays the single carrier source and the two cannot
-  disagree. -/
+  /-- The WebSocket message and fragment bounds. The session's carrier fields are composed from
+  `transport` with `clientKind := .ordinary` at session open, so `transport` stays the single
+  carrier source and the two cannot disagree. -/
   websocket : TransportWsLeanin.Config := {}
   /-- The runtime leaf registry every carrier read is attributed to. -/
   hooks : LeanIn.Runtime.Hooks
@@ -59,7 +59,7 @@ def live (endpoint : Http.Url) (transport : TransportLeanin.Config := { clientKi
   let hooks ← LeanIn.Runtime.Hooks.new
   return { endpoint := endpoint
            transport := { transport with clientKind := .ordinary }
-           websocket := { transport := { transport with clientKind := .ordinary } }
+           websocket := {}
            hooks := hooks
            clock := LeanIn.Runtime.Clock.live hooks
            readDeadline := readDeadline }
