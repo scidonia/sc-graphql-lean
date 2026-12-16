@@ -1,6 +1,8 @@
 directive @include(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
 directive @skip(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
 
+scalar DateTime
+
 type User {
   id: ID!
   name: String!
@@ -9,7 +11,15 @@ type User {
   bestFriend: User
 }
 
+type Event {
+  id: ID!
+  startsAt: DateTime!
+  recordedAt: DateTime
+  milestones: [DateTime!]
+}
+
 type Query {
   user(id: ID!): User
   users(first: Int = 10, status: String): [User]
+  event(id: ID!, since: DateTime, until: DateTime!): Event
 }

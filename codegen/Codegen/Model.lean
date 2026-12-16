@@ -11,20 +11,21 @@ The model keeps the facts the generated code needs:
 
 * an output field records its GraphQL response key, its output shape, and whether a
   variable-controlled `@include`/`@skip` can omit it;
-* an output shape records the built-in scalar kind, the id of a nested object shape, a list
-  element, or nullability, so the renderer can emit `Option`/`Array` types and decoders without
-  looking at the schema again;
-* a variable records its name, its built-in scalar kind, whether it is required, and whether its
-  declared type is nullable, so a required variable, an omittable non-null variable, and an
-  omittable nullable variable stay three different states.
+* an output shape records the built-in scalar kind, a mapped custom scalar, the id of a nested
+  object shape, a list element, or nullability, so the renderer can emit `Option`/`Array` types
+  and decoders without looking at the schema again;
+* a variable records its name, its scalar type (built-in or a mapped custom scalar), whether it
+  is required, and whether its declared type is nullable, so a required variable, an omittable
+  non-null variable, and an omittable nullable variable stay three different states.
 
 The supported first-slice boundary is one named query, concrete object selections, the built-in
-scalars `String`, `ID`, `Boolean`, `Int`, and `Float`, nested nullable and list output, response
-aliases, compatible same-type named-fragment merges, and one variable-controlled `@include` or
-`@skip` on a field. Everything outside that boundary is refused with a diagnostic rather than
-modelled approximately: multiple or anonymous operations, mutations and subscriptions, inline
-fragments, fragments on another type, abstract interface and union selections, enum, custom
-scalar, and input-object types, directives other than a field-level variable-controlled
+scalars `String`, `ID`, `Boolean`, `Int`, and `Float`, custom scalars the caller maps to a Lean
+type, decoder, and encoder, nested nullable and list output, response aliases, compatible
+same-type named-fragment merges, and one variable-controlled `@include` or `@skip` on a field.
+Everything outside that boundary is refused with a diagnostic rather than modelled
+approximately: multiple or anonymous operations, mutations and subscriptions, inline fragments,
+fragments on another type, abstract interface and union selections, enum and input-object types,
+unmapped custom scalars, directives other than a field-level variable-controlled
 `@include`/`@skip`, list or nested variable types, and a field selected both unconditionally
 and under a variable condition with different child selections.
 
@@ -80,12 +81,43 @@ def ScalarKind.leanType : ScalarKind → String
   | .int => "Int"
   | .float => "Float"
 
+/-- A caller-supplied mapping for one custom GraphQL scalar type: its GraphQL type name, the
+Lean type the generated module carries the value in, a decoder expression of type
+`Json → Except DecodeError <leanType>`, and an encoder expression of type
+`<leanType> → Except String Json`. -/
+structure ScalarMapping where
+  /-- The custom GraphQL scalar type name. -/
+  name : String
+  /-- The Lean type expression the generated module uses for this scalar. -/
+  leanType : String
+  /-- A Lean expression of type `Json → Except DecodeError <leanType>`. -/
+  decoder : String
+  /-- A Lean expression of type `<leanType> → Except String Json`. -/
+  encoder : String
+deriving Repr, BEq
+
+/-- The scalar type of an operation variable: a built-in scalar kind, or a mapped custom
+scalar carrying its mapping. -/
+inductive VariableScalar where
+  /-- A built-in scalar. -/
+  | builtin (kind : ScalarKind)
+  /-- A mapped custom scalar. -/
+  | custom (mapping : ScalarMapping)
+deriving Repr, BEq
+
+/-- The Lean type of a variable's scalar. -/
+def VariableScalar.leanType : VariableScalar → String
+  | .builtin kind => kind.leanType
+  | .custom mapping => mapping.leanType
+
 /-! ## Model -/
 
 /-- An output shape: a scalar leaf, a nested object shape, a list, or a nullable wrapper. -/
 inductive OutputShape where
   /-- A built-in scalar leaf. -/
   | scalar (kind : ScalarKind)
+  /-- A mapped custom scalar leaf. -/
+  | customScalar (mapping : ScalarMapping)
   /-- A nested object shape, named by its preorder id. -/
   | object (id : Nat)
   /-- A list whose element has its own shape. -/
@@ -116,8 +148,8 @@ deriving Repr, BEq
 structure InputVariable where
   /-- The variable name, without the leading `$`. -/
   name : String
-  /-- The built-in scalar kind. -/
-  scalar : ScalarKind
+  /-- The scalar type: a built-in scalar or a mapped custom scalar. -/
+  scalar : VariableScalar
   /-- Whether a value must be supplied: a non-null type with no default. -/
   required : Bool
   /-- Whether the declared type is nullable. -/
@@ -177,12 +209,19 @@ structure Context where
   schema : Schema
   /-- Every fragment the document declares. -/
   fragments : List FragmentDefinition
+  /-- The caller's custom-scalar mappings. -/
+  scalarMappings : List ScalarMapping
 
 /-! ## Errors -/
 
 /-- Append a diagnostic to a failing computation. -/
 private def ensure (condition : Bool) (message : String) : Except String Unit :=
   if condition then .ok () else .error message
+
+/-- The mapping declared for a custom scalar type name, if the caller supplied one. -/
+private def findMapping (mappings : List ScalarMapping) (name : String) :
+    Option ScalarMapping :=
+  mappings.find? fun mapping => mapping.name == name
 
 /-! ## Selection normalization -/
 
@@ -341,7 +380,12 @@ private partial def buildNamed (context : Context) (state : BuildState) (name : 
     | some (.enum _) =>
       .error s!"enum type {name} is not supported in a response shape; only the built-in scalars are mapped"
     | some (.scalar _) =>
-      .error s!"custom scalar type {name} is not supported in a response shape; only the built-in scalars are mapped"
+      match findMapping context.scalarMappings name with
+      | some mapping => do
+        ensure children.isEmpty s!"scalar type {name} is selected with a selection set"
+        .ok (state, if nullable then .nullable (.customScalar mapping) else .customScalar mapping)
+      | none =>
+        .error s!"custom scalar type {name} is not mapped; supply a mapping for it"
     | some (.inputObject _) => .error s!"input object {name} is not an output type"
     | none => .error s!"type {name} is not declared by the schema"
 
@@ -381,25 +425,33 @@ private def queryRoot (schema : Schema) : Except String String :=
     | some roots => .ok roots.query
     | none => .error "the schema declares no query root"
 
-/-- The built-in scalar a variable's named type denotes, or a diagnostic when the type is
-outside the supported boundary. -/
-private def requireScalar (name : String) : Except String ScalarKind :=
+/-- The scalar a variable's named type denotes: a built-in scalar, a mapped custom scalar, or a
+diagnostic when the type is outside the supported boundary or a custom scalar has no mapping. -/
+private def requireScalar (schema : Schema) (mappings : List ScalarMapping) (name : String) :
+    Except String VariableScalar :=
   match ScalarKind.ofTypeName? name with
-  | some scalar => .ok scalar
+  | some scalar => .ok (.builtin scalar)
   | none =>
-    .error s!"variable type {name} is not a supported built-in scalar; enums, input objects, custom scalars, and lists are not supported"
+    match schema.findType name with
+    | some (.scalar _) =>
+      match findMapping mappings name with
+      | some mapping => .ok (.custom mapping)
+      | none => .error s!"custom scalar type {name} is not mapped; supply a mapping for it"
+    | _ =>
+      .error s!"variable type {name} is not a supported scalar type; enums, input objects, and lists are not supported"
 
 /-- One variable's model, or a diagnostic when its declared type or directives are outside the
 supported boundary. -/
-private def buildVariable (definition : VariableDefinition) : Except String InputVariable := do
+private def buildVariable (schema : Schema) (mappings : List ScalarMapping)
+    (definition : VariableDefinition) : Except String InputVariable := do
   ensure definition.directives.isEmpty
     s!"variable ${definition.name} carries a directive; directives on variable definitions are not supported"
   match definition.typeRef with
   | .named typeName => do
-    let scalar ← requireScalar typeName
+    let scalar ← requireScalar schema mappings typeName
     .ok { name := definition.name, scalar, required := false, nullable := true }
   | .nonNull (.named typeName) => do
-    let scalar ← requireScalar typeName
+    let scalar ← requireScalar schema mappings typeName
     .ok { name := definition.name
           scalar
           required := definition.defaultValue.isNone
@@ -412,7 +464,8 @@ private def buildVariable (definition : VariableDefinition) : Except String Inpu
     .error s!"variable ${definition.name} has a list type; only built-in scalar variables are supported"
 
 /-- Build the model of the named operation in a parsed document. -/
-def buildOperation (schema : Schema) (document : Document) (name : String) :
+def buildOperation (schema : Schema) (document : Document) (name : String)
+    (scalarMappings : List ScalarMapping := []) :
     Except String TypedOperation := do
   let operations := document.definitions.filterMap fun definition =>
     match definition with
@@ -437,12 +490,12 @@ def buildOperation (schema : Schema) (document : Document) (name : String) :
   let fragmentNames := fragments.map (fun fragment => fragment.name)
   ensure (fragmentNames.eraseDups.length == fragmentNames.length)
     "the document declares a fragment name more than once"
-  let variables ← operation.variableDefinitions.mapM buildVariable
+  let variables ← operation.variableDefinitions.mapM (buildVariable schema scalarMappings)
   let variableNames := variables.map (fun input => input.name)
   ensure (variableNames.eraseDups.length == variableNames.length)
     "the operation declares a variable name more than once"
   let rootName ← queryRoot schema
-  let context : Context := { schema, fragments }
+  let context : Context := { schema, fragments, scalarMappings }
   let (state, root) ← buildObject context {} rootName operation.selectionSet
   .ok { name := operationName, root, objects := state.objects, variables := variables.toArray }
 

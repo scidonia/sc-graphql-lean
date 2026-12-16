@@ -45,12 +45,14 @@ def fieldLabel (name : String) : String := "gql_" ++ name
 larger type expression. -/
 def typeAtom : OutputShape → String
   | .scalar kind => kind.leanType
+  | .customScalar mapping => s!"({mapping.leanType})"
   | .object id => s!"GqlObject_{id}"
   | .array element => s!"(Array {typeAtom element})"
   | .nullable inner => s!"(Option {typeAtom inner})"
 
 /-- The Lean type expression of an output shape, without redundant outer parentheses. -/
 def typeExpr : OutputShape → String
+  | .customScalar mapping => mapping.leanType
   | .array element => s!"Array {typeAtom element}"
   | .nullable inner => s!"Option {typeAtom inner}"
   | shape => typeAtom shape
@@ -73,6 +75,7 @@ private partial def nonNullDecoderExpr (shape : OutputShape) : String :=
   | .scalar .boolean => "asBool"
   | .scalar .int => "asInt"
   | .scalar .float => "GqlDecodeFloat"
+  | .customScalar mapping => s!"({mapping.decoder})"
   | .object id => s!"GqlDecodeObject_{id}"
   | .array element => s!"(GqlDecodeArray {decoderExpr element})"
   | .nullable inner => s!"(nullable {nonNullDecoderExpr inner})"
@@ -87,6 +90,7 @@ private def fieldType (field : OutputField) : String :=
 /-- Whether any shape in the operation is a list. -/
 private def shapeUsesArray : OutputShape → Bool
   | .scalar _ => false
+  | .customScalar _ => false
   | .object _ => false
   | .array _ => true
   | .nullable inner => shapeUsesArray inner
@@ -95,6 +99,7 @@ private def shapeUsesArray : OutputShape → Bool
 private def shapeUsesFloat : OutputShape → Bool
   | .scalar .float => true
   | .scalar _ => false
+  | .customScalar _ => false
   | .object _ => false
   | .array element => shapeUsesFloat element
   | .nullable inner => shapeUsesFloat inner
@@ -120,7 +125,7 @@ private def usesFloatOutput (operation : TypedOperation) : Bool :=
 
 /-- Whether any variable needs `GqlEncodeFloat`. -/
 private def usesFloatInput (operation : TypedOperation) : Bool :=
-  operation.variables.any fun input => input.scalar == ScalarKind.float
+  operation.variables.any fun input => input.scalar == .builtin .float
 
 /-! ## Blocks -/
 
@@ -235,35 +240,50 @@ private def encodeValue (scalar : ScalarKind) (value : String) : String :=
 
 /-- The encoder statements for one variable: a required variable is always written, and an
 omittable variable is written only when present, with a nullable payload written as `null` when
-it is present and null. -/
+it is present and null. A mapped custom scalar reads its encoder expression instead of a built-in
+encoding. -/
 private def encodeVariable (input : InputVariable) : List String :=
   let key := stringLiteral input.name
   let access := s!"gqlVariables.{fieldLabel input.name}"
   let pushValue (value : String) : String :=
     s!"gqlMembers := gqlMembers.push ({key}, {value})"
   if input.required then
-    if input.scalar == ScalarKind.float then
+    match input.scalar with
+    | .builtin .float =>
       ["  let gqlEncoded ← GqlEncodeFloat " ++ access
       , "  " ++ pushValue "gqlEncoded"]
-    else
-      ["  " ++ pushValue (encodeValue input.scalar access)]
+    | .builtin kind =>
+      ["  " ++ pushValue (encodeValue kind access)]
+    | .custom mapping =>
+      ["  let gqlEncoded ← (" ++ mapping.encoder ++ ") " ++ access
+      , "  " ++ pushValue "gqlEncoded"]
   else
     let header :=
       ["  match " ++ access ++ " with", "  | .omitted => pure ()", "  | .present gqlValue =>"]
     let body :=
       if input.nullable then
         ["      match gqlValue with", "      | none => " ++ pushValue "Json.null"] ++
-          (if input.scalar == ScalarKind.float then
+          match input.scalar with
+          | .builtin .float =>
             ["      | some gqlNumber => do"
             , "          let gqlEncoded ← GqlEncodeFloat gqlNumber"
             , "          " ++ pushValue "gqlEncoded"]
-          else
-            ["      | some gqlText => " ++ pushValue (encodeValue input.scalar "gqlText")])
-      else if input.scalar == ScalarKind.float then
-        ["      let gqlEncoded ← GqlEncodeFloat gqlValue"
-        , "      " ++ pushValue "gqlEncoded"]
+          | .builtin kind =>
+            ["      | some gqlText => " ++ pushValue (encodeValue kind "gqlText")]
+          | .custom mapping =>
+            ["      | some gqlCustom => do"
+            , "          let gqlEncoded ← (" ++ mapping.encoder ++ ") gqlCustom"
+            , "          " ++ pushValue "gqlEncoded"]
       else
-        ["      " ++ pushValue (encodeValue input.scalar "gqlValue")]
+        match input.scalar with
+        | .builtin .float =>
+          ["      let gqlEncoded ← GqlEncodeFloat gqlValue"
+          , "      " ++ pushValue "gqlEncoded"]
+        | .builtin kind =>
+          ["      " ++ pushValue (encodeValue kind "gqlValue")]
+        | .custom mapping =>
+          ["      let gqlEncoded ← (" ++ mapping.encoder ++ ") gqlValue"
+          , "      " ++ pushValue "gqlEncoded"]
     header ++ body
 
 /-- The variables structure and its encoder. Every operation gets both, so a query with no
