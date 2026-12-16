@@ -1786,7 +1786,8 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "dependsOn": [
         "CG1",
         "CG2",
-        "CG3"
+        "CG3",
+        "CH1"
       ],
       "consumes": [
         "LANG",
@@ -1799,7 +1800,9 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "ownedPaths": [
         "codegen/",
         "tests/codegen/",
-        "fixtures/codegen/"
+        "fixtures/codegen/",
+        "tests/codegen-corpus/",
+        "fixtures/codegen-corpus/"
       ],
       "profile": "Standard",
       "workflow": "build-first",
@@ -1810,6 +1813,35 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
         "the remaining unsupported features are listed with counts as follow-up scope"
       ],
       "commit": "codegen: sweep a spec corpus for conformance"
+    },
+    {
+      "id": "CH1",
+      "title": "Codegen corpus harness over vendored spec corpora",
+      "outcome": "Two MIT-licensed GraphQL corpora are vendored with attribution, license text and provenance: the graphql-conformance arbitrary corpus (a tracked subset of schemas, operations and variables) and the graphql-tla spec fixtures. A check harness runs the codegen library over every tracked case and classifies the outcome of each pipeline stage (schema parse, operation parse, validation, model build, render), printing counts per category and the remaining unsupported features, with no unhandled failure; a representative sample of generated modules compiles.",
+      "dependsOn": [
+        "L6"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES",
+        "SCHEMA-SDL",
+        "VALID",
+        "RESP",
+        "GEN"
+      ],
+      "ownedPaths": [
+        "tests/codegen-corpus/",
+        "fixtures/codegen-corpus/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "the tracked corpus carries the upstream repositories, commit ids, retrieval date, license text and the selection rule",
+        "the harness runs every case and prints a classification summary over the pipeline stages; no unhandled failure; every refusal names its diagnostic",
+        "a representative sample of generated modules compiles",
+        "the remaining unsupported features are listed with counts as follow-up scope"
+      ],
+      "commit": "tests: sweep codegen over a vendored GraphQL spec corpus"
     }
   ]
 }
