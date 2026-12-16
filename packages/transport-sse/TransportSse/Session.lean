@@ -244,11 +244,15 @@ def openSubscription {Connection CarrierError : Type}
         head
         next? := do
           match ← pull.nextEvent? with
-          | .error cause => pure (.error (.read cause))
+          | .error cause => do
+              pull.finish
+              pure (.error (.read cause))
           | .ok none => pure (.ok none)
           | .ok (some event) =>
             match GraphQL.Protocol.Sse.Stream.apply (← stream.get) event with
-            | .error error => pure (.error (.decode error))
+            | .error error => do
+                pull.finish
+                pure (.error (.decode error))
             | .ok (advanced, decoded) => do
                 stream.set advanced
                 -- A terminal event ends the protocol stream. Stop pulling so a later pull
@@ -275,21 +279,29 @@ private def applyIncremental (pull : Pull CarrierError)
   match event.eventType with
   | "next" =>
     match Json.parse event.data with
-    | .error message => pure (.error (.merge (.malformedPayload message)))
+    | .error message => do
+        pull.finish
+        pure (.error (.merge (.malformedPayload message)))
     | .ok json =>
       match ← merged.get with
       | some current =>
         match GraphQL.Incremental.decodeSubsequent json with
-        | .error error => pure (.error (.merge error))
+        | .error error => do
+            pull.finish
+            pure (.error (.merge error))
         | .ok subsequent =>
           match GraphQL.Incremental.apply current subsequent with
-          | .error error => pure (.error (.merge error))
+          | .error error => do
+              pull.finish
+              pure (.error (.merge error))
           | .ok advanced => do
               merged.set (some advanced)
               pure (.ok (some advanced))
       | none =>
         match GraphQL.Incremental.decodeInitial json with
-        | .error error => pure (.error (.merge error))
+        | .error error => do
+            pull.finish
+            pure (.error (.merge error))
         | .ok initial => do
             let started := GraphQL.Incremental.start initial
             merged.set (some started)
@@ -298,18 +310,25 @@ private def applyIncremental (pull : Pull CarrierError)
     if event.data.isEmpty then do
       pull.finish
       pure (.ok none)
-    else
+    else do
+      pull.finish
       pure (.error (.decode .completeCarriesData))
   | "error" =>
     match Json.parse event.data with
-    | .error message => pure (.error (.merge (.malformedPayload message)))
+    | .error message => do
+        pull.finish
+        pure (.error (.merge (.malformedPayload message)))
     | .ok json =>
       match GraphQL.Response.decodeResponseJson json with
-      | .error error => pure (.error (.merge (.malformedPayload error.message)))
+      | .error error => do
+          pull.finish
+          pure (.error (.merge (.malformedPayload error.message)))
       | .ok response => do
           pull.finish
           pure (.error (.streamError response))
-  | other => pure (.error (.decode (.unsupportedEventType other)))
+  | other => do
+      pull.finish
+      pure (.error (.decode (.unsupportedEventType other)))
 
 /-- One incremental response: the response head and the operations a caller drives. `next?` pulls
 the next applied merge state, `state` is the reconnection state committed at the last pull, and
@@ -350,7 +369,9 @@ def openIncremental {Connection CarrierError : Type}
         head
         next? := do
           match ← pull.nextEvent? with
-          | .error cause => pure (.error (.read cause))
+          | .error cause => do
+              pull.finish
+              pure (.error (.read cause))
           | .ok none => pure (.ok none)
           | .ok (some event) => applyIncremental pull merged event
         state := pull.reconnection

@@ -360,7 +360,6 @@ private def withPeer (label : String) (mode : String)
     catch error => do
       requireCleanup label (← removeTempReporting tempDir)
       throw (IO.userError s!"the loopback peer could not be started: {error}")
-  let timeoutStarted ← IO.mkRef false
   let stopped ← IO.mkRef (none : Option (Array String))
   let stopPeer : IO (Array String) := do
     match ← stopped.get with
@@ -371,7 +370,7 @@ private def withPeer (label : String) (mode : String)
         pure failures
   let deadline := (← IO.monoMsNow) + millis
   let readRow (limit : Nat) : IO String :=
-    boundedReadLine label millis deadline stopPeer (timeoutStarted.set true) child.stdout limit
+    boundedReadLine label millis deadline stopPeer (pure ()) child.stdout limit
   try
     let portRow ← readRow 128
     let text := portRow.trimAscii.toString

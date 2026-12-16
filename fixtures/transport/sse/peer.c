@@ -69,9 +69,6 @@ static const char *sse2_sub2 =
     "\"errors\":[{\"message\":\"friend unavailable\",\"path\":[\"hero\",\"friends\",1]}],"
     "\"hasNext\":false}";
 
-static const char *sse3_payload =
-    "{\"data\":\n{\"heroUpdated\":{\"id\":\"1\",\"name\":\"R2-D2\"}}}";
-
 static const char *sse4_first =
     "id: first-event\nretry: 1500\nevent: next\ndata: {\"data\":{\"event\":\"first\"}}\n\n"
     "event: complete\ndata: \n\n";
