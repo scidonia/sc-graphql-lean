@@ -1,0 +1,50 @@
+query RepositoryIssues($owner: String!, $name: String!, $pageSize: Int!, $after: String, $orderBy: IssueOrder!, $query: String!, $searchType: SearchType!) {
+  repository(owner: $owner, name: $name) {
+    id
+    nameWithOwner
+    createdAt
+    url
+    issues(first: $pageSize, after: $after, orderBy: $orderBy) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        __typename
+        id
+        number
+        title
+        createdAt
+        url
+        author {
+          __typename
+          login
+          ... on User {
+            name
+            createdAt
+          }
+          ... on Organization {
+            name
+          }
+          ... on Bot {
+            id
+          }
+        }
+      }
+    }
+  }
+  search(query: $query, type: $searchType, first: 5) {
+    nodes {
+      __typename
+      ... on Issue {
+        id
+        number
+        title
+      }
+      ... on Repository {
+        id
+        nameWithOwner
+      }
+    }
+  }
+}
