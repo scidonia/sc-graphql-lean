@@ -1688,6 +1688,128 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
         "a modern-media-type 4xx request error"
       ],
       "commit": "tests: add the end-to-end generated round trip"
+    },
+    {
+      "id": "CG1",
+      "title": "Codegen value types and custom-scalar extension",
+      "outcome": "codegen generates typed Lean for operations whose outputs or variables use custom scalars through a public caller-supplied scalar mapping (each scalar: Lean type, decoder, encoder) exposed by the Codegen library so a downstream client package can supply its own scalar types; enums (open output decoding with an `other` fallback, closed input encoding); input objects with presence-aware variable encoding (nested inputs, list fields, defaults, omittable nullable fields); list and nested variable types; and named mutation operations. An unmapped custom scalar is a generation diagnostic, and generated modules compile.",
+      "dependsOn": [
+        "L6"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES",
+        "SCHEMA-SDL",
+        "VALID",
+        "RESP",
+        "GEN"
+      ],
+      "ownedPaths": [
+        "codegen/",
+        "tests/codegen/",
+        "fixtures/codegen/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "codegen generates a fixture operation using a mapped custom scalar in output and variables, enums in output and input, nested input objects with defaults and nullable fields, list variables, and a mutation with an input-object variable; the generated module compiles",
+        "the check decodes enum output values including an unknown value into the fallback and a custom scalar through its mapped decoder, encodes variables with absent fields omitted, present nulls kept, and nested/list/enum/input values faithfully, and confirms the mutation document text",
+        "an unmapped custom scalar is refused with a diagnostic and no output is written",
+        "regeneration produces no diff"
+      ],
+      "commit": "codegen: cover custom scalars, enums, input objects, and mutations"
+    },
+    {
+      "id": "CG2",
+      "title": "Codegen abstract types and inline fragments",
+      "outcome": "codegen generates a `__typename`-discriminated sum type for selections on interface and union types (common fields plus a variant per selected concrete type and an `other` fallback carrying the typename and common fields), supports inline fragments on concrete types and named fragments on compatible other types anywhere in a selection, and selects `__typename` in the generated document text; generated modules compile and decode each selected variant and an unknown-typename fallback.",
+      "dependsOn": [
+        "CG1"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES",
+        "SCHEMA-SDL",
+        "VALID",
+        "RESP",
+        "GEN"
+      ],
+      "ownedPaths": [
+        "codegen/",
+        "tests/codegen/",
+        "fixtures/codegen/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "codegen generates a fixture selection on an interface and a union with common fields, inline fragments for concrete types, and a named fragment on a concrete type; the generated document contains `__typename` and the module compiles",
+        "the check decodes a response for each selected concrete variant and an unselected or unknown typename into the fallback carrying the typename and common fields",
+        "existing generated-operation checks still pass"
+      ],
+      "commit": "codegen: cover interfaces, unions, and inline fragments"
+    },
+    {
+      "id": "CG3",
+      "title": "Codegen on the published GitHub schema",
+      "outcome": "The published GitHub GraphQL schema is tracked with its source and retrieval date, and codegen generates typed Lean for real GitHub operations under a documented GitHub custom-scalar mapping supplied through the public extension configuration: a query using pagination, an enum argument, custom scalars, and an interface or union selection, and a mutation with an input-object variable. The generated modules compile, recorded-shape responses decode, the codegen time on the full schema is recorded, and the schema's well-formedness diagnostics are documented as not a codegen gate.",
+      "dependsOn": [
+        "CG1",
+        "CG2"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES",
+        "SCHEMA-SDL",
+        "VALID",
+        "RESP",
+        "GEN"
+      ],
+      "ownedPaths": [
+        "codegen/",
+        "tests/codegen/",
+        "fixtures/codegen/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a GitHub query with pagination, an enum argument, custom scalars, and an abstract-type selection generates, compiles, and decodes a recorded-shape response",
+        "a GitHub mutation with an input-object variable generates and compiles",
+        "the GitHub schema fixture carries its URL and retrieval date, and the documented scalar mapping names every custom scalar the operations use",
+        "the codegen command, its wall-clock time on the full schema, and the `Schema.wellFormed` diagnostics (8 interface-deprecation mismatches) are recorded"
+      ],
+      "commit": "codegen: generate GitHub operations against the published schema"
+    },
+    {
+      "id": "CG4",
+      "title": "Codegen conformance sweep over a spec corpus",
+      "outcome": "A tracked, attributed GraphQL schema-and-operation corpus (the MIT-licensed graphql-conformance arbitrary corpus and graphql-tla spec fixtures) is swept by codegen: every case is classified as generated or refused with a specific documented diagnostic, with no unclassified failure, and a documented summary reports the counts per outcome and the remaining unsupported features; a representative sample of generated modules compiles.",
+      "dependsOn": [
+        "CG1",
+        "CG2",
+        "CG3"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES",
+        "SCHEMA-SDL",
+        "VALID",
+        "RESP",
+        "GEN"
+      ],
+      "ownedPaths": [
+        "codegen/",
+        "tests/codegen/",
+        "fixtures/codegen/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "the tracked corpus carries its sources, license text, and retrieval date",
+        "the sweep runs every case and prints a classification summary (generated, each refusal diagnostic, unclassified failure) with no unclassified failure",
+        "a representative sample of generated modules compiles",
+        "the remaining unsupported features are listed with counts as follow-up scope"
+      ],
+      "commit": "codegen: sweep a spec corpus for conformance"
     }
   ]
 }
