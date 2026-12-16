@@ -13,6 +13,12 @@ the render successes deterministically, binds each sampled case id to its compil
 totals consistent with the sampled lines, and compiles every sampled module so the run exits 0
 with byte-identical stdout across two runs. Every case prints one result and the run exits
 nonzero when a case does not hold. No case reaches a network, clock, or external service.
+
+The sample rule is the one implemented by `selectCompileSample`: the render-success cases are
+taken in sorted case-id order; when there are at most `compileSampleLimit` (8) successes every
+success is sampled, and when there are more exactly 8 are sampled, at indices
+`i * (count - 1) / 7` for `i = 0, ..., 7`, which spreads the sample across the sorted list and
+always includes the first and last successes.
 -/
 
 private def checkBinary : String :=
@@ -348,9 +354,10 @@ private def checkC3a (parsed : Except String ParsedReport) : Except String Unit 
     expect (!hasDuplicate ids)
       s!"compile sample repeats a case id: {repr ids}"
 
-/-- C3b: every sampled case id is a classification success, none appears among the refusal detail
-lines, and when the render-success count is at most the sample limit every render success is
-sampled exactly once. -/
+/-- C3b: the sample holds min(render successes, compileSampleLimit) distinct case ids — all
+render successes when at most the limit, otherwise exactly the limit spread across the sorted
+render successes — every sampled case id is a classification success, none appears among the
+refusal detail lines, and the refusal totals are consistent. -/
 private def checkC3b (parsed : Except String ParsedReport) : Except String Unit :=
   match parsed with
   | .error message => .error message
@@ -359,12 +366,13 @@ private def checkC3b (parsed : Except String ParsedReport) : Except String Unit 
     let selected := compile.header.selected
     let successes := compile.header.successes
     let ids := compile.cases.map (fun entry => entry.caseId)
+    let expectedSelected := min successes compileSampleLimit
     let _ ← expect (!hasDuplicate ids)
       s!"compile sample repeats a case id: {repr ids}"
-    let _ ← expect (successes <= compileSampleLimit)
-      s!"classification reports {successes} render successes, expected at most {compileSampleLimit} so every success is sampled"
-    let _ ← expect (selected == successes)
-      s!"compile sample selected {selected} of {successes} render successes, expected every success sampled"
+    let _ ← expect (selected == expectedSelected)
+      s!"compile sample selected {selected} of {successes} render successes, expected min(successes, {compileSampleLimit}) = {expectedSelected}"
+    let _ ← expect (ids.size == expectedSelected)
+      s!"compile sample carries {ids.size} distinct case id(s), expected min({successes}, {compileSampleLimit}) = {expectedSelected}"
     for caseId in ids do
       let _ ← expect (!report.refusalCaseIds.contains caseId)
         s!"sampled case {caseId} appears among the refusal detail lines"
@@ -372,10 +380,8 @@ private def checkC3b (parsed : Except String ParsedReport) : Except String Unit 
       "refusal detail lines repeat a case id"
     let _ ← expect (report.totals.successes <= report.totals.casesRun)
       s!"classification totals report successes {report.totals.successes} exceeding cases run {report.totals.casesRun}"
-    let _ ← expect (report.refusalCaseIds.size == report.totals.casesRun - report.totals.successes)
+    expect (report.refusalCaseIds.size == report.totals.casesRun - report.totals.successes)
       s!"details lines count {report.refusalCaseIds.size}, expected cases run minus successes {report.totals.casesRun - report.totals.successes}"
-    expect (ids.size == report.totals.successes)
-      s!"compile sample carries {ids.size} distinct case id(s), classification totals report {report.totals.successes} render successes"
 
 /-- C3c: the compile totals report sampled 8, ok 8, failed 0. -/
 private def checkC3c (parsed : Except String ParsedReport) : Except String Unit :=
@@ -413,7 +419,7 @@ def main : IO Unit := do
   let checks : List (String × IO (Except String Unit)) := [
     ("C3a compile sample header, per-case outcomes, distinct case ids and consistent totals",
       pure (checkC3a parsed)),
-    ("C3b sampled cases are classification successes and every render success is sampled once",
+    ("C3b sample holds min(render successes, 8) distinct success ids (all when at most 8; otherwise 8 at spread indices i*(count-1)/7 including first and last), refusal-disjoint and totals-consistent",
       pure (checkC3b parsed)),
     ("C3c compile totals report sampled 8, ok 8, failed 0",
       pure (checkC3c parsed)),

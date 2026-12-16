@@ -25,7 +25,9 @@ private def expectedStageLabels : List String :=
   ["schemaParse", "opParse", "validation", "modelBuild", "render"]
 private def detailStageLabels : List String :=
   ["opParse", "validation", "modelBuild", "render"]
-private def expectedSuccesses : Nat := 8
+-- The swept corpus (251 conformance queries + 27 graphql-tla fixtures) yields 75 render
+-- successes at the codegen generator.
+private def expectedSuccesses : Nat := 75
 
 /-- Fail unless `condition` holds, reporting `message`. -/
 private def expect (condition : Bool) (message : String) : Except String Unit :=
@@ -328,7 +330,7 @@ private def readManifestCounts : IO (Except String Nat) := do
     pure (.error s!"could not read {manifestPath}: {error.toString}")
 
 /-- C2c: cases run equals the manifest's conformance query count plus TLA fixture count, and
-successes equals eight. -/
+successes equals the pinned render-success count. -/
 private def checkCasesAgainstManifest (parsed : Except String ParsedSummary) :
     IO (Except String Unit) := do
   match parsed with
@@ -399,7 +401,7 @@ def main : IO Unit := do
       pure (checkStages parsed)),
     ("C2b totals report zero unhandled and every case classified, with no unhandled detail line",
       pure (checkTotalsInternal parsed)),
-    ("C2c cases run matches manifest conformanceQueries + tlaFixtures and successes equals 8",
+    ("C2c cases run matches manifest conformanceQueries + tlaFixtures and successes equals the pinned count",
       checkCasesAgainstManifest parsed),
     ("C2d details bind case id, allowed stage, reported category, and non-empty diagnostic, with category counts summing to cases run minus successes",
       pure (checkDetails parsed)),
