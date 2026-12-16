@@ -13,7 +13,8 @@ encoder in `Generated`.
 Every case prints one result and the run exits nonzero when a case does not hold. The cases read
 the tracked `fixtures/codegen/` inputs and write only into a temporary directory. Build the
 executable and compile `fixtures/codegen/Generated.lean` into a directory on `LEAN_PATH` before
-running the check; no case reaches a network, clock, or external service.
+running the check. The check itself also verifies that every tracked generated module under
+`fixtures/codegen/` compiles; no case reaches a network, clock, or external service.
 -/
 
 open Lean (Json)
@@ -598,6 +599,40 @@ private def checkFilteredEventsGeneration : IO (Except String Unit) := do
       expect (filteredOperationText.toUTF8 == trackedOperation)
         s!"the embedded operation differs from {filteredOperationFixture}"
 
+/-- Actor: a maintainer running the codegen check from the repository root.
+Boundary: the check run itself, which enumerates every tracked generated module under
+`fixtures/codegen/` and compiles each one with the Lean compiler through `IO.Process.output`.
+Outcome: the enumeration includes every tracked generated module without pinning the set closed,
+and each enumerated module's compiler invocation exits 0 and writes its requested olean in the
+scenario's temporary directory. -/
+private def checkFixtureModules : IO (Except String Unit) := do
+  let fixtureDirectory : System.FilePath := "fixtures/codegen"
+  let entries ← System.FilePath.readDir fixtureDirectory
+  let modules := (entries.map fun entry => entry.fileName).filter fun name =>
+    name.startsWith "Generated" && name.endsWith ".lean"
+  let sortedModules := modules.qsort fun a b => a < b
+  let tracked :=
+    ["Generated.lean", "GeneratedAddEvent.lean", "GeneratedEvent.lean",
+      "GeneratedFilteredEvents.lean", "GeneratedListOps.lean", "GeneratedTournament.lean"]
+  let missing := tracked.filter fun name => !sortedModules.contains name
+  if !missing.isEmpty then
+    return .error s!"the generated-module enumeration missed {repr missing}; it found {repr sortedModules}"
+  IO.FS.withTempDir fun directory => do
+    for name in sortedModules do
+      let source := fixtureDirectory / name
+      let olean := directory / s!"{name}.olean"
+      let run ← IO.Process.output {
+        cmd := "lean"
+        args := #["-o", olean.toString, source.toString]
+        cwd := some "."
+      }
+      if run.exitCode != 0 then
+        return .error s!"{name} did not compile (exit {run.exitCode}): {run.stderr}"
+      let oleanExists ← olean.pathExists
+      if !oleanExists then
+        return .error s!"{name} compiled with exit 0 but produced no {olean}"
+    pure (.ok ())
+
 def main : IO Unit := do
   let checks : List (String × IO (Except String Unit)) := [
     ("CG1 an undefined variable is rejected before generation", checkUndefinedVariable),
@@ -622,7 +657,8 @@ def main : IO Unit := do
     ("VT17 the mutation operation generates through the public CLI",
       checkAddEventGeneration),
     ("VT21 a subscription is refused through the public CLI with its own diagnostic",
-      checkSubscriptionRefusal)
+      checkSubscriptionRefusal),
+    ("VT22 every tracked generated module compiles", checkFixtureModules)
   ]
   let mut failures := 0
   for (scenario, check) in checks do
