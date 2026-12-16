@@ -1,0 +1,28 @@
+query Hero($ep: Episode!, $first: Int = 2, $ids: [ID!]!, $filter: Filter = {limit: 10, active: true}, $withFriends: Boolean!) @cached(ttl: 60) {
+  hero(episode: $ep) {
+    name
+    alias: nickname
+    stats(ratio: 1.5, status: ACTIVE, weights: [1, 2.5], nothing: null)
+    friendsConnection(first: $first, after: "cursor\u00E9", note: """
+      alpha
+      beta
+    """) {
+      totalCount
+      edges {
+        node {
+          id
+          greeting(text: "line\nbreak\ttab \"q\" \\ slash \/ \b \f \u00E9 \uD83D\uDE00 π")
+        }
+      }
+    }
+    ... on Character {
+      appearsIn
+    }
+    ...HeroDetails @include(if: $withFriends)
+  }
+}
+
+fragment HeroDetails on Character {
+  id
+  tags
+}

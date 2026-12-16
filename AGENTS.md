@@ -12,6 +12,11 @@
 
 - `GraphQL` is the pure core: language, schema, validation, response, and protocol mappings. It
   imports no runtime adapter and invokes no `IO` action in its pure modules.
+- The protocol mappings use the pure `Http.Value` types (`Method`, `Header`, `Status`, `Url`,
+  `Query`, `Request`, `Response`); the pure `Http.Wire` surface is permitted where a codec's
+  constants are needed, but the mappings perform no HTTP wire framing. They import no
+  `Http.Session`, `Http.Engine`, or transport adapter; naming the pure HTTP core does not imply
+  a transport.
 - A transport adapter or a code generator is its own package. The core does not depend on either.
 - `ROADMAP.md` records the layer order and the work items.
 
@@ -19,6 +24,42 @@
 
 - A check lives under `tests/<area>/` and is run with
   `nix develop "path:$PWD" -c lake env lean --run tests/<area>/Check.lean`.
+- The codegen check is the exception: build `codegen` (`lake -d codegen build`), compile
+  `fixtures/codegen/Generated.lean` into a directory on `LEAN_PATH`, then run the check, which
+  invokes `codegen/.lake/build/bin/codegen`. The stock command above cannot resolve `Generated`.
+- The integration check is a second exception: `tests/integration` is its own Lake package whose
+  default target is the `integration-check` executable. Build it with
+  `nix develop "path:$PWD" -c lake -d tests/integration build`, then run
+  `tests/integration/.lake/build/bin/integration-check` from the repository root, because the
+  check reads its fixtures by relative path.
+- The transport check is a third exception: `tests/transport/ws` is its own Lake package whose
+  default target is the `transport-ws-check` executable. Build it with
+  `nix develop "path:$PWD" -c lake -d tests/transport/ws build`, then run
+  `tests/transport/ws/.lake/build/bin/transport-ws-check` from the repository root or from the
+  package directory; each case compiles the tracked `fixtures/transport/ws/peer.c` with `cc` and
+  starts it on `127.0.0.1`.
+- The LeanIn transport check is a fourth exception: `tests/transport/ws-leanin` is its own Lake
+  package whose default target is the `transport-ws-leanin-check` executable. Build it with
+  `nix develop "path:$PWD" -c lake -d tests/transport/ws-leanin build`, then run
+  `tests/transport/ws-leanin/.lake/build/bin/transport-ws-leanin-check` from the repository
+  root or from the package directory; each case compiles the tracked
+  `fixtures/transport/ws-leanin/peer.c` with `cc` and starts it on `127.0.0.1`.
+- The dependency pin check is a fifth exception: `tests/integration/DepsCheck.lean` is not part
+  of the `integration-check` executable. Run it from the repository root with
+  `nix develop "path:$PWD" -c lake env lean --run tests/integration/DepsCheck.lean`, because it
+  reads the tracked lakefiles and `lake-manifest.json` files by relative path.
+- The SSE transport check is a sixth exception: `tests/transport/sse` is its own Lake package
+  whose default target is the `transport-sse-check` executable. Build it with
+  `nix develop "path:$PWD" -c lake -d tests/transport/sse build`, then run
+  `tests/transport/sse/.lake/build/bin/transport-sse-check` from the repository root or from the
+  package directory; each case compiles the tracked `fixtures/transport/sse/peer.c` with `cc`
+  and starts it on `127.0.0.1`.
+- The service-model check is a seventh exception: `tests/service` is its own Lake package whose
+  default target is the `service-check` executable. Build it with
+  `nix develop "path:$PWD" -c lake -d tests/service build`, then run
+  `tests/service/.lake/build/bin/service-check` from the repository root or from the package
+  directory; the check compiles the tracked `fixtures/service/peer.c` with `cc` and starts it
+  on `127.0.0.1`.
 - A check names the actor, the boundary, and the observable outcome. It exits nonzero on a
   mismatch and prints one result per case.
 - A public route is proved by an executed check over its public entry point. A build or a type

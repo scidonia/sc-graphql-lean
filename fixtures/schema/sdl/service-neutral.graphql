@@ -1,0 +1,126 @@
+"""An example schema for entries, people, and categories."""
+schema @label(text: "schema") {
+  query: Query
+  mutation: Mutation
+  subscription: Subscription
+}
+
+"A timestamp in RFC 3339 form."
+scalar Timestamp @specifiedBy(url: "https://example.invalid/timestamp")
+
+"Attach a label to a definition."
+directive @label(
+  "The label text."
+  text: String!
+  "A relative weight."
+  weight: Int = 1
+) repeatable on SCHEMA | SCALAR | OBJECT | FIELD_DEFINITION | ARGUMENT_DEFINITION | INTERFACE | UNION | ENUM | ENUM_VALUE | INPUT_OBJECT | INPUT_FIELD_DEFINITION
+
+"An object with a stable identity."
+interface Node {
+  "The stable identifier."
+  id: ID!
+}
+
+"An object with a display name."
+interface Named {
+  "The display name."
+  name: String!
+}
+
+"An ordered page request."
+input PageInput {
+  "The maximum number of entries to return."
+  first: Int = 20
+  "An opaque cursor to continue after."
+  after: String
+}
+
+"The kind of an entry."
+enum EntryKind {
+  "A written entry."
+  ARTICLE
+  "A person entry."
+  PERSON @label(text: "person")
+}
+
+"A grouping of related entries."
+type Category implements Node & Named @label(text: "category") {
+  id: ID!
+  name: String!
+  "The entries in this category."
+  entries(
+    "The page request."
+    page: PageInput = {first: 10}
+    "The entry kind to match."
+    kind: EntryKind
+  ): [Entry!]!
+}
+
+"A written entry."
+type Entry implements Node & Named @label(text: "entry") {
+  id: ID!
+  name: String!
+  "When the entry was created."
+  createdAt: Timestamp!
+  "The category the entry belongs to."
+  category: Category
+  "Free-form metadata values."
+  metadata: [String!]
+}
+
+"A person entry."
+type Person implements Node & Named {
+  id: ID!
+  name: String!
+  "A relevance score."
+  score: Float
+}
+
+"One page of entries."
+type EntryPage {
+  entries: [Entry!]!
+  hasNextPage: Boolean!
+}
+
+"The root query object."
+type Query {
+  "Find an entry by identifier."
+  entry("The entry identifier." id: ID!): Entry
+  "List entries matching a page request."
+  entries(page: PageInput, kind: EntryKind): EntryPage!
+  "Find any node by identifier."
+  node(id: ID!): Node
+}
+
+"The root mutation object."
+type Mutation {
+  "Create an entry with a name and an optional category."
+  createEntry(name: String!, category: ID): Entry!
+}
+
+"The root subscription object."
+type Subscription {
+  "Observe newly created entries."
+  entryCreated: Entry!
+}
+
+"Any entry or person."
+union SearchResult = Entry | Person
+
+extend type Entry {
+  "A short summary of the entry."
+  summary: String
+}
+
+extend enum EntryKind {
+  "A category entry."
+  CATEGORY
+}
+
+extend input PageInput {
+  "Whether to include empty entries."
+  includeEmpty: Boolean = false
+}
+
+extend schema @label(text: "schema extension")

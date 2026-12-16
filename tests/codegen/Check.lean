@@ -1,0 +1,363 @@
+import Generated
+
+/-!
+# Code generation behavior checks
+
+Actor: a package consumer of the codegen executable, and a package consumer of the generated
+`GetUser` module.
+
+Boundary: the built `codegen/.lake/build/bin/codegen` executable, invoked through
+`IO.Process.output` from the repository root, and the generated public decoder and variable
+encoder in `Generated`.
+
+Every case prints one result and the run exits nonzero when a case does not hold. The cases read
+the tracked `fixtures/codegen/` inputs and write only into a temporary directory. Build the
+executable and compile `fixtures/codegen/Generated.lean` into a directory on `LEAN_PATH` before
+running the check; no case reaches a network, clock, or external service.
+-/
+
+open Lean (Json)
+open GraphQL.Response
+open Generated_GetUser
+
+private def responseFixture : String := "fixtures/codegen/response.json"
+private def schemaFixture : String := "fixtures/codegen/schema.graphql"
+private def operationFixture : String := "fixtures/codegen/get_user.graphql"
+private def generatedFixture : String := "fixtures/codegen/Generated.lean"
+private def codegenExecutable : String := "./codegen/.lake/build/bin/codegen"
+
+/-- Fail unless `condition` holds, reporting `message`. -/
+private def expect (condition : Bool) (message : String) : Except String Unit :=
+  if condition then .ok () else .error message
+
+/-- Take the value of a present option, or fail with `message`. -/
+private def expectSome {α : Type} (value : Option α) (message : String) : Except String α :=
+  match value with
+  | some value => .ok value
+  | none => .error message
+
+/-- The value of an object member, if the value is an object that has it. -/
+private def objectMember? (json : Json) (name : String) : Option Json :=
+  (json.getObjVal? name).toOption
+
+/-- Read and parse the tracked response fixture, fresh for each case that needs it. -/
+private def loadFixture : IO (Except String Json) := do
+  let text ← IO.FS.readFile responseFixture
+  pure <| match Json.parse text with
+    | .ok json => .ok json
+    | .error message => .error s!"{responseFixture} is not valid JSON: {message}"
+
+/-- Decode a response envelope through the generated public decoder. -/
+private def decodeEnvelope (json : Json) : Except String (Response GqlObject_0) :=
+  match GqlDecode_GetUser json with
+  | .ok response => .ok response
+  | .error error => .error s!"decode failed at {repr error.path}: {error.message}"
+
+/-- The decoded `user` object of a response document. -/
+private def decodedUser (json : Json) : Except String GqlObject_1 := do
+  let response ← decodeEnvelope json
+  let root ← match response.data with
+    | .value root => pure root
+    | .absent => throw "response data is absent, expected a present value"
+    | .null => throw "response data is null, expected a present value"
+  expectSome root.gql_user "user decoded to null, expected an object"
+
+/-- Run the built executable with the repository root as its working directory. -/
+private def runCodegen (schema operation operationName output : String) :
+    IO IO.Process.Output :=
+  IO.Process.output {
+    cmd := codegenExecutable
+    args := #[schema, operation, operationName, output]
+    cwd := some "."
+  }
+
+/-- Derive an operation by one textual replacement, refusing a derivation that changed nothing
+or did not produce the replacement. -/
+private def derive (source : String) (needle replacement label : String) :
+    Except String String := do
+  let derived := source.replace needle replacement
+  if derived == source then
+    throw s!"deriving {label} changed nothing; the tracked operation does not contain {repr needle}"
+  if !derived.contains replacement then
+    throw s!"deriving {label} did not produce {repr replacement}"
+  pure derived
+
+/-- Actor: a package consumer invoking the built executable.
+Boundary: the codegen CLI over an operation derived from the tracked one by renaming only the
+`user(id: $id)` variable use to `$missingId`.
+Outcome: the CLI exits nonzero with a variable-validation diagnostic and does not create the
+requested output file. -/
+private def checkUndefinedVariable : IO (Except String Unit) := do
+  let source ← IO.FS.readFile operationFixture
+  match derive source "user(id: $id)" "user(id: $missingId)" "the undefined-variable operation" with
+  | .error message => pure (.error message)
+  | .ok derived =>
+    IO.FS.withTempDir fun directory => do
+      let operation := directory / "undefined_variable.graphql"
+      let output := directory / "undefined_variable.lean"
+      IO.FS.writeFile operation derived
+      let run ← runCodegen schemaFixture operation.toString "GetUser" output.toString
+      let wroteOutput ← output.pathExists
+      pure do
+        let _ ← expect (run.exitCode != 0)
+          "the CLI accepted user(id: $missingId) with exit 0; an undefined variable must be rejected"
+        let _ ← expect (!wroteOutput)
+          s!"the CLI wrote {output} for an operation with an undefined variable"
+        let _ ← expect (run.stderr.contains "variable rules")
+          s!"the diagnostic did not name variable validation: {run.stderr}"
+        expect (run.stderr.contains "missingId")
+          s!"the diagnostic did not name the undefined variable: {run.stderr}"
+
+/-- Actor: a package consumer decoding the tracked response fixture through the generated public
+decoder.
+Boundary: `GqlDecode_GetUser`.
+Outcome: `displayName: name` decodes from the response key `displayName`, not the field-name
+decoy, and the same merged friend carries both the direct `id` and the fragment's aliased
+`displayName` selection. -/
+private def checkAliasBinding : IO (Except String Unit) := do
+  match ← loadFixture with
+  | .error message => pure (.error message)
+  | .ok json =>
+    match decodeEnvelope json with
+    | .error message => pure (.error message)
+    | .ok response =>
+      pure do
+        let root ← match response.data with
+          | .value root => pure root
+          | .absent => throw "response data is absent, expected the fixture's value"
+          | .null => throw "response data is null, expected the fixture's value"
+        let user ← expectSome root.gql_user "user decoded to null, expected an object"
+        let _ ← expect (user.gql_id == "user-1") s!"user id was {user.gql_id}, expected user-1"
+        let _ ← expect (user.gql_displayName == "alias-ada")
+          s!"the displayName projection was {user.gql_displayName}, expected the response key displayName's value alias-ada"
+        let friends ← expectSome user.gql_friends
+          "friends decoded to null, expected the fixture's list"
+        let firstSlot ← expectSome friends[0]? "friends has no element 0"
+        let first ← expectSome firstSlot "friends[0] decoded to null, expected the merged friend"
+        let _ ← expect (first.gql_id == "friend-1")
+          s!"the merged friend's id was {first.gql_id}, expected friend-1"
+        expect (first.gql_displayName == "friend-alias")
+          s!"the merged friend's displayName was {first.gql_displayName}, expected friend-alias"
+
+/-- Remove only the `nickname` member of the fixture's `user` object, from a fresh parsed copy. -/
+private def removeNickname (envelope : Json) : Except String Json := do
+  let data ← envelope.getObjVal? "data"
+  let user ← data.getObjVal? "user"
+  let members ← Json.getObj? user
+  match members.get? "nickname" with
+  | none => throw "the fixture's user has no nickname member to remove"
+  | some _ =>
+    let userWithout := Json.obj (members.erase "nickname")
+    pure (envelope.setObjVal! "data" (data.setObjVal! "user" userWithout))
+
+/-- Actor: a package consumer decoding a generated response and reading the conditional
+`nickname` field.
+Boundary: `GqlDecode_GetUser`.
+Outcome: the fixture's present `null` member decodes as present null, and a fresh copy with only
+that member removed decodes as omitted. -/
+private def checkNicknamePresence : IO (Except String Unit) := do
+  match ← loadFixture with
+  | .error message => pure (.error message)
+  | .ok json =>
+    pure do
+      let presentUser ← decodedUser json
+      match presentUser.gql_nickname with
+      | .present none => pure ()
+      | state => throw s!"a present null nickname decoded to {repr state}, expected present null"
+      let omittedJson ← removeNickname json
+      let omittedUser ← decodedUser omittedJson
+      match omittedUser.gql_nickname with
+      | .omitted => pure ()
+      | state => throw s!"a removed nickname member decoded to {repr state}, expected omitted"
+
+/-- Actor: a package consumer decoding the tracked response envelope through the generated
+public decoder.
+Boundary: `GqlDecode_GetUser`.
+Outcome: the partial data keeps the user, the first friend, and the null list element, and the
+decoded envelope keeps the error's exact typed path `field "user"`, `field "friends"`,
+`index 1`, its source location, and the top-level extensions. -/
+private def checkPartialData : IO (Except String Unit) := do
+  match ← loadFixture with
+  | .error message => pure (.error message)
+  | .ok json =>
+    match decodeEnvelope json with
+    | .error message => pure (.error message)
+    | .ok response =>
+      pure do
+        let root ← match response.data with
+          | .value root => pure root
+          | .absent => throw "response data is absent, expected the fixture's partial data"
+          | .null => throw "response data is null, expected the fixture's partial data"
+        let user ← expectSome root.gql_user "user decoded to null, expected the fixture's user"
+        let friends ← expectSome user.gql_friends
+          "friends decoded to null, expected the fixture's list"
+        let _ ← expect (friends.size == 2)
+          s!"friends had {friends.size} elements, expected the fixture's two"
+        let secondSlot ← expectSome friends[1]? "friends has no element 1"
+        let _ ← expect (secondSlot.isNone)
+          "friends[1] decoded to an object, expected the fixture's null element"
+        let firstSlot ← expectSome friends[0]? "friends has no element 0"
+        let first ← expectSome firstSlot "friends[0] decoded to null, expected the fixture's friend"
+        let _ ← expect (first.gql_id == "friend-1")
+          s!"the first friend's id was {first.gql_id}, expected friend-1"
+        let expectedPath : Path := #[.field "user", .field "friends", .index 1]
+        let _ ← expect (response.errors.size == 1)
+          s!"the envelope held {response.errors.size} errors, expected one"
+        let error ← expectSome response.errors[0]? "the envelope held no error"
+        let _ ← expect (error.path == expectedPath)
+          s!"the error path was {repr error.path}, expected {repr expectedPath}"
+        let expectedLocations : Array Location := #[{ line := 12, column := 5 }]
+        let _ ← expect (error.locations == expectedLocations)
+          s!"the error locations were {repr error.locations}, expected {repr expectedLocations}"
+        let expectedExtensions := json.getObjValD "extensions"
+        expect (response.extensions == some expectedExtensions)
+          "the envelope did not retain the fixture's top-level extensions"
+
+/-- Encode typed variables and parse the emitted JSON text back into a value. -/
+private def encodeVariables (variables : GqlVariables_GetUser) : Except String Json := do
+  let encoded ← GqlEncodeVariables_GetUser variables
+  match Json.parse encoded.compress with
+  | .ok json => pure json
+  | .error message => .error s!"the encoder emitted invalid JSON: {message}"
+
+/-- Actor: a package consumer constructing the generated typed variables value.
+Boundary: `GqlEncodeVariables_GetUser`.
+Outcome: an omitted defaulted `$limit` and an omitted nullable `$status` produce no member, a
+supplied `$limit` produces its exact numeric member, and an explicitly present null `$status`
+produces a `status` member with a JSON null. -/
+private def checkVariableEncoding : IO (Except String Unit) := do
+  let base : GqlVariables_GetUser := {
+    gql_id := "user-1"
+    gql_withNickname := true
+    gql_limit := .omitted
+    gql_status := .omitted
+  }
+  pure do
+    let omitted ← encodeVariables base
+    let idValue ← expectSome (objectMember? omitted "id")
+      "the encoded variables omit the required id member"
+    let _ ← expect (idValue == Json.str "user-1")
+      s!"the encoded id was {idValue.compress}, expected user-1"
+    let withNickname ← expectSome (objectMember? omitted "withNickname")
+      "the encoded variables omit the required withNickname member"
+    let _ ← expect (withNickname == Json.bool true)
+      s!"the encoded withNickname was {withNickname.compress}, expected true"
+    let _ ← expect ((objectMember? omitted "limit").isNone)
+      "an omitted defaulted $limit produced a limit member"
+    let _ ← expect ((objectMember? omitted "status").isNone)
+      "an omitted nullable $status produced a status member"
+    let withLimit ← encodeVariables { base with gql_limit := .present 25 }
+    let limitValue ← expectSome (objectMember? withLimit "limit")
+      "a supplied $limit produced no limit member"
+    let _ ← expect (limitValue == Json.num 25)
+      s!"the encoded limit was {limitValue.compress}, expected 25"
+    let withNullStatus ← encodeVariables { base with gql_status := .present none }
+    let statusValue ← expectSome (objectMember? withNullStatus "status")
+      "an explicitly present null $status produced no status member"
+    expect (statusValue == Json.null)
+      s!"the encoded status was {statusValue.compress}, expected null"
+
+/-- Actor: a package consumer invoking the built executable twice.
+Boundary: the codegen CLI with the tracked schema, operation, and `GetUser` operation name,
+writing to two distinct temporary output paths.
+Outcome: both invocations exit zero, the two raw output byte arrays are equal, and they equal
+the tracked checked-in generated module. -/
+private def checkRegeneration : IO (Except String Unit) := do
+  IO.FS.withTempDir fun directory => do
+    let first := directory / "first.lean"
+    let second := directory / "second.lean"
+    let firstRun ← runCodegen schemaFixture operationFixture "GetUser" first.toString
+    if firstRun.exitCode != 0 then
+      return .error s!"the first invocation exited {firstRun.exitCode}: {firstRun.stderr}"
+    let secondRun ← runCodegen schemaFixture operationFixture "GetUser" second.toString
+    if secondRun.exitCode != 0 then
+      return .error s!"the second invocation exited {secondRun.exitCode}: {secondRun.stderr}"
+    let firstExists ← first.pathExists
+    if !firstExists then
+      return .error s!"the first invocation exited zero but wrote no {first}"
+    let secondExists ← second.pathExists
+    if !secondExists then
+      return .error s!"the second invocation exited zero but wrote no {second}"
+    let firstBytes ← IO.FS.readBinFile first
+    let secondBytes ← IO.FS.readBinFile second
+    let trackedBytes ← IO.FS.readBinFile generatedFixture
+    pure do
+      let _ ← expect (firstBytes == secondBytes)
+        s!"the two invocations differ ({firstBytes.size} and {secondBytes.size} bytes)"
+      expect (firstBytes == trackedBytes)
+        s!"the invocation differs from the tracked {generatedFixture} ({firstBytes.size} and {trackedBytes.size} bytes)"
+
+/-- Run the CLI on one derived operation and assert the generator-boundary refusal: nonzero
+exit, no output artifact, and the diagnostic for that unsupported shape rather than a parse or
+validation failure. -/
+private def checkRefusal (directory : System.FilePath) (label derived fileStem diagnostic :
+    String) : IO (Except String Unit) := do
+  let operation := directory / s!"{fileStem}.graphql"
+  let output := directory / s!"{fileStem}.lean"
+  IO.FS.writeFile operation derived
+  let run ← runCodegen schemaFixture operation.toString "GetUser" output.toString
+  let wroteOutput ← output.pathExists
+  pure do
+    let _ ← expect (run.exitCode != 0) s!"{label}: the CLI accepted the operation with exit 0"
+    let _ ← expect (!wroteOutput)
+      s!"{label}: the CLI wrote {output} for a refused operation"
+    expect (run.stderr.contains diagnostic)
+      s!"{label}: the diagnostic was not the generator's unsupported-shape refusal: {run.stderr}"
+
+/-- Actor: a package consumer invoking the built executable.
+Boundary: the codegen CLI over an operation derived from the tracked one by adding a same-type
+inline fragment under `user`.
+Outcome: the input parses and validates, and the generator refuses it explicitly with a nonzero
+exit, a distinguishing unsupported-shape diagnostic, and no output artifact. -/
+private def checkInlineFragmentRefusal : IO (Except String Unit) := do
+  let source ← IO.FS.readFile operationFixture
+  match derive source "  user(id: $id) {\n" "  user(id: $id) {\n    ... on User { id }\n"
+      "the inline-fragment operation" with
+  | .error message => pure (.error message)
+  | .ok inlineDerived =>
+    IO.FS.withTempDir fun directory =>
+      checkRefusal directory "the inline-fragment operation" inlineDerived
+        "inline_fragment" "an inline fragment is not supported"
+
+/-- Actor: a package consumer invoking the built executable.
+Boundary: the codegen CLI over an operation derived from the tracked one by adding a
+variable-guarded `pal: bestFriend { name }` occurrence beside the fragment's unconditional
+`pal: bestFriend { id }`.
+Outcome: the input parses and validates, and the generator refuses it explicitly with a nonzero
+exit, a distinguishing unsupported-shape diagnostic, and no output artifact. -/
+private def checkGuardedSameKeyRefusal : IO (Except String Unit) := do
+  let source ← IO.FS.readFile operationFixture
+  match derive source "    ...UserDetail\n"
+      "    pal: bestFriend @include(if: $withNickname) { name }\n    ...UserDetail\n"
+      "the guarded same-key child operation" with
+  | .error message => pure (.error message)
+  | .ok guardedDerived =>
+    IO.FS.withTempDir fun directory =>
+      checkRefusal directory "the guarded same-key child operation" guardedDerived
+        "guarded_pal"
+        "selected both unconditionally and under a variable condition with different child selections"
+
+def main : IO Unit := do
+  let checks : List (String × IO (Except String Unit)) := [
+    ("CG1 an undefined variable is rejected before generation", checkUndefinedVariable),
+    ("CG2 alias binding and the merged friend", checkAliasBinding),
+    ("CG3 conditional nickname omission differs from present null", checkNicknamePresence),
+    ("CG4 partial list data keeps its null element and indexed error path", checkPartialData),
+    ("CG5 variable defaults and nullable presence encode distinctly", checkVariableEncoding),
+    ("CG6 regeneration is deterministic and matches the checked-in module", checkRegeneration),
+    ("CG7a an inline fragment is refused through the public CLI", checkInlineFragmentRefusal),
+    ("CG7b a guarded same-key child selection is refused through the public CLI",
+      checkGuardedSameKeyRefusal)
+  ]
+  let mut failures := 0
+  for (scenario, check) in checks do
+    match ← check with
+    | .ok () => IO.println s!"ok   {scenario}"
+    | .error message =>
+      failures := failures + 1
+      IO.println s!"FAIL {scenario}: {message}"
+  if failures == 0 then
+    IO.println "all codegen checks passed"
+  else
+    IO.println s!"{failures} codegen check(s) failed"
+    IO.Process.exit 1

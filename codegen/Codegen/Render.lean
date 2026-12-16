@@ -1,0 +1,308 @@
+import Codegen.Model
+
+/-!
+# `Codegen.Render`
+
+The renderer turns a `Codegen.TypedOperation` into one Lean source file.
+
+The output order is fixed: the module header, then only the helpers the operation needs, then
+each object structure with its decoder in dependency order, then the variables structure and its
+encoder, then the response entry point. Every declaration is scoped to a namespace named after
+the operation, and every response key and variable name is emitted as a structure field through
+`fieldLabel`, which puts the `gql_` category prefix in front of the unchanged GraphQL spelling
+and so cannot collide with a Lean keyword or another generated name. A response key inside the
+JSON it addresses is emitted through `stringLiteral`, so the key never becomes source syntax.
+
+Nothing in the emitted text depends on the input paths, the output path, a clock, or a hash map,
+so the same model renders the same bytes every time.
+-/
+
+namespace Codegen
+
+/-! ## Literals and shapes -/
+
+/-- Escape one character for a Lean string literal. A GraphQL response key or variable name
+contains only letters, digits, and underscores, so the control escapes are the complete set a
+renderable name can need. -/
+private def escapeChar : Char → String
+  | '"' => "\\\""
+  | '\\' => "\\\\"
+  | '\n' => "\\n"
+  | '\r' => "\\r"
+  | '\t' => "\\t"
+  | char => char.toString
+
+/-- Render a string as a Lean string literal. -/
+def stringLiteral (value : String) : String :=
+  "\"" ++ String.join (value.toList.map escapeChar) ++ "\""
+
+/-- The Lean structure field name of a GraphQL response key or variable name: the `gql_` category
+prefix in front of the unchanged GraphQL spelling. The prefix is injective and makes every
+GraphQL name a valid Lean identifier, so no name has to be reserved or rewritten. -/
+def fieldLabel (name : String) : String := "gql_" ++ name
+
+/-- A type expression that is already parenthesized when it is compound, so it can sit inside a
+larger type expression. -/
+def typeAtom : OutputShape → String
+  | .scalar kind => kind.leanType
+  | .object id => s!"GqlObject_{id}"
+  | .array element => s!"(Array {typeAtom element})"
+  | .nullable inner => s!"(Option {typeAtom inner})"
+
+/-- The Lean type expression of an output shape, without redundant outer parentheses. -/
+def typeExpr : OutputShape → String
+  | .array element => s!"Array {typeAtom element}"
+  | .nullable inner => s!"Option {typeAtom inner}"
+  | shape => typeAtom shape
+
+mutual
+
+/-- The decoder expression of an output shape. A nullable shape is decoded with `nullable`; any
+other shape is decoded with a non-null decoder, so a JSON null cannot pass as a non-null field. -/
+private partial def decoderExpr (shape : OutputShape) : String :=
+  match shape with
+  | .nullable inner => s!"(nullable {nonNullDecoderExpr inner})"
+  | _ => s!"(nonNull {nonNullDecoderExpr shape})"
+
+/-- The decoder expression of a non-null shape. A list decodes its elements with their own
+shape, preserving element nullability. -/
+private partial def nonNullDecoderExpr (shape : OutputShape) : String :=
+  match shape with
+  | .scalar .string => "asString"
+  | .scalar .id => "asString"
+  | .scalar .boolean => "asBool"
+  | .scalar .int => "asInt"
+  | .scalar .float => "GqlDecodeFloat"
+  | .object id => s!"GqlDecodeObject_{id}"
+  | .array element => s!"(GqlDecodeArray {decoderExpr element})"
+  | .nullable inner => s!"(nullable {nonNullDecoderExpr inner})"
+
+end
+
+/-- The Lean type of one output field. A conditional field is a presence value, so an omitted
+field and a present null stay distinct. -/
+private def fieldType (field : OutputField) : String :=
+  if field.conditional then s!"GqlPresence {typeAtom field.shape}" else typeExpr field.shape
+
+/-- Whether any shape in the operation is a list. -/
+private def shapeUsesArray : OutputShape → Bool
+  | .scalar _ => false
+  | .object _ => false
+  | .array _ => true
+  | .nullable inner => shapeUsesArray inner
+
+/-- Whether any shape in the operation decodes a `Float`. -/
+private def shapeUsesFloat : OutputShape → Bool
+  | .scalar .float => true
+  | .scalar _ => false
+  | .object _ => false
+  | .array element => shapeUsesFloat element
+  | .nullable inner => shapeUsesFloat inner
+
+/-- Whether the operation has a conditional field. -/
+private def usesFieldPresence (operation : TypedOperation) : Bool :=
+  operation.objects.any fun object =>
+    object.fields.any fun field => field.conditional
+
+/-- Whether the operation has an omittable variable. -/
+private def usesVariablesPresence (operation : TypedOperation) : Bool :=
+  operation.variables.any fun input => !input.required
+
+/-- Whether any output shape needs `GqlDecodeArray`. -/
+private def usesArray (operation : TypedOperation) : Bool :=
+  operation.objects.any fun object =>
+    object.fields.any fun field => shapeUsesArray field.shape
+
+/-- Whether any output shape needs `GqlDecodeFloat`. -/
+private def usesFloatOutput (operation : TypedOperation) : Bool :=
+  operation.objects.any fun object =>
+    object.fields.any fun field => shapeUsesFloat field.shape
+
+/-- Whether any variable needs `GqlEncodeFloat`. -/
+private def usesFloatInput (operation : TypedOperation) : Bool :=
+  operation.variables.any fun input => input.scalar == ScalarKind.float
+
+/-! ## Blocks -/
+
+/-- The module header: the fixed preamble and the namespace the generated API lives in. -/
+private def header (operation : TypedOperation) : List String :=
+  [ "import GraphQL.Response"
+  , ""
+  , "/-!"
+  , s!"Generated from the `{operation.name}` operation against a pinned schema. Regenerate with the"
+  , "codegen executable; do not edit this file by hand."
+  , "-/"
+  , ""
+  , s!"namespace Generated_{operation.name}"
+  , ""
+  , "open Lean (Json JsonNumber)"
+  , "open GraphQL.Response"
+  , "" ]
+
+/-- The presence type used for an omittable variable and a conditional field. -/
+private def presenceType : List String :=
+  [ "/-- A value the request may omit, kept apart from a present value. -/"
+  , "inductive GqlPresence (α : Type) where"
+  , "  | omitted"
+  , "  | present (value : α)"
+  , "deriving Repr, BEq"
+  , "" ]
+
+/-- The decoder for a conditional field: an absent member is omitted, and a present member is
+decoded through the regular field helper. -/
+private def presenceDecoder : List String :=
+  [ "private def GqlDecodePresent (gqlName : String) (gqlDecode : Json → Except DecodeError α)"
+  , "    (gqlJson : Json) : Except DecodeError (GqlPresence α) :="
+  , "  match gqlJson with"
+  , "  | .obj _ =>"
+  , "    match member? gqlJson gqlName with"
+  , "    | none => .ok .omitted"
+  , "    | some _ => (field gqlName gqlDecode gqlJson).map .present"
+  , "  | _ => .error { path := #[PathSegment.field gqlName],"
+  , "                  message := s!\"expected an object at member {gqlName}\" }"
+  , "" ]
+
+/-- The list decoder: every element decodes through its own shape, and a failure from an element
+is prefixed with that element's index. -/
+private def arrayDecoder : List String :=
+  [ "private def GqlDecodeArray (gqlDecode : Json → Except DecodeError α) (gqlJson : Json) :"
+  , "    Except DecodeError (Array α) := do"
+  , "  let gqlValues ← asArray gqlJson"
+  , "  gqlValues.mapIdxM fun gqlIndex gqlValue =>"
+  , "    (gqlDecode gqlValue).mapError fun gqlError =>"
+  , "      { gqlError with path := #[PathSegment.index gqlIndex] ++ gqlError.path }"
+  , "" ]
+
+/-- The `Float` response decoder. -/
+private def floatDecoder : List String :=
+  [ "private def GqlDecodeFloat (gqlJson : Json) : Except DecodeError Float :="
+  , "  match gqlJson.getNum? with"
+  , "  | .ok gqlNumber => .ok gqlNumber.toFloat"
+  , "  | .error gqlMessage => .error { message := gqlMessage }"
+  , "" ]
+
+/-- The `Float` variable encoder. A non-finite value has no JSON number form, so encoding is a
+failure rather than a silent substitution. -/
+private def floatEncoder : List String :=
+  [ "private def GqlEncodeFloat (gqlValue : Float) : Except String Json :="
+  , "  match JsonNumber.fromFloat? gqlValue with"
+  , "  | .inl gqlMessage => .error gqlMessage"
+  , "  | .inr gqlNumber => .ok (Json.num gqlNumber)"
+  , "" ]
+
+/-- One object structure and its decoder. -/
+private def objectBlock (object : OutputObject) : List String :=
+  let fields := object.fields.toList
+  let structureType := s!"GqlObject_{object.id}"
+  let structureLines :=
+    [s!"structure {structureType} where"] ++
+    fields.map (fun field => s!"  {fieldLabel field.key} : {fieldType field}") ++
+    ["deriving Repr, BEq", ""]
+  let decoderBinding (field : OutputField) : String :=
+    let localName := fieldLabel field.key
+    let decoded := decoderExpr field.shape
+    if field.conditional then
+      s!"  let {localName} ← GqlDecodePresent {stringLiteral field.key} {decoded} gqlJson"
+    else
+      s!"  let {localName} ← field {stringLiteral field.key} {decoded} gqlJson"
+  let literal :=
+    "  return { " ++
+      String.intercalate ", "
+        (fields.map fun field => s!"{fieldLabel field.key} := {fieldLabel field.key}") ++
+      " }"
+  let decoder :=
+    [s!"private def GqlDecodeObject_{object.id} (gqlJson : Json) : Except DecodeError {structureType} := do"] ++
+    fields.map decoderBinding ++
+    [literal, ""]
+  structureLines ++ decoder
+
+/-- The Lean type of one variable: a required variable is its scalar, and an omittable variable
+is a presence value whose payload keeps a nullable value inside the presence. -/
+private def variableType (input : InputVariable) : String :=
+  let base := input.scalar.leanType
+  if input.required then base
+  else if input.nullable then s!"GqlPresence (Option {base})"
+  else s!"GqlPresence {base}"
+
+/-- A scalar value encoded as JSON. -/
+private def encodeValue (scalar : ScalarKind) (value : String) : String :=
+  match scalar with
+  | .string => s!"Json.str {value}"
+  | .id => s!"Json.str {value}"
+  | .boolean => s!"Json.bool {value}"
+  | .int => s!"Json.num {value}"
+  | .float => value
+
+/-- The encoder statements for one variable: a required variable is always written, and an
+omittable variable is written only when present, with a nullable payload written as `null` when
+it is present and null. -/
+private def encodeVariable (input : InputVariable) : List String :=
+  let key := stringLiteral input.name
+  let access := s!"gqlVariables.{fieldLabel input.name}"
+  let pushValue (value : String) : String :=
+    s!"gqlMembers := gqlMembers.push ({key}, {value})"
+  if input.required then
+    if input.scalar == ScalarKind.float then
+      ["  let gqlEncoded ← GqlEncodeFloat " ++ access
+      , "  " ++ pushValue "gqlEncoded"]
+    else
+      ["  " ++ pushValue (encodeValue input.scalar access)]
+  else
+    let header :=
+      ["  match " ++ access ++ " with", "  | .omitted => pure ()", "  | .present gqlValue =>"]
+    let body :=
+      if input.nullable then
+        ["      match gqlValue with", "      | none => " ++ pushValue "Json.null"] ++
+          (if input.scalar == ScalarKind.float then
+            ["      | some gqlNumber => do"
+            , "          let gqlEncoded ← GqlEncodeFloat gqlNumber"
+            , "          " ++ pushValue "gqlEncoded"]
+          else
+            ["      | some gqlText => " ++ pushValue (encodeValue input.scalar "gqlText")])
+      else if input.scalar == ScalarKind.float then
+        ["      let gqlEncoded ← GqlEncodeFloat gqlValue"
+        , "      " ++ pushValue "gqlEncoded"]
+      else
+        ["      " ++ pushValue (encodeValue input.scalar "gqlValue")]
+    header ++ body
+
+/-- The variables structure and its encoder. Every operation gets both, so a query with no
+variables still has the uniform `GqlVariables_<operation>` type and an encoder that returns the
+empty JSON object. -/
+private def variablesBlock (operation : TypedOperation) : List String :=
+  let variables := operation.variables.toList
+  let structureType := s!"GqlVariables_{operation.name}"
+  let binder := if variables.isEmpty then "_gqlVariables" else "gqlVariables"
+  let structureLines :=
+    [s!"structure {structureType} where"] ++
+    variables.map (fun input => s!"  {fieldLabel input.name} : {variableType input}") ++
+    ["deriving Repr, BEq", ""]
+  let encoder :=
+    [s!"def GqlEncodeVariables_{operation.name} ({binder} : {structureType}) :"
+    , "    Except String Json := do"
+    , "  let mut gqlMembers : Array (String × Json) := #[]"] ++
+    variables.flatMap encodeVariable ++
+    ["  return Json.mkObj gqlMembers.toList", ""]
+  structureLines ++ encoder
+
+/-- The response entry point: envelope decoding is delegated to `decodeResponse`, so partial
+data, the error array, locations, and extensions keep the response layer's behavior. -/
+private def entryPoint (operation : TypedOperation) : List String :=
+  [s!"def GqlDecode_{operation.name} (gqlJson : Json) :"]
+  ++ [s!"    Except DecodeError (Response GqlObject_{operation.root}) :="]
+  ++ [s!"  decodeResponse GqlDecodeObject_{operation.root} gqlJson"]
+
+/-- Render the whole generated module. -/
+def render (operation : TypedOperation) : String :=
+  let helpers :=
+    (if usesFieldPresence operation || usesVariablesPresence operation then presenceType else []) ++
+    (if usesFieldPresence operation then presenceDecoder else []) ++
+    (if usesArray operation then arrayDecoder else []) ++
+    (if usesFloatOutput operation then floatDecoder else []) ++
+    (if usesFloatInput operation then floatEncoder else [])
+  let objects := operation.objects.toList.flatMap objectBlock
+  let lines :=
+    header operation ++ helpers ++ objects ++ variablesBlock operation ++ entryPoint operation
+  String.intercalate "\n" lines ++ "\n"
+
+end Codegen

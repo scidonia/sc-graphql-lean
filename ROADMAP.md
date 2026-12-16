@@ -1,14 +1,20 @@
 # A GraphQL client for Lean — feasibility, layering, and where the loops live
 
-Status: investigation. No code yet. This note records what the library has to contain, what it
-can borrow, what it must not own, and the order in which the risky parts should be proved.
+Status: implementation continuing. The language, schema, validation, response, pagination,
+HTTP mapping, code generation, and the pure SSE, incremental, and WebSocket protocol cores are
+landed, together with the `graphql-transport-ws` adapters over the `websocket-std` and
+`websocket-leanin` clients, the SSE/incremental adapter over the LeanIn carrier
+(`transport-leanin`), and the LeanIn service-model client (`packages/client-service-leanin`).
+The verified core has six
+landed proofs and more in progress. This note records what the library has to
+contain, what it can borrow, what it must not own, and the order in which the risky parts
+should be proved.
 
 Revisions this note was measured against:
 
-- `sc-http-lean` `v0.13.0` (`c108a87`), Lean `v4.35.0`. The checkout has newer work on
+- `sc-http-lean` `v0.21.0` (`200560a`), Lean `v4.35.0`. The checkout has newer work on
   `dag/*` and `wi/*` branches, so the release tag is the boundary used here.
-- `transport-leanin` pins LeanIn `v0.9.1` and `sc-tls-lean` `v0.6.0`. LeanIn has `v0.9.2`
-  tagged and 0.10 work in worktrees, again not assumed here.
+- `transport-leanin` pins LeanIn `v0.18.0` and `sc-tls-lean` `v0.7.0`.
 - GraphQL specification, September 2026 edition; GraphQL over HTTP, September 2026 edition
   (the first edition of that specification).
 
@@ -41,7 +47,7 @@ A client builds and prints executable documents; it does not execute them. The s
   values, and type references;
 - printer: canonical, stable output (stable text is what a persisted-document hash or a
   cache key needs);
-- optional parser for source text: needed for authored operations, SDL, and tooling.
+- parser for source text: required for authored operations, SDL, and tooling.
 
 The SDL grammar is larger than the executable grammar because it carries type-system
 definitions, extensions, descriptions, and directive definitions. Services such as GitHub
@@ -149,14 +155,18 @@ adapter owns sockets, clocks, executors, and failure classes.
   meta-types, well-formedness.
 - `GraphQL.Validation`: the spec rules a client can check. Start with the rules that catch
   authoring mistakes; a full conformance validator can follow.
-- `GraphQL.Execution.Response` (name it for the response, not for a server executor): the
+- `GraphQL.Response` (name it for the response, not for a server executor): the
   `{ data, errors, extensions }` envelope, error paths (`string | int` segments), locations,
   custom scalar decoding, and the distinction between a *request error* (no data) and a *field
   error* (partial data with a propagated null).
 - `GraphQL.Protocol.Http`: request JSON, `Accept` and `Content-Type` selection, status
   classification, and the legacy-`application/json` fallback.
-- `GraphQL.Incremental`: the pure merge for `@defer` / `@stream` payloads. Optional, useful
-  later, and independent of any particular transport.
+- `GraphQL.Protocol.Sse`: the SSE subscription event payloads (`next`/`complete`/`error`), the
+  `text/event-stream` framing, and the SSE-specific POST mapping.
+- `GraphQL.Protocol.Ws`: the `graphql-transport-ws` message codec and the connection/operation
+  state machine, with the subscription handle; no transport and no loop.
+- `GraphQL.Incremental`: the pure merge for `@defer` / `@stream` payloads, independent of any
+  particular transport.
 
 The response decoder must preserve partial data. A client that turns any `errors` array into a
 thrown failure loses the value GraphQL deliberately returns. The result type must also keep the
@@ -214,9 +224,20 @@ loading to elaboration and is not the right first move.
 
 ### 4.4 Protocol
 
-`GraphQL.Protocol.Http` is four pure mappings over a minimal view — method, headers, raw query
-component, and body bytes in; status, headers, and body bytes out — not over `Http.Request`,
-`Http.Server.Request`, a session, or a handler. Each adapter converts.
+`GraphQL.Protocol.Http` and `GraphQL.Protocol.Sse` are the pure mappings over the pure
+`Http.Value` vocabulary — `Method`, `Header`, `Status`, `Url`, `Query`, and the
+`Request`/`Response` values — with the raw query component preserved for GET, and the SSE mapping
+binding `Accept: text/event-stream` to its own POST request; `GraphQL.Protocol.Ws` is the pure
+`graphql-transport-ws` message codec and connection state machine, with no transport and no loop.
+They use the pure `Http.Value` vocabulary; the `Http.Wire`
+surface is permitted where a codec's constants are needed, but the mappings perform no HTTP
+wire framing. They import no `Http.Session`, `Http.Engine`, or transport adapter. A client
+adapter converts its GraphQL request to the `Http.Request` these mappings produce and runs a
+received `Http.Response` through `classifyResponse`; a server adapter builds an `Http.Response`
+through `responseFor`. Turning a received `Http.Request` back into a GraphQL request is a
+separate item, not part of this module.
+Using the pure HTTP core here is deliberate: it is already the shared HTTP model, and naming it
+does not imply a transport.
 
 A POST request:
 
@@ -276,8 +297,9 @@ in, one value out, the adapter's own typed failure preserved, no runtime importe
 transport is the same thing one level up.
 
 For streaming, `Http.Session.StreamHandle` is the precedent: `streamId?`, `await`, `cancel`,
-`deadline`, and an `unprocessed?` predicate that binds evidence to the stream. A GraphQL
-subscription handle should have the same shape — `next`, `close`, `cancel`, `deadline` — so the
+`deadline`, and an `unprocessed?` predicate that binds evidence to the stream. The landed GraphQL
+subscription handle has the shape `next` and `close`, with cancellation and deadline left to the
+driver — so the
 caller drives it and the library never owns a thread, a timer, or an executor.
 
 ### 5.2 Streaming is the only genuinely loop-shaped protocol
@@ -295,8 +317,10 @@ machine over messages, and `sc-http-lean` already carries the whole WebSocket la
 peer's exact echo, and the `websocket-std` and `websocket-leanin` packages expose `connect`,
 `sendText`, `receive?`, and `close`, with subprotocol negotiation (`Config.subprotocol`),
 message and fragment bounds, automatic pong replies to WebSocket control pings, and a bounded,
-idempotent close handshake. What is missing for subscriptions is only the JSON message codec and
-the protocol state machine, not transport work.
+idempotent close handshake. The JSON message codec and the protocol state machine live in the pure
+`GraphQL.Protocol.Ws` core, and `packages/transport-ws-std` drives them over the `websocket-std`
+client and `packages/transport-ws-leanin` over the `websocket-leanin` client, each on a
+caller-owned loop; what remains is the queue-backed pull handle.
 
 Control-frame pings are answered inside the client and are not surfaced: the application-visible
 `Message` is text, binary, or close. That split is correct for this protocol. RFC 6455 requires
@@ -306,9 +330,9 @@ control ping or observe inbound control frames; neither is needed here, and a tr
 keepalive independent of the GraphQL protocol would be a separate feature, not a gap in this one.
 
 Both clients expose the same application boundary, so one pure codec and transition function
-serves both: inbound is `Http.WebSocket.Message` (`text`, `binary`, `close`) plus a clean end or
-a driver-classified failure, and outbound is a rendered protocol `Message` through `sendText`,
-plus `close`. Both accept application close codes 3000–4999, so the protocol's 4400-series codes
+serves both: inbound is a `String` (text) or `Json` message plus a clean end or a driver-classified
+failure, and outbound is a rendered protocol `Message`; the driver maps these to its transport's
+frames. Both accept application close codes 3000–4999, so the protocol's 4400-series codes
 are available, and both answer control pings below the machine. The drivers are not identical,
 and the difference stops at the driver: `websocket-leanin` offers `receiveWith?` with a per-call
 stop token and deadline, while `websocket-std` exposes only `receive?`, with `Config.readDeadline`
@@ -335,8 +359,9 @@ progress for several subscriptions without that pump and an explicit queue polic
 deferred.
 
 Incremental delivery is the same shape: a stream of JSON payloads, each merged into the prior
-response tree. The merge is pure and testable; the read loop belongs to the adapter. Do not
-build either until a consumer needs it.
+response tree. The merge is pure and testable; the read loop belongs to the adapter. Both cores are built as items T2 (WebSocket) and T2b (SSE/incremental) over that pure-merge shape;
+the WebSocket adapters over `websocket-std` (T3a) and `websocket-leanin` (T3b) landed, and the
+SSE/incremental adapter over the LeanIn carrier landed as item T5.
 
 ### 5.2.1 The transport choice is not an HTTP/2 question
 
@@ -362,11 +387,12 @@ handshake, but it passes proxies that block `Upgrade` and works over HTTP/2 and 
 server it is cheaper than WebSocket: an ordinary streaming HTTP response, so it needs no `101`
 handover and can be built on `Http.Server.Handler` before a WebSocket server exists. It is not
 standardised for GraphQL subscriptions; like `graphql-transport-ws` it is a community convention,
-so it stays behind the same transport seam. The HTTP primitive is tracked in `sc-http-lean#82`:
-an event-stream parser, serializer, and the reconnection state, with `Carrier.exchangeStream`
-already providing incremental response pieces on `transport-std` and `transport-leanin` (not
-`transport-curl`). Do not build it for v1, but keep the subscription machine's inbound generic
-enough that an SSE driver can feed it later.
+so it stays behind the same transport seam. The HTTP primitive now exists in sc-http-lean
+(`Http.Sse`: the event-stream parser, serializer, and reconnection state, with
+`Carrier.exchangeStream` providing incremental response pieces on `transport-std` and
+`transport-leanin`, not `transport-curl`). The GraphQL SSE and incremental-delivery core
+landed as item T2b over that seam, and the adapter landed as item T5 over the LeanIn carrier
+(`transport-leanin`), whose pooled stream closes promptly on the caller's close.
 
 ### 5.2.2 Capability differences are contract-visible
 
@@ -447,8 +473,8 @@ adds an executor; it does not get a second model.
 | `Schema` | codegen input | validation and execution input |
 | `Validation` | fail the codegen build | validate each request |
 | `Response` | decode | produce |
-| `Protocol.Http` | encode request, decode response | decode request, encode response |
-| `Protocol.WebSocket` | client side of the messages | server side of the same messages |
+| `Protocol.Http` | encode request, classify response | build response (encode); request decode is a separate item |
+| `Protocol.Ws` | client side of the messages | server side of the same messages |
 | value coercion | encode variables | coerce variables, arguments, and inputs |
 
 Role-specific, kept out of the core:
@@ -461,8 +487,10 @@ Rules that keep the door open:
 
 - Name by the protocol, not the actor: `GraphQL.Response`, `Protocol.Http`, and one WebSocket
   `Message` vocabulary with direction validation, not `ClientMessage` / `ServerMessage`.
-- The HTTP codec is four pure functions over the shared JSON shapes. The client transport calls
-  two of them; a server handler calls the other two. Do not build a client-only request builder.
+- The HTTP codec is request encoding (POST/GET), response encoding, and response
+  classification. The client transport calls the request encoder and the response classifier;
+  a server handler builds the response through `responseFor`. Decoding a received `Http.Request`
+  into a GraphQL request is a separate item, not built here.
 - The subscription machine's effects stay abstract (`send Message`, `close`, `deliver`,
   `armAckDeadline`), so a server driver sends `next` and `complete` through the same vocabulary.
   No client handle in the machine.
@@ -508,7 +536,7 @@ These are the constraints the new package must respect, verified in the `v0.13.0
 | `websocket-std` and `websocket-leanin` expose `connect` / `sendText` / `receive?` / `close`, with `Config.subprotocol` and an exact-echo handshake check | The `graphql-transport-ws` adapter is a JSON codec plus a state machine, not new transport work. |
 | JSON is `Lean.Json` (`Json.parse`, `Json.compress`, `ToJson`/`FromJson`) | No new JSON dependency. It is a whole-document parser; incremental or multipart parsing needs a byte-level reader. |
 | `ScCrypto.sha256` and `base64` exist | A persisted-operation hash or an `@defer` multipart boundary helper can reuse them. |
-| Lean `v4.35.0`, `transport-leanin` pins LeanIn `v0.9.1` | The new repo must pin the same toolchain; do not track `main` of a sibling. |
+| Lean `v4.35.0`, `transport-leanin` pins LeanIn `v0.18.0` (measured at the current release; the `v0.13.0` tree pinned `v0.9.1`) | The new repo must pin the same toolchain; do not track `main` of a sibling. |
 
 The last row matters because the local checkouts are ahead of their release tags in places. Every
 dependency should be a tag, and the generated code should record which schema snapshot produced
@@ -537,8 +565,14 @@ well-understood and small.
 
 ### 7.1 How code generation works in Lean
 
+Status: the bounded slice has landed - the `codegen` executable (its own Lake package), the
+checked-in `GetUser` fixture with its generated types, response decoder, and variables encoder,
+and the `tests/codegen/Check.lean` check. The broader design in this section is the intended
+full-generator direction, not all landed fact; the slice deliberately refuses abstract types,
+enums, custom scalars, input objects, and transports.
+
 Generation is an ordinary Lean program, not a macro. A Lake executable in its own package
-(`graphql-codegen`) imports the core's parser, schema model, and validator, reads the pinned SDL
+(`codegen`) imports the core's parser, schema model, and validator, reads the pinned SDL
 and the authored operations, and writes Lean source. The generated files are checked in; the
 runtime client never parses GraphQL, never sees the schema, and does not depend on the generator.
 
@@ -561,7 +595,9 @@ Why not a type-level schema: a large service schema is cyclic; indexing selectio
 names would make inference and compile times worse, and mutation inputs are deep. Generated
 ordinary types give the same field-level checking with none of that.
 
-What one operation generates:
+What one operation generates (target design; the landed slice emits `namespace Generated_GetUser`
+with `GqlObject_<n>`, `GqlVariables_GetUser`, `GqlDecode_GetUser`, and
+`GqlEncodeVariables_GetUser` types and no `document` binding):
 
 ```lean
 namespace GraphQL.Generated.GetOrder
@@ -596,7 +632,8 @@ Lean-specific decisions:
 - GraphQL names are ASCII, but Lean identifiers collide. `«type»` works, including as a field
   (verified on 4.35.0), but `«mk»` collides with the generated constructor. Keep an explicit
   wire-key-to-field mapping per structure, reserve `mk`, and resolve any remaining collision
-  deterministically rather than relying on escaping alone.
+  deterministically rather than relying on escaping alone. (The landed slice instead uses a
+  uniform `gql_` prefix; the escaping discussion is design rationale for the full generator.)
 - Nullability is a total mapping: `T!` → `T`, `T` → `Option T`, `[T!]!` → `Array T`,
   `[T]!` → `Array (Option T)`, `[T!]` → `Option (Array T)`,
   `[T]` → `Option (Array (Option T))`.
@@ -621,8 +658,9 @@ Lean-specific decisions:
 - The document text is embedded as canonical printed text. The printer's stability is therefore
   part of the contract.
 
-Generated code is checked in with the schema snapshot and the generator configuration, and CI
-runs the generator and fails on a diff. A schema change becomes a reviewable patch.
+Generated code is checked in with the schema snapshot and the generator configuration; the
+intended check runs the generator and fails on a diff (no CI workflow is tracked yet). A schema
+change becomes a reviewable patch.
 
 ## 8. Staged delivery
 
@@ -647,17 +685,17 @@ Then, in order:
 | L1 | Language: AST, lexer, parser, printer, canonical text | — |
 | L2 | Schema: SDL parser, type model, well-formedness | L1 |
 | L3 | Validation of operations against the schema | L2 |
-| L4 | Response envelope, errors, paths, scalar decoding | L1 |
+| L4 | Response envelope, errors, paths, scalar decoding | — (the envelope and decoder helpers do not consume the AST) |
 | L5 | GraphQL-over-HTTP request/response mapping | L1, L4, `sc-http-lean` |
 | L6 | Code generation for operation types and decoders | L2, L3, L4 |
 | L7 | Pagination helper and connection types | L4 |
-| L8 | Streaming: `graphql-transport-ws` state machine, subscription handle | L1, L4, WebSocket transport |
-| L9 | Incremental delivery merge and multipart reader | L4, streaming transport |
+| L8 | Streaming: `graphql-transport-ws` state machine and handle, with the `websocket-std` and `websocket-leanin` adapters landed (the queue-backed pull handle remains) | L1, L4, WebSocket transport |
+| L9 | Incremental delivery merge (landed) and multipart reader | L4, streaming transport |
 
-L1–L6 are the library. A protocol-specific client is a separate repository on top of it, not a
+L1–L7 are the library. A protocol-specific client is a separate repository on top of it, not a
 stage here. L8–L9 are optional.
 
-Deferred until there is demand: the second subscription driver, multiplexed queue policy,
+Deferred until there is demand: multiplexed queue policy,
 reconnect and resubscribe, incremental delivery, macros, pagination conventions, and the server
 WebSocket integration. None is needed to settle the core contracts.
 
@@ -669,11 +707,982 @@ cheaper first step: it is an `Http.Server.Handler` with a streaming body, not a 
 - Should operations be authored as GraphQL text and generated, or built with a Lean DSL and
   printed? Text plus generation is cheaper and keeps the schema as the source of truth; a DSL
   is more pleasant for small dynamic queries. Pick one for v1 and do not maintain both.
-- Does the protocol layer assume `application/graphql-response+json` on the first response, or
-  fall back to inspecting the body whenever the media type is absent? A legacy server may answer
-  `application/json`, so classification should be driven by the response's media type rather
-  than by optimism.
+- ~~Does the protocol layer assume `application/graphql-response+json` on the first response, or
+  fall back to inspecting the body whenever the media type is absent?~~ Resolved (L5):
+  classification is driven by the response's declared media type. An absent or unsupported
+  `Content-Type` is an HTTP failure with no body sniffing, and only a declared
+  `application/json` at 200 is decoded.
 - Is the LeanIn driver first-class and the std driver maintained only for the operations it
   advertises, or are both held at parity? The core does not care; only the adapter does.
 - Where does a downstream consumer's concurrency governor live? A service-wide budget is not a
   per-client semaphore, so that seam belongs to the consumer, not this package.
+
+## 10. Verified core
+
+The hand-written pure core carries kernel-checked invariants, not only executed checks. The
+proofs live under `GraphQL/Proofs/`, import the implementation modules, and are built by
+`lake build`; no runtime code depends on them. The allowed axioms are `propext`, `Quot.sound`,
+and `Classical.choice`; no `sorryAx` or other axiom is admitted.
+
+What is proved, once its implementation lands:
+
+- **Language.** On the canonical AST, parsing a printed document yields a document that prints
+  to the same text, and every canonical print is accepted by the parser. Source positions and
+  block-string spelling are deliberately outside the canonical AST.
+- **Schema.** A well-formed schema resolves every field and argument type reference, and every
+  declared interface implementation is compatible.
+- **Validation.** A validated operation selects only fields declared on its parent type, uses
+  only variables it declares, and has an acyclic fragment graph.
+- **Response.** A successful decode is sound for the JSON it accepted (a string decoder accepts
+  only a JSON string, a list decoder only an array, and so on), and a failed field decode
+  reports a path ending at the failing key.
+- **HTTP.** A mutation that the request uniquely selects is never encoded as a GET request; a
+  request that selects no unique operation is not guessed at and is left to the caller's
+  validation. A GraphQL media type with a 4xx status classifies as a GraphQL result rather than
+  an HTTP failure.
+
+Implementation items keep the definitions the proofs cite public and total. A helper written as
+`partial` is outside the proof surface, or is rewritten before its proof item starts. A proof
+item does not edit an implementation module; a missing lemma is a plan question, not a local
+change.
+
+What is not proved, and stays executed-check evidence: the parser's totality over arbitrary
+Unicode (the canonical subset is proved), the code generator's output (a generated decoder is
+checked by compiling and decoding recorded responses), the transport adapters (loopback peers),
+and anything that depends on a real clock, socket, or peer. A generated decoder is not a theorem.
+
+## 11. Work items
+
+The fenced block below is the plan of record for the current work DAG. It is not a substitute
+for an item's own plan, ledger, or journal; those stay outside the repository.
+
+```json
+{
+  "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#user",
+      "reason": "Use the pure Http.Value and Http.Wire core in the protocol mappings; import no session, engine, or transport adapter.",
+      "changes": [
+        {
+          "item": "L5",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "POST and GET request encoding checks",
+            "mutation-over-GET refusal",
+            "Accept negotiation and 294, modern-4xx, and legacy-JSON classification",
+            "request and response round-trip"
+          ],
+          "to": [
+            "POST and GET request encoding checks",
+            "mutation-over-GET refusal",
+            "Accept negotiation and 294, modern-4xx, and legacy-JSON classification",
+            "request and response round-trip",
+            "the protocol module imports only the pure `Http.Value` and `Http.Wire` surfaces, not `Http.Session`, `Http.Engine`, or a transport adapter"
+          ]
+        },
+        {
+          "item": "L5",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The four role-neutral GraphQL-over-HTTP mappings implement POST and GET, negotiate the response media type, classify status and media type together, and refuse a mutation over GET.",
+          "to": "The four role-neutral GraphQL-over-HTTP mappings implement POST and GET over the pure `Http.Value` request and response types, negotiate the response media type, classify status and media type together, and refuse a mutation over GET; they import no session, engine, or transport adapter."
+        }
+      ]
+    },
+    {
+      "revision": 3,
+      "source": "#user",
+      "reason": "T5 targets the LeanIn carrier: transport-leanin closes its pooled stream promptly (Stream.close), so SSE prompt-close and reconnect are verifiable there; std stays for simple request/response only",
+      "changes": [
+        {
+          "item": "T5",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "a loopback SSE stream delivers next/complete events end to end",
+            "the incremental defer/stream merge applies the patches in order",
+            "multi-line data framing and reconnection behavior"
+          ],
+          "to": [
+            "a loopback SSE stream over transport-leanin delivers next/complete events end to end",
+            "the incremental defer/stream merge applies the patches in order",
+            "multi-line data framing decodes to the expected response",
+            "an explicit close of an open SSE stream is observed promptly by the same loopback peer, before any deadline",
+            "a caller-triggered reconnect carries the prior Last-Event-ID on the next request"
+          ]
+        },
+        {
+          "item": "T5",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The pure SSE and incremental-delivery core runs over sc-http-lean's Http.Sse client: a subscription or incremental POST with Accept: text/event-stream, the next/complete events, and the defer/stream merge applied in order.",
+          "to": "The pure SSE and incremental-delivery core runs over the LeanIn carrier (transport-leanin's pooled incremental stream route): a subscription or incremental POST with Accept: text/event-stream, the next/complete events, the defer/stream merge applied in order, and a prompt caller close of an open stream observed by the loopback peer before any transport deadline."
+        }
+      ]
+    }
+  ],
+  "collector": "dag/graphql-core",
+  "base": "origin/main",
+  "merge": "merge",
+  "delivery": "branch",
+  "ci": "advisory",
+  "gate": "nix develop \"path:$PWD\" -c lake build",
+  "interfaces": [
+    {
+      "id": "LANG",
+      "name": "language AST and canonical printer",
+      "owner": "L1",
+      "surface": [
+        "GraphQL/Language.lean",
+        "GraphQL/Language/"
+      ]
+    },
+    {
+      "id": "SCHEMA-TYPES",
+      "name": "schema type model and well-formedness",
+      "owner": "L2a",
+      "surface": [
+        "GraphQL/Schema/Type.lean",
+        "GraphQL/Schema/WellFormed.lean"
+      ]
+    },
+    {
+      "id": "SCHEMA-SDL",
+      "name": "SDL parser and schema entry",
+      "owner": "L2b",
+      "surface": [
+        "GraphQL/Schema.lean",
+        "GraphQL/Schema/SDL.lean"
+      ]
+    },
+    {
+      "id": "VALID-FIELDS",
+      "name": "field and argument validation",
+      "owner": "L3a",
+      "surface": [
+        "GraphQL/Validation/Fields.lean"
+      ]
+    },
+    {
+      "id": "VALID-VARS",
+      "name": "variable validation",
+      "owner": "L3b",
+      "surface": [
+        "GraphQL/Validation/Variables.lean"
+      ]
+    },
+    {
+      "id": "VALID-FRAGS",
+      "name": "fragment and field-merge validation",
+      "owner": "L3c",
+      "surface": [
+        "GraphQL/Validation/Fragments.lean"
+      ]
+    },
+    {
+      "id": "VALID",
+      "name": "composed operation validator",
+      "owner": "L3d",
+      "surface": [
+        "GraphQL/Validation.lean"
+      ]
+    },
+    {
+      "id": "RESP",
+      "name": "response envelope and decoders",
+      "owner": "L4",
+      "surface": [
+        "GraphQL/Response.lean",
+        "GraphQL/Response/"
+      ]
+    },
+    {
+      "id": "HTTP",
+      "name": "GraphQL-over-HTTP mappings",
+      "owner": "L5",
+      "surface": [
+        "GraphQL/Protocol.lean",
+        "GraphQL/Protocol/"
+      ]
+    },
+    {
+      "id": "PAGE",
+      "name": "pagination helpers",
+      "owner": "L7",
+      "surface": [
+        "GraphQL/Pagination.lean",
+        "GraphQL/Pagination/"
+      ]
+    },
+    {
+      "id": "GEN",
+      "name": "code generator",
+      "owner": "L6",
+      "surface": [
+        "codegen/"
+      ]
+    }
+  ],
+  "settlements": [],
+  "items": [
+    {
+      "id": "L1",
+      "title": "Language",
+      "outcome": "Executable GraphQL documents parse to a typed AST, print canonically, and round-trip on the canonical subset, with source positions and the specification's string rules.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "GraphQL/Language.lean",
+        "GraphQL/Language/",
+        "tests/language/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "parser and printer checks under tests/language",
+        "round-trip fixtures with block strings, escapes, Unicode, and CRLF",
+        "line and column error checks"
+      ],
+      "commit": "language: add the GraphQL AST, parser, and printer"
+    },
+    {
+      "id": "L4",
+      "title": "Response",
+      "outcome": "A GraphQL response envelope decodes with data absent, null, or a value; errors carry paths and locations; and the decoder helpers track the JSON path.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "GraphQL/Response.lean",
+        "GraphQL/Response/",
+        "tests/response/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "absent, null, and value envelope checks",
+        "partial data with errors and list-index paths",
+        "nullability mapping and scalar decoder checks"
+      ],
+      "commit": "response: add the envelope, errors, and decoder helpers"
+    },
+    {
+      "id": "L2a",
+      "title": "Schema type model",
+      "outcome": "The schema type model represents scalars, objects, interfaces, unions, enums, input objects, fields, arguments, directives, and default values; well-formedness checks every type reference.",
+      "dependsOn": [
+        "L1"
+      ],
+      "consumes": [
+        "LANG"
+      ],
+      "ownedPaths": [
+        "GraphQL/Schema/Type.lean",
+        "GraphQL/Schema/WellFormed.lean",
+        "tests/schema/type/",
+        "fixtures/schema/type/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "type-model construction and lookup checks",
+        "well-formedness checks for type references, input cycles, and interface compatibility",
+        "invalid-schema refusals"
+      ],
+      "commit": "schema: add the type model and well-formedness"
+    },
+    {
+      "id": "L2b",
+      "title": "SDL parser",
+      "outcome": "An SDL document parses to the type model, including extensions, descriptions, and directive definitions; a pinned snapshot is the schema input.",
+      "dependsOn": [
+        "L1",
+        "L2a"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES"
+      ],
+      "ownedPaths": [
+        "GraphQL/Schema/SDL.lean",
+        "GraphQL/Schema.lean",
+        "tests/schema/sdl/",
+        "fixtures/schema/sdl/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "SDL parse checks for objects, interfaces, unions, enums, input objects, directives, extensions, and descriptions",
+        "a service-neutral SDL fixture",
+        "parse-error positions"
+      ],
+      "commit": "schema: add the SDL parser"
+    },
+    {
+      "id": "L5",
+      "title": "HTTP protocol",
+      "outcome": "The four role-neutral GraphQL-over-HTTP mappings implement POST and GET over the pure `Http.Value` request and response types, negotiate the response media type, classify status and media type together, and refuse a mutation over GET; they import no session, engine, or transport adapter.",
+      "dependsOn": [
+        "L1",
+        "L4"
+      ],
+      "consumes": [
+        "LANG",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "GraphQL/Protocol.lean",
+        "GraphQL/Protocol/",
+        "tests/protocol/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "POST and GET request encoding checks",
+        "mutation-over-GET refusal",
+        "Accept negotiation and 294, modern-4xx, and legacy-JSON classification",
+        "request and response round-trip",
+        "the protocol module imports only the pure `Http.Value` and `Http.Wire` surfaces, not `Http.Session`, `Http.Engine`, or a transport adapter"
+      ],
+      "commit": "protocol: add the GraphQL-over-HTTP mappings"
+    },
+    {
+      "id": "L7",
+      "title": "Pagination",
+      "outcome": "Relay connection values expose pageInfo and a pure next-page decision; the library owns no loop.",
+      "dependsOn": [
+        "L4"
+      ],
+      "consumes": [
+        "RESP"
+      ],
+      "ownedPaths": [
+        "GraphQL/Pagination.lean",
+        "GraphQL/Pagination/",
+        "tests/pagination/"
+      ],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "evidence": [
+        "connection decode and next-page decisions, including an empty page and an end cursor"
+      ],
+      "commit": "pagination: add connection helpers"
+    },
+    {
+      "id": "T2",
+      "title": "Subscription protocol core",
+      "outcome": "A typed, loop-free graphql-transport-ws protocol core: the message model and JSON codec, the connection and per-operation state machine transitions, and the subscription handle shape - no transport and no loop.",
+      "dependsOn": [
+        "L1",
+        "L4"
+      ],
+      "consumes": [
+        "LANG",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "GraphQL/Protocol/Ws.lean",
+        "GraphQL/Protocol/Ws/",
+        "tests/protocol/ws/",
+        "fixtures/protocol/ws/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "message codec round-trip for every message kind, including the operation id and payload",
+        "connection and per-operation state transitions: init/ack, subscribe/next/complete/error, ping/pong, and refused transitions",
+        "subscription handle semantics: next, close, completion, with no I/O and no loop"
+      ],
+      "commit": "protocol: add the graphql-transport-ws protocol core"
+    },
+    {
+      "id": "T2b",
+      "title": "SSE and incremental protocol core",
+      "outcome": "A typed, loop-free GraphQL SSE and incremental-delivery core: the subscription event payloads (next/complete/error) and the defer/stream incremental merge, over the WHATWG text/event-stream framing - no transport and no loop.",
+      "dependsOn": [
+        "L1",
+        "L4",
+        "L5"
+      ],
+      "consumes": [
+        "LANG",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "GraphQL/Protocol/Sse.lean",
+        "GraphQL/Protocol/Sse/",
+        "GraphQL/Incremental.lean",
+        "GraphQL/Incremental/",
+        "tests/protocol/sse/",
+        "fixtures/protocol/sse/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "event payload round-trip: next/complete/error with data and errors, through the core's pure WHATWG event-stream framing",
+        "incremental defer/stream merge in order, including partial data and indexed error paths",
+        "refused transitions and multi-line data framing cases"
+      ],
+      "commit": "protocol: add the SSE and incremental protocol core"
+    },
+    {
+      "id": "T3a",
+      "title": "WebSocket std transport adapter",
+      "outcome": "The pure subscription protocol core runs over sc-http-lean's websocket-std transport: connect, subscribe/next/complete, ping/pong, and close, on the caller-owned loop, with no transport logic in the core.",
+      "dependsOn": [
+        "T2"
+      ],
+      "consumes": [
+        "LANG",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "packages/transport-ws-std/",
+        "tests/transport/ws/",
+        "fixtures/transport/ws/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a loopback WebSocket peer runs subscribe/next/complete end to end through websocket-std",
+        "cancellation and close semantics with the handle shape from T2",
+        "connection-init/ack and ping/pong handling"
+      ],
+      "commit": "transport: add the websocket-std subscription adapter"
+    },
+    {
+      "id": "T3b",
+      "title": "WebSocket LeanIn transport adapter",
+      "outcome": "The pure subscription protocol core runs over sc-http-lean's websocket-leanin transport: connect, subscribe/next/complete, ping/pong, and close, on the caller-owned loop, with no transport logic in the core.",
+      "dependsOn": [
+        "T2"
+      ],
+      "consumes": [
+        "LANG",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "packages/transport-ws-leanin/",
+        "tests/transport/ws-leanin/",
+        "fixtures/transport/ws-leanin/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a loopback WebSocket peer runs subscribe/next/complete end to end through websocket-leanin",
+        "cancellation and close semantics with the handle shape from T2",
+        "connection-init/ack and ping/pong handling"
+      ],
+      "commit": "transport: add the websocket-leanin subscription adapter"
+    },
+    {
+      "id": "T4",
+      "title": "LeanIn service-model client",
+      "outcome": "A GraphQL client that runs as a LeanIn service: operations accepted as service requests with handlers performing the exchange, cancellation and drain through the service's stop handles, and subscriptions exposed as service handles - no custom loop in the library.",
+      "dependsOn": [
+        "T2",
+        "T3b",
+        "L5",
+        "T6"
+      ],
+      "consumes": [
+        "LANG",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "packages/client-service-leanin/",
+        "tests/service/",
+        "fixtures/service/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a loopback service accepts operations, runs the handlers, and publishes results",
+        "cancellation and drain settle the subscription and exchange units",
+        "a subscription is exposed as a service handle without a custom loop"
+      ],
+      "commit": "transport: add the LeanIn service-model client"
+    },
+    {
+      "id": "T5",
+      "title": "SSE transport adapter",
+      "outcome": "The pure SSE and incremental-delivery core runs over the LeanIn carrier (transport-leanin's pooled incremental stream route): a subscription or incremental POST with Accept: text/event-stream, the next/complete events, the defer/stream merge applied in order, and a prompt caller close of an open stream observed by the loopback peer before any transport deadline.",
+      "dependsOn": [
+        "T2b",
+        "L5",
+        "T6"
+      ],
+      "consumes": [
+        "LANG",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "packages/transport-sse/",
+        "tests/transport/sse/",
+        "fixtures/transport/sse/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a loopback SSE stream over transport-leanin delivers next/complete events end to end",
+        "the incremental defer/stream merge applies the patches in order",
+        "multi-line data framing decodes to the expected response",
+        "an explicit close of an open SSE stream is observed promptly by the same loopback peer, before any deadline",
+        "a caller-triggered reconnect carries the prior Last-Event-ID on the next request"
+      ],
+      "commit": "transport: add the SSE subscription and incremental adapter"
+    },
+    {
+      "id": "T6",
+      "title": "Adopt sc-http-lean v0.21.0",
+      "outcome": "The root package, both WebSocket adapters, the integration check, and the code generator pin and resolve sc-http-lean v0.21.0 (LeanIn v0.18.0, sc-tls-lean v0.7.0), and the root build plus the WebSocket (std and LeanIn), integration, and pure-protocol checks pass on that release; the measured pins in ROADMAP prose match.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "lakefile.lean",
+        "lake-manifest.json",
+        "packages/transport-ws-std/",
+        "packages/transport-ws-leanin/",
+        "tests/integration/",
+        "tests/transport/ws/",
+        "tests/transport/ws-leanin/",
+        "codegen/lake-manifest.json",
+        "ROADMAP.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "every require line and the seven lake-manifest files resolve to the v0.21.0 tag commit (LeanIn v0.18.0, sc-tls-lean v0.7.0)",
+        "the root lake build succeeds (33 jobs) on the bumped pin",
+        "the ws, ws-leanin, and integration check executables build and pass their loopback cases",
+        "the pure protocol check passes"
+      ],
+      "commit": "deps: adopt sc-http-lean v0.21.0 and LeanIn v0.18.0"
+    },
+    {
+      "id": "L3a",
+      "title": "Field and argument validation",
+      "outcome": "Field and argument validation checks field existence, argument names and types, selection shape, and field merging; a rejection names the rule, field, and source position.",
+      "dependsOn": [
+        "L1",
+        "L2a"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES"
+      ],
+      "ownedPaths": [
+        "GraphQL/Validation/Fields.lean",
+        "tests/validation/fields/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "valid and invalid field and argument fixtures per rule",
+        "field-merge checks across fragments and abstract types",
+        "rejection positions"
+      ],
+      "commit": "validation: add field and argument checks"
+    },
+    {
+      "id": "L3b",
+      "title": "Variable validation",
+      "outcome": "Variable validation checks declarations, usage, compatibility with argument types, and defaults; a rejection names the rule, variable, and source position.",
+      "dependsOn": [
+        "L1",
+        "L2a"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES"
+      ],
+      "ownedPaths": [
+        "GraphQL/Validation/Variables.lean",
+        "tests/validation/variables/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "valid and invalid variable fixtures, including nullable and default cases",
+        "undefined and unused variable refusals",
+        "rejection positions"
+      ],
+      "commit": "validation: add variable checks"
+    },
+    {
+      "id": "L3c",
+      "title": "Fragment validation",
+      "outcome": "Fragment validation checks type conditions, applicability, cycles, spreads, and fragment-driven field merging; a rejection names the rule, fragment, and source position.",
+      "dependsOn": [
+        "L1",
+        "L2a"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES"
+      ],
+      "ownedPaths": [
+        "GraphQL/Validation/Fragments.lean",
+        "tests/validation/fragments/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "fragment applicability and cycle fixtures",
+        "spread and inline-fragment refusals",
+        "rejection positions"
+      ],
+      "commit": "validation: add fragment and merge checks"
+    },
+    {
+      "id": "L3d",
+      "title": "Composed validator",
+      "outcome": "A single validate composes the field, variable, and fragment checks and reports the first rejection with its rule, location, and field or fragment.",
+      "dependsOn": [
+        "L3a",
+        "L3b",
+        "L3c"
+      ],
+      "consumes": [
+        "VALID-FIELDS",
+        "VALID-VARS",
+        "VALID-FRAGS"
+      ],
+      "ownedPaths": [
+        "GraphQL/Validation.lean",
+        "tests/validation/composition/"
+      ],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "evidence": [
+        "composition checks: each sub-check's rejection surfacing with its rule and position",
+        "an accepted operation from all three checks"
+      ],
+      "commit": "validation: compose the operation validator"
+    },
+    {
+      "id": "L6",
+      "title": "Code generation",
+      "outcome": "A Lake executable reads a pinned SDL and an operation, validates it, and writes checked-in Lean types, decoders, and a variables encoder; regeneration is deterministic.",
+      "dependsOn": [
+        "L2b",
+        "L3d",
+        "L4"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES",
+        "SCHEMA-SDL",
+        "VALID",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "codegen/",
+        "tests/codegen/",
+        "fixtures/codegen/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "golden generated source for a service-neutral schema and operation",
+        "the generated source compiles",
+        "decode a recorded response with an alias merged through a fragment, a variable-controlled nullable field, an omittable input with a default, and partial data with a list index",
+        "regeneration produces no diff"
+      ],
+      "commit": "codegen: generate typed operations and decoders"
+    },
+    {
+      "id": "V1",
+      "title": "Printer invariants",
+      "outcome": "On the canonical AST, parsing a printed document yields a document that prints to the same text, and every canonical print is accepted by the parser.",
+      "dependsOn": [
+        "L1"
+      ],
+      "consumes": [
+        "LANG"
+      ],
+      "ownedPaths": [
+        "GraphQL/Proofs/Printer.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "a formalization contract with the exact statement and a non-triviality witness",
+        "a kernel-checked, sorry-free proof in the declared module",
+        "an axiom report within the allowed set",
+        "an omp-proof receipt for the delivered module"
+      ],
+      "commit": "proofs: prove the canonical printer invariants"
+    },
+    {
+      "id": "V4a",
+      "title": "Response decode soundness",
+      "outcome": "A successful decode is sound for the JSON it accepted.",
+      "dependsOn": [
+        "L4"
+      ],
+      "consumes": [
+        "RESP"
+      ],
+      "ownedPaths": [
+        "GraphQL/Proofs/ResponseDecode.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "a formalization contract with the exact statement and a non-triviality witness",
+        "a kernel-checked, sorry-free proof in the declared module",
+        "an axiom report within the allowed set",
+        "an omp-proof receipt for the delivered module"
+      ],
+      "commit": "proofs: prove response decode soundness"
+    },
+    {
+      "id": "V4b",
+      "title": "Response path tracking",
+      "outcome": "A failed field decode reports a path ending at the failing key.",
+      "dependsOn": [
+        "L4"
+      ],
+      "consumes": [
+        "RESP"
+      ],
+      "ownedPaths": [
+        "GraphQL/Proofs/ResponsePath.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "a formalization contract with the exact statement and a non-triviality witness",
+        "a kernel-checked, sorry-free proof in the declared module",
+        "an axiom report within the allowed set",
+        "an omp-proof receipt for the delivered module"
+      ],
+      "commit": "proofs: prove response path tracking"
+    },
+    {
+      "id": "V2a",
+      "title": "Schema type-reference invariants",
+      "outcome": "A well-formed schema resolves every field and argument type reference.",
+      "dependsOn": [
+        "L2a"
+      ],
+      "consumes": [
+        "SCHEMA-TYPES"
+      ],
+      "ownedPaths": [
+        "GraphQL/Proofs/SchemaTypeRefs.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "a formalization contract with the exact statement and a non-triviality witness",
+        "a kernel-checked, sorry-free proof in the declared module",
+        "an axiom report within the allowed set",
+        "an omp-proof receipt for the delivered module"
+      ],
+      "commit": "proofs: prove schema type-reference resolution"
+    },
+    {
+      "id": "V2b",
+      "title": "Interface implementation invariants",
+      "outcome": "A well-formed schema's declared interface implementations are compatible.",
+      "dependsOn": [
+        "L2a"
+      ],
+      "consumes": [
+        "SCHEMA-TYPES"
+      ],
+      "ownedPaths": [
+        "GraphQL/Proofs/SchemaInterfaces.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "a formalization contract with the exact statement and a non-triviality witness",
+        "a kernel-checked, sorry-free proof in the declared module",
+        "an axiom report within the allowed set",
+        "an omp-proof receipt for the delivered module"
+      ],
+      "commit": "proofs: prove interface implementation compatibility"
+    },
+    {
+      "id": "V5a",
+      "title": "No mutation over GET",
+      "outcome": "A mutation that the request uniquely selects is never encoded as a GET request; a request that selects no unique operation is not guessed at and is left to the caller's validation.",
+      "dependsOn": [
+        "L5"
+      ],
+      "consumes": [
+        "LANG",
+        "HTTP"
+      ],
+      "ownedPaths": [
+        "GraphQL/Proofs/HttpGet.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "a formalization contract with the exact statement and a non-triviality witness",
+        "a kernel-checked, sorry-free proof in the declared module",
+        "an axiom report within the allowed set",
+        "an omp-proof receipt for the delivered module"
+      ],
+      "commit": "proofs: prove the no-GET-mutation invariant"
+    },
+    {
+      "id": "V5b",
+      "title": "HTTP response classification",
+      "outcome": "A GraphQL media type with a 4xx status classifies as a GraphQL result rather than an HTTP failure.",
+      "dependsOn": [
+        "L5"
+      ],
+      "consumes": [
+        "LANG",
+        "HTTP"
+      ],
+      "ownedPaths": [
+        "GraphQL/Proofs/HttpClassify.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "a formalization contract with the exact statement and a non-triviality witness",
+        "a kernel-checked, sorry-free proof in the declared module",
+        "an axiom report within the allowed set",
+        "an omp-proof receipt for the delivered module"
+      ],
+      "commit": "proofs: prove HTTP response classification"
+    },
+    {
+      "id": "V3a",
+      "title": "Field-existence invariant",
+      "outcome": "A validated operation selects only fields declared on its parent type.",
+      "dependsOn": [
+        "L3a",
+        "L3d"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES",
+        "VALID-FIELDS"
+      ],
+      "ownedPaths": [
+        "GraphQL/Proofs/ValidationFields.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "a formalization contract with the exact statement and a non-triviality witness",
+        "a kernel-checked, sorry-free proof in the declared module",
+        "an axiom report within the allowed set",
+        "an omp-proof receipt for the delivered module"
+      ],
+      "commit": "proofs: prove field-existence soundness"
+    },
+    {
+      "id": "V3b",
+      "title": "Variable-declaration invariant",
+      "outcome": "A validated operation uses only variables it declares.",
+      "dependsOn": [
+        "L3b"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES",
+        "VALID-VARS"
+      ],
+      "ownedPaths": [
+        "GraphQL/Proofs/ValidationVariables.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "a formalization contract with the exact statement and a non-triviality witness",
+        "a kernel-checked, sorry-free proof in the declared module",
+        "an axiom report within the allowed set",
+        "an omp-proof receipt for the delivered module"
+      ],
+      "commit": "proofs: prove variable-declaration soundness"
+    },
+    {
+      "id": "V3c",
+      "title": "Fragment-acyclicity invariant",
+      "outcome": "A validated operation's fragment graph is acyclic.",
+      "dependsOn": [
+        "L3c"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES",
+        "VALID-FRAGS"
+      ],
+      "ownedPaths": [
+        "GraphQL/Proofs/ValidationFragments.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "a formalization contract with the exact statement and a non-triviality witness",
+        "a kernel-checked, sorry-free proof in the declared module",
+        "an axiom report within the allowed set",
+        "an omp-proof receipt for the delivered module"
+      ],
+      "commit": "proofs: prove fragment acyclicity"
+    },
+    {
+      "id": "V3d",
+      "title": "Validator composition invariant",
+      "outcome": "The composed validate succeeds only when the field, variable, and fragment checks all succeed, and a rejection names the failing check.",
+      "dependsOn": [
+        "L3d"
+      ],
+      "consumes": [
+        "VALID"
+      ],
+      "ownedPaths": [
+        "GraphQL/Proofs/ValidationComposition.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "a formalization contract with the exact statement and a non-triviality witness",
+        "a kernel-checked, sorry-free proof in the declared module",
+        "an axiom report within the allowed set",
+        "an omp-proof receipt for the delivered module"
+      ],
+      "commit": "proofs: prove validator composition"
+    },
+    {
+      "id": "S1",
+      "title": "End-to-end round trip",
+      "outcome": "A generated operation is sent over one bounded HTTP exchange to a loopback peer and its response decodes, including a modern-media-type 4xx envelope and a redirect observed but not followed.",
+      "dependsOn": [
+        "L5",
+        "L6"
+      ],
+      "consumes": [
+        "HTTP",
+        "GEN",
+        "LANG",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "tests/integration/",
+        "fixtures/integration/",
+        "lakefile.lean",
+        "lake-manifest.json",
+        "flake.nix"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a loopback check over the HTTP transport with one bounded exchange",
+        "a generated decode of a recorded response",
+        "a redirect observed but not followed",
+        "a modern-media-type 4xx request error"
+      ],
+      "commit": "tests: add the end-to-end generated round trip"
+    }
+  ]
+}
+```

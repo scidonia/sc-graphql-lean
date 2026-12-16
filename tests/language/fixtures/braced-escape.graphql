@@ -1,0 +1,3 @@
+query Search {
+  search(text: "café π values!\u{1F600}")
+}

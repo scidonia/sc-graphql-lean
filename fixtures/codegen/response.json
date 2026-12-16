@@ -1,0 +1,41 @@
+{
+  "data": {
+    "user": {
+      "id": "user-1",
+      "displayName": "alias-ada",
+      "name": "schema-name-decoy",
+      "nickname": null,
+      "friends": [
+        {
+          "id": "friend-1",
+          "displayName": "friend-alias",
+          "name": "friend-name-decoy"
+        },
+        null
+      ],
+      "pal": {
+        "id": "pal-1"
+      }
+    },
+    "users": []
+  },
+  "errors": [
+    {
+      "message": "friend at index 1 is unavailable",
+      "locations": [
+        {
+          "line": 12,
+          "column": 5
+        }
+      ],
+      "path": [
+        "user",
+        "friends",
+        1
+      ]
+    }
+  ],
+  "extensions": {
+    "traceId": "l6-response"
+  }
+}
