@@ -6,8 +6,9 @@ import Codegen.Model
 The renderer turns a `Codegen.TypedOperation` into one Lean source file.
 
 The output order is fixed: the module header, then only the helpers the operation needs, then
-each object structure with its decoder in dependency order, then the variables structure and its
-encoder, then the response entry point. Every declaration is scoped to a namespace named after
+one inductive, open decoder, and closed encoder per used enum, then each object structure with
+its decoder in dependency order, then the variables structure and its encoder, then the response
+entry point. Every declaration is scoped to a namespace named after
 the operation, and every response key and variable name is emitted as a structure field through
 `fieldLabel`, which puts the `gql_` category prefix in front of the unchanged GraphQL spelling
 and so cannot collide with a Lean keyword or another generated name. A response key inside the
@@ -46,6 +47,7 @@ larger type expression. -/
 def typeAtom : OutputShape → String
   | .scalar kind => kind.leanType
   | .customScalar mapping => s!"({mapping.leanType})"
+  | .enum definition => definition.leanType
   | .object id => s!"GqlObject_{id}"
   | .array element => s!"(Array {typeAtom element})"
   | .nullable inner => s!"(Option {typeAtom inner})"
@@ -76,6 +78,7 @@ private partial def nonNullDecoderExpr (shape : OutputShape) : String :=
   | .scalar .int => "asInt"
   | .scalar .float => "GqlDecodeFloat"
   | .customScalar mapping => s!"({mapping.decoder})"
+  | .enum definition => s!"GqlDecodeEnum_{definition.name}"
   | .object id => s!"GqlDecodeObject_{id}"
   | .array element => s!"(GqlDecodeArray {decoderExpr element})"
   | .nullable inner => s!"(nullable {nonNullDecoderExpr inner})"
@@ -91,6 +94,7 @@ private def fieldType (field : OutputField) : String :=
 private def shapeUsesArray : OutputShape → Bool
   | .scalar _ => false
   | .customScalar _ => false
+  | .enum _ => false
   | .object _ => false
   | .array _ => true
   | .nullable inner => shapeUsesArray inner
@@ -100,6 +104,7 @@ private def shapeUsesFloat : OutputShape → Bool
   | .scalar .float => true
   | .scalar _ => false
   | .customScalar _ => false
+  | .enum _ => false
   | .object _ => false
   | .array element => shapeUsesFloat element
   | .nullable inner => shapeUsesFloat inner
@@ -229,6 +234,67 @@ private def variableType (input : InputVariable) : String :=
   else if input.nullable then s!"GqlPresence (Option {base})"
   else s!"GqlPresence {base}"
 
+/-- The Lean constructor name of one declared enum value. The declared spelling is kept and
+escaped as a Lean identifier, except a declared value literally named `other`, which gets a
+distinct name so it cannot collide with the open-output fallback constructor `other`. -/
+private def enumConstructorName (value : String) : String :=
+  if value == "other" then "«other!»" else s!"«{value}»"
+
+/-- One enum's inductive, open output decoder, and closed input encoder. The decoder maps a
+declared value string to its constructor and any other string to `other`, carrying the raw
+name; the encoder maps each declared constructor to its exact GraphQL name and refuses `other`
+with a diagnostic. -/
+private def enumBlock (enum : EnumType) : List String :=
+  let typeName := enum.leanType
+  let inductiveLines :=
+    [s!"inductive {typeName} where"]
+    ++ enum.values.map (fun value => s!"  | {enumConstructorName value}")
+    ++ ["  | other (raw : String)", "deriving Repr, BEq", ""]
+  let decoderArm (value : String) : String :=
+    s!"  | {stringLiteral value} => .ok (.{enumConstructorName value})"
+  let decoderLines :=
+    [s!"def GqlDecodeEnum_{enum.name} (gqlJson : Json) : Except DecodeError {typeName} := do"
+    , "  let gqlText ← asString gqlJson"
+    , "  match gqlText with"]
+    ++ enum.values.map decoderArm
+    ++ ["  | gqlOther => .ok (.other gqlOther)", ""]
+  let encoderArm (value : String) : String :=
+    s!"  | .{enumConstructorName value} => .ok (Json.str {stringLiteral value})"
+  let encoderLines :=
+    [s!"def GqlEncodeEnum_{enum.name} (gqlValue : {typeName}) : Except String Json :="
+    , "  match gqlValue with"]
+    ++ enum.values.map encoderArm
+    ++ ["  | .other gqlRaw => .error s!\"enum type " ++ enum.name
+        ++ " has no declared value {gqlRaw}; only declared values can be encoded\"", ""]
+  inductiveLines ++ decoderLines ++ encoderLines
+
+/-- The enum types a shape mentions, in shape order. -/
+private def shapeEnums : OutputShape → List EnumType
+  | .enum definition => [definition]
+  | .array element => shapeEnums element
+  | .nullable inner => shapeEnums inner
+  | _ => []
+
+/-- The enum type a variable mentions, if any. -/
+private def variableEnums (input : InputVariable) : List EnumType :=
+  match input.scalar with
+  | .enum definition => [definition]
+  | _ => []
+
+/-- Deduplicate enums by name, keeping first-seen order. -/
+private def uniqueEnums (candidates : List EnumType) : List EnumType :=
+  candidates.foldl (fun accumulated enum =>
+    if accumulated.any (fun existing => existing.name == enum.name) then accumulated
+    else accumulated ++ [enum]) []
+
+/-- Every enum the operation uses, in deterministic first-seen order over the output shapes and
+then the variables. -/
+private def usedEnums (operation : TypedOperation) : List EnumType :=
+  let outputEnums := operation.objects.toList.flatMap fun object =>
+    object.fields.toList.flatMap fun field => shapeEnums field.shape
+  let inputEnums := operation.variables.toList.flatMap variableEnums
+  uniqueEnums (outputEnums ++ inputEnums)
+
 /-- A scalar value encoded as JSON. -/
 private def encodeValue (scalar : ScalarKind) (value : String) : String :=
   match scalar with
@@ -257,6 +323,9 @@ private def encodeVariable (input : InputVariable) : List String :=
     | .custom mapping =>
       ["  let gqlEncoded ← (" ++ mapping.encoder ++ ") " ++ access
       , "  " ++ pushValue "gqlEncoded"]
+    | .enum definition =>
+      ["  let gqlEncoded ← GqlEncodeEnum_" ++ definition.name ++ " " ++ access
+      , "  " ++ pushValue "gqlEncoded"]
   else
     let header :=
       ["  match " ++ access ++ " with", "  | .omitted => pure ()", "  | .present gqlValue =>"]
@@ -274,6 +343,10 @@ private def encodeVariable (input : InputVariable) : List String :=
             ["      | some gqlCustom => do"
             , "          let gqlEncoded ← (" ++ mapping.encoder ++ ") gqlCustom"
             , "          " ++ pushValue "gqlEncoded"]
+          | .enum definition =>
+            ["      | some gqlEnum => do"
+            , "          let gqlEncoded ← GqlEncodeEnum_" ++ definition.name ++ " gqlEnum"
+            , "          " ++ pushValue "gqlEncoded"]
       else
         match input.scalar with
         | .builtin .float =>
@@ -283,6 +356,9 @@ private def encodeVariable (input : InputVariable) : List String :=
           ["      " ++ pushValue (encodeValue kind "gqlValue")]
         | .custom mapping =>
           ["      let gqlEncoded ← (" ++ mapping.encoder ++ ") gqlValue"
+          , "      " ++ pushValue "gqlEncoded"]
+        | .enum definition =>
+          ["      let gqlEncoded ← GqlEncodeEnum_" ++ definition.name ++ " gqlValue"
           , "      " ++ pushValue "gqlEncoded"]
     header ++ body
 
@@ -320,9 +396,11 @@ def render (operation : TypedOperation) : String :=
     (if usesArray operation then arrayDecoder else []) ++
     (if usesFloatOutput operation then floatDecoder else []) ++
     (if usesFloatInput operation then floatEncoder else [])
+  let enums := (usedEnums operation).flatMap enumBlock
   let objects := operation.objects.toList.flatMap objectBlock
   let lines :=
-    header operation ++ helpers ++ objects ++ variablesBlock operation ++ entryPoint operation
+    header operation ++ helpers ++ enums ++ objects ++ variablesBlock operation ++
+      entryPoint operation
   String.intercalate "\n" lines ++ "\n"
 
 end Codegen

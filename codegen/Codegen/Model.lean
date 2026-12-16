@@ -11,23 +11,25 @@ The model keeps the facts the generated code needs:
 
 * an output field records its GraphQL response key, its output shape, and whether a
   variable-controlled `@include`/`@skip` can omit it;
-* an output shape records the built-in scalar kind, a mapped custom scalar, the id of a nested
-  object shape, a list element, or nullability, so the renderer can emit `Option`/`Array` types
-  and decoders without looking at the schema again;
-* a variable records its name, its scalar type (built-in or a mapped custom scalar), whether it
-  is required, and whether its declared type is nullable, so a required variable, an omittable
-  non-null variable, and an omittable nullable variable stay three different states.
+* an output shape records the built-in scalar kind, a mapped custom scalar, an enum with its
+  declared value list, the id of a nested object shape, a list element, or nullability, so the
+  renderer can emit `Option`/`Array` types and decoders without looking at the schema again;
+* a variable records its name, its type (a built-in scalar, a mapped custom scalar, or an enum
+  with its declared value list), whether it is required, and whether its declared type is
+  nullable, so a required variable, an omittable non-null variable, and an omittable nullable
+  variable stay three different states.
 
 The supported first-slice boundary is one named query, concrete object selections, the built-in
 scalars `String`, `ID`, `Boolean`, `Int`, and `Float`, custom scalars the caller maps to a Lean
-type, decoder, and encoder, nested nullable and list output, response aliases, compatible
-same-type named-fragment merges, and one variable-controlled `@include` or `@skip` on a field.
-Everything outside that boundary is refused with a diagnostic rather than modelled
-approximately: multiple or anonymous operations, mutations and subscriptions, inline fragments,
-fragments on another type, abstract interface and union selections, enum and input-object types,
-unmapped custom scalars, directives other than a field-level variable-controlled
-`@include`/`@skip`, list or nested variable types, and a field selected both unconditionally
-and under a variable condition with different child selections.
+type, decoder, and encoder, enums in output and variables carrying their declared values,
+nested nullable and list output, response aliases, compatible same-type named-fragment merges,
+and one variable-controlled `@include` or `@skip` on a field. Everything outside that boundary
+is refused with a diagnostic rather than modelled approximately: multiple or anonymous
+operations, mutations and subscriptions, inline fragments, fragments on another type, abstract
+interface and union selections, input-object types, unmapped custom scalars, directives other
+than a field-level variable-controlled `@include`/`@skip`, list or nested variable types, and a
+field selected both unconditionally and under a variable condition with different child
+selections.
 
 Every generated field and variable projection carries a `gql_` category prefix in front of its
 unchanged GraphQL spelling, so the generated name is injective and cannot coincide with a Lean
@@ -96,28 +98,46 @@ structure ScalarMapping where
   encoder : String
 deriving Repr, BEq
 
-/-- The scalar type of an operation variable: a built-in scalar kind, or a mapped custom
-scalar carrying its mapping. -/
+/-- An enum type with its GraphQL name and its declared value names in declared order. -/
+structure EnumType where
+  /-- The GraphQL enum type name. -/
+  name : String
+  /-- The declared value names, in declared order. -/
+  values : List String
+deriving Repr, BEq
+
+/-- The generated inductive name of an enum type. -/
+def EnumType.leanType (enum : EnumType) : String :=
+  "GqlEnum_" ++ enum.name
+
+/-- The variable type of an operation: a built-in scalar kind, a mapped custom scalar carrying
+its mapping, or an enum carrying its declared values. -/
 inductive VariableScalar where
   /-- A built-in scalar. -/
   | builtin (kind : ScalarKind)
   /-- A mapped custom scalar. -/
   | custom (mapping : ScalarMapping)
+  /-- An enum type. -/
+  | enum (definition : EnumType)
 deriving Repr, BEq
 
 /-- The Lean type of a variable's scalar. -/
 def VariableScalar.leanType : VariableScalar → String
   | .builtin kind => kind.leanType
   | .custom mapping => mapping.leanType
+  | .enum definition => definition.leanType
 
 /-! ## Model -/
 
-/-- An output shape: a scalar leaf, a nested object shape, a list, or a nullable wrapper. -/
+/-- An output shape: a scalar leaf, an enum leaf, a nested object shape, a list, or a nullable
+wrapper. -/
 inductive OutputShape where
   /-- A built-in scalar leaf. -/
   | scalar (kind : ScalarKind)
   /-- A mapped custom scalar leaf. -/
   | customScalar (mapping : ScalarMapping)
+  /-- An enum leaf. -/
+  | enum (definition : EnumType)
   /-- A nested object shape, named by its preorder id. -/
   | object (id : Nat)
   /-- A list whose element has its own shape. -/
@@ -148,7 +168,7 @@ deriving Repr, BEq
 structure InputVariable where
   /-- The variable name, without the leading `$`. -/
   name : String
-  /-- The scalar type: a built-in scalar or a mapped custom scalar. -/
+  /-- The variable type: a built-in scalar, a mapped custom scalar, or an enum. -/
   scalar : VariableScalar
   /-- Whether a value must be supplied: a non-null type with no default. -/
   required : Bool
@@ -331,6 +351,11 @@ private def objectDefinition? (schema : Schema) (typeName : String) :
   | some (.object definition) => some definition
   | _ => none
 
+/-- The enum type an enum definition declares: its name and its declared value names. -/
+private def enumType (definition : EnumTypeDefinition) : EnumType :=
+  { name := definition.name
+    values := definition.values.map (fun value => value.name) }
+
 /-- The field definition a merged field names on its parent object type. -/
 private def requireField (schema : Schema) (typeName : String) (field : MergedField) :
     Except String FieldDefinition :=
@@ -377,8 +402,10 @@ private partial def buildNamed (context : Context) (state : BuildState) (name : 
       .ok (state, if nullable then .nullable (.object id) else .object id)
     | some (.interface _) => .error s!"interface type {name} is not supported in a response shape"
     | some (.union _) => .error s!"union type {name} is not supported in a response shape"
-    | some (.enum _) =>
-      .error s!"enum type {name} is not supported in a response shape; only the built-in scalars are mapped"
+    | some (.enum definition) => do
+      ensure children.isEmpty s!"enum type {name} is selected with a selection set"
+      let definition := enumType definition
+      .ok (state, if nullable then .nullable (.enum definition) else .enum definition)
     | some (.scalar _) =>
       match findMapping context.scalarMappings name with
       | some mapping => do
@@ -437,8 +464,9 @@ private def requireScalar (schema : Schema) (mappings : List ScalarMapping) (nam
       match findMapping mappings name with
       | some mapping => .ok (.custom mapping)
       | none => .error s!"custom scalar type {name} is not mapped; supply a mapping for it"
+    | some (.enum definition) => .ok (.enum (enumType definition))
     | _ =>
-      .error s!"variable type {name} is not a supported scalar type; enums, input objects, and lists are not supported"
+      .error s!"variable type {name} is not a supported variable type; input objects and lists are not supported"
 
 /-- One variable's model, or a diagnostic when its declared type or directives are outside the
 supported boundary. -/

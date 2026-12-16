@@ -3,6 +3,12 @@ directive @skip(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
 
 scalar DateTime
 
+enum EventStatus {
+  SCHEDULED
+  LIVE
+  CONCLUDED
+}
+
 type User {
   id: ID!
   name: String!
@@ -16,10 +22,14 @@ type Event {
   startsAt: DateTime!
   recordedAt: DateTime
   milestones: [DateTime!]
+  status: EventStatus!
+  previousStatus: EventStatus
+  statusHistory: [EventStatus!]
 }
 
 type Query {
   user(id: ID!): User
   users(first: Int = 10, status: String): [User]
   event(id: ID!, since: DateTime, until: DateTime!): Event
+  events(status: EventStatus, requiredStatus: EventStatus!): [Event!]!
 }
