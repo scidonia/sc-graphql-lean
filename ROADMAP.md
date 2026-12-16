@@ -789,6 +789,37 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
           "to": "The four role-neutral GraphQL-over-HTTP mappings implement POST and GET over the pure `Http.Value` request and response types, negotiate the response media type, classify status and media type together, and refuse a mutation over GET; they import no session, engine, or transport adapter."
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#user",
+      "reason": "T5 targets the LeanIn carrier: transport-leanin closes its pooled stream promptly (Stream.close), so SSE prompt-close and reconnect are verifiable there; std stays for simple request/response only",
+      "changes": [
+        {
+          "item": "T5",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "a loopback SSE stream delivers next/complete events end to end",
+            "the incremental defer/stream merge applies the patches in order",
+            "multi-line data framing and reconnection behavior"
+          ],
+          "to": [
+            "a loopback SSE stream over transport-leanin delivers next/complete events end to end",
+            "the incremental defer/stream merge applies the patches in order",
+            "multi-line data framing decodes to the expected response",
+            "an explicit close of an open SSE stream is observed promptly by the same loopback peer, before any deadline",
+            "a caller-triggered reconnect carries the prior Last-Event-ID on the next request"
+          ]
+        },
+        {
+          "item": "T5",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The pure SSE and incremental-delivery core runs over sc-http-lean's Http.Sse client: a subscription or incremental POST with Accept: text/event-stream, the next/complete events, and the defer/stream merge applied in order.",
+          "to": "The pure SSE and incremental-delivery core runs over the LeanIn carrier (transport-leanin's pooled incremental stream route): a subscription or incremental POST with Accept: text/event-stream, the next/complete events, the defer/stream merge applied in order, and a prompt caller close of an open stream observed by the loopback peer before any transport deadline."
+        }
+      ]
     }
   ],
   "collector": "dag/graphql-core",
@@ -1121,9 +1152,18 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "id": "T3b",
       "title": "WebSocket LeanIn transport adapter",
       "outcome": "The pure subscription protocol core runs over sc-http-lean's websocket-leanin transport: connect, subscribe/next/complete, ping/pong, and close, on the caller-owned loop, with no transport logic in the core.",
-      "dependsOn": ["T2"],
-      "consumes": ["LANG", "RESP"],
-      "ownedPaths": ["packages/transport-ws-leanin/", "tests/transport/ws-leanin/", "fixtures/transport/ws-leanin/"],
+      "dependsOn": [
+        "T2"
+      ],
+      "consumes": [
+        "LANG",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "packages/transport-ws-leanin/",
+        "tests/transport/ws-leanin/",
+        "fixtures/transport/ws-leanin/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
@@ -1137,9 +1177,21 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "id": "T4",
       "title": "LeanIn service-model client",
       "outcome": "A GraphQL client that runs as a LeanIn service: operations accepted as service requests with handlers performing the exchange, cancellation and drain through the service's stop handles, and subscriptions exposed as service handles - no custom loop in the library.",
-      "dependsOn": ["T2", "T3b", "L5", "T6"],
-      "consumes": ["LANG", "RESP"],
-      "ownedPaths": ["packages/client-service-leanin/", "tests/service/", "fixtures/service/"],
+      "dependsOn": [
+        "T2",
+        "T3b",
+        "L5",
+        "T6"
+      ],
+      "consumes": [
+        "LANG",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "packages/client-service-leanin/",
+        "tests/service/",
+        "fixtures/service/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
@@ -1152,16 +1204,29 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
     {
       "id": "T5",
       "title": "SSE transport adapter",
-      "outcome": "The pure SSE and incremental-delivery core runs over sc-http-lean's Http.Sse client: a subscription or incremental POST with Accept: text/event-stream, the next/complete events, and the defer/stream merge applied in order.",
-      "dependsOn": ["T2b", "L5"],
-      "consumes": ["LANG", "RESP"],
-      "ownedPaths": ["packages/transport-sse/", "tests/transport/sse/", "fixtures/transport/sse/"],
+      "outcome": "The pure SSE and incremental-delivery core runs over the LeanIn carrier (transport-leanin's pooled incremental stream route): a subscription or incremental POST with Accept: text/event-stream, the next/complete events, the defer/stream merge applied in order, and a prompt caller close of an open stream observed by the loopback peer before any transport deadline.",
+      "dependsOn": [
+        "T2b",
+        "L5",
+        "T6"
+      ],
+      "consumes": [
+        "LANG",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "packages/transport-sse/",
+        "tests/transport/sse/",
+        "fixtures/transport/sse/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "a loopback SSE stream delivers next/complete events end to end",
+        "a loopback SSE stream over transport-leanin delivers next/complete events end to end",
         "the incremental defer/stream merge applies the patches in order",
-        "multi-line data framing and reconnection behavior"
+        "multi-line data framing decodes to the expected response",
+        "an explicit close of an open SSE stream is observed promptly by the same loopback peer, before any deadline",
+        "a caller-triggered reconnect carries the prior Last-Event-ID on the next request"
       ],
       "commit": "transport: add the SSE subscription and incremental adapter"
     },
@@ -1490,7 +1555,10 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "id": "V3a",
       "title": "Field-existence invariant",
       "outcome": "A validated operation selects only fields declared on its parent type.",
-      "dependsOn": ["L3a", "L3d"],
+      "dependsOn": [
+        "L3a",
+        "L3d"
+      ],
       "consumes": [
         "LANG",
         "SCHEMA-TYPES",
