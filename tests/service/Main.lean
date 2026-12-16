@@ -668,6 +668,12 @@ private def describeResult : ClientServiceLeanin.Result → String
   | .unsupportedSubscription => "Result.unsupportedSubscription"
   | .transportError error => s!"Result.transportError ({toString error})"
 
+/-- Non-blocking completion probe of a spawned task handle: `none` while the handle's cell holds
+no published value (pending), `some value` once the handle has completed. It reads the handle's
+own acquire-load value cell, so it neither parks nor polls. -/
+private def taskCompletion? {α : Type} (handle : LeanIn.Task.Task α) : IO (Option α) :=
+  LeanIn.Task.Join.value? handle.cell
+
 /-- The HTTP exchange's cancellation through an entry's stop handle, with a completed control entry
 in the same service and peer. The peer answers the control and withholds the target; the target's
 recorded row observes the parked exchange before the cancel. The cancelled entry publishes
@@ -773,6 +779,32 @@ private def drainCase (fixture : ByteArray)
     LeanIn.Task.Async.ofIO rig.peer.release
     let firstPublication ← awaitPublication rig.publications
     let secondPublication ← awaitPublication rig.publications
+    LeanIn.Task.Async.ofIO (do
+      let outstanding ← ClientServiceLeanin.Service.outstanding rig.service
+      unless outstanding == 2 do
+        throw (IO.userError s!"C5 drain: outstanding while both publications are held: \
+          expected 2, got {outstanding}")
+      match ← taskCompletion? drainHandle with
+      | none => pure ()
+      | some () =>
+          throw (IO.userError
+            "C5 drain: drain reported completed while both accepted publications were held")
+      match rig.publicationGate with
+      | some gate => do
+          for _ in ([0, 1] : List Nat) do
+            match ← LeanIn.Task.Sync.Channel.trySend gate () rig.push with
+            | .sent => pure ()
+            | .full => throw (IO.userError "C5 drain: the publication gate is full")
+            | .closed => throw (IO.userError "C5 drain: the publication gate is closed")
+      | none =>
+          throw (IO.userError "C5 drain: the rig did not hold publications"))
+    LeanIn.Task.Async.await drainHandle
+    LeanIn.Task.Async.ofIO (do
+      match ← taskCompletion? drainHandle with
+      | some () => pure ()
+      | none =>
+          throw (IO.userError
+            "C5 drain: the completed drain handle still probes as pending"))
     let secondRow ← rig.peer.nextRow
     LeanIn.Task.Async.ofIO (do
       match classificationFailure? "C5 first publication" firstPublication expected with
@@ -790,19 +822,9 @@ private def drainCase (fixture : ByteArray)
       unless failures.isEmpty do
         throw (IO.userError (String.intercalate "; " failures.toList))
       let outstanding ← ClientServiceLeanin.Service.outstanding rig.service
-      unless outstanding == 2 do
-        throw (IO.userError s!"C5 drain: outstanding while both publications are held: \
-          expected 2, got {outstanding}")
-      match rig.publicationGate with
-      | some gate => do
-          for _ in ([0, 1] : List Nat) do
-            match ← LeanIn.Task.Sync.Channel.trySend gate () rig.push with
-            | .sent => pure ()
-            | .full => throw (IO.userError "C5 drain: the publication gate is full")
-            | .closed => throw (IO.userError "C5 drain: the publication gate is closed")
-      | none =>
-          throw (IO.userError "C5 drain: the rig did not hold publications"))
-    LeanIn.Task.Async.await drainHandle
+      unless outstanding == 0 do
+        throw (IO.userError s!"C5 drain: outstanding after drain returned: expected 0, \
+          got {outstanding}"))
     let refused ← ClientServiceLeanin.Service.accept rig.service gamma
     LeanIn.Task.Async.ofIO (do
       match refused with
