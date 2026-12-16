@@ -103,11 +103,41 @@ namespace ServiceCheck
 
 /-! ## Reporting -/
 
+/-- Service handler and publication faults observed through the public `onFault` callback. A
+fault is not merely a stderr line: any recorded fault fails its case and makes the run exit
+nonzero. -/
+private initialize serviceFaults : IO.Ref (Array String) ← IO.mkRef #[]
+
+/-- The watchdog budget for a wait on a service publication or a peer row. It turns a missing
+publication or row into a setup failure; no assertion depends on elapsed time. -/
+private def watchdogMillis : Nat := 15000
+
+/-- Bound one awaited operation with the watchdog, failing as a setup failure naming what was
+expected when the wait expires. -/
+private def withWatchdog {α : Type} (detail : String) (op : LeanIn.Task.Async α) :
+    LeanIn.Task.Async α := do
+  let hooks ← LeanIn.Task.Async.ofIO LeanIn.Runtime.Hooks.new
+  let clock := LeanIn.Runtime.Clock.live hooks
+  let outcome ← LeanIn.Runtime.withTimeout clock
+    (Std.Time.Millisecond.Offset.ofNat watchdogMillis) op
+  match outcome with
+  | some value => pure value
+  | none =>
+      LeanIn.Task.Async.ofIO
+        (throw (IO.userError
+          s!"harness/setup failure: {detail} did not arrive within {watchdogMillis} ms"))
+
 /-- Run one case body and print exactly one `PASS` or `FAIL` row. The body stops at its own first
-failed assertion, so a `FAIL` row names the assertion that did not hold. -/
+failed assertion, so a `FAIL` row names the assertion that did not hold. Any service fault raised
+during the case is also a case failure. -/
 private def runCase (name : String) (body : IO Unit) : IO Bool := do
+  let before := (← serviceFaults.get).size
   try
     body
+    let faults := (← serviceFaults.get).toList.drop before
+    unless faults.isEmpty do
+      throw (IO.userError
+        s!"service fault(s): {String.intercalate "; " faults}")
     IO.println s!"PASS {name}"
     pure true
   catch error => do
@@ -258,16 +288,20 @@ private structure Peer where
 private def Peer.records (peer : Peer) : IO (Array ReceivedRequest) :=
   peer.requests.atomically do get
 
-/-- Await the peer's next recorded-request row. -/
-private def Peer.nextRow (peer : Peer) : LeanIn.Task.Async PeerRow := do
-  match ← LeanIn.Task.Sync.Channel.recv peer.rows with
-  | .value row => pure row
-  | .closed =>
-      LeanIn.Task.Async.ofIO
-        (throw (IO.userError "the peer row channel closed before the expected row arrived"))
-  | .empty =>
-      LeanIn.Task.Async.ofIO
-        (throw (IO.userError "the peer row channel reported an unexpected empty receive"))
+/-- Await the peer's next recorded-request row, bounded by the watchdog. -/
+private def Peer.nextRow (peer : Peer)
+    (detail : String := "the peer's recorded-request row") : LeanIn.Task.Async PeerRow :=
+  withWatchdog detail (do
+    match ← LeanIn.Task.Sync.Channel.recv peer.rows with
+    | .value row => pure row
+    | .closed =>
+        LeanIn.Task.Async.ofIO
+          (throw (IO.userError
+            s!"{detail}: the peer row channel closed before the expected row arrived"))
+    | .empty =>
+        LeanIn.Task.Async.ofIO
+          (throw (IO.userError
+            s!"{detail}: the peer row channel reported an unexpected empty receive")))
 
 /-- The harness's explicit release control: let every withheld response proceed. -/
 private def Peer.release (peer : Peer) : IO Unit :=
@@ -873,11 +907,15 @@ private def publishTo
               (throw (IO.userError
                 "the publication gate reported an unexpected empty receive"))
 
-/-- A handler or publication fault is loud: it is not one of the case outcomes. -/
-private def reportFault (fault : LeanIn.Async.Service.Fault IO.Error) : IO Unit :=
-  match fault with
-  | .handler error => IO.eprintln s!"service handler failed: {error}"
-  | .publish error => IO.eprintln s!"service publication failed: {error}"
+/-- A handler or publication fault is loud: it is not one of the case outcomes. The message is
+reported on stderr and recorded so the case fails and the run exits nonzero. -/
+private def reportFault (fault : LeanIn.Async.Service.Fault IO.Error) : IO Unit := do
+  let message :=
+    match fault with
+    | .handler error => s!"service handler failed: {error}"
+    | .publish error => s!"service publication failed: {error}"
+  IO.eprintln message
+  serviceFaults.modify fun faults => faults.push message
 
 /-- Submit one operation and return the accepted entry whose stop handle it carries; fail loudly
 on a refusal. -/
@@ -916,18 +954,22 @@ private def tryPublication (rig : Rig) : IO (Option ClientServiceLeanin.Result) 
   | .closed =>
       throw (IO.userError "the publication channel closed before the case read its results")
 
-/-- Await one published result. -/
+/-- Await one published result, bounded by the watchdog so a missing publication fails as a
+setup failure instead of parking the check. -/
 private def awaitPublication
-    (publications : LeanIn.Task.Sync.Channel ClientServiceLeanin.Result) :
-    LeanIn.Task.Async ClientServiceLeanin.Result := do
-  match ← LeanIn.Task.Sync.Channel.recv publications with
-  | .value result => pure result
-  | .closed =>
-      LeanIn.Task.Async.ofIO
-        (throw (IO.userError "the service published no result before the channel closed"))
-  | .empty =>
-      LeanIn.Task.Async.ofIO
-        (throw (IO.userError "the service published no result"))
+    (publications : LeanIn.Task.Sync.Channel ClientServiceLeanin.Result)
+    (detail : String := "the service's published result") :
+    LeanIn.Task.Async ClientServiceLeanin.Result :=
+  withWatchdog detail (do
+    match ← LeanIn.Task.Sync.Channel.recv publications with
+    | .value result => pure result
+    | .closed =>
+        LeanIn.Task.Async.ofIO
+          (throw (IO.userError
+            s!"{detail}: the service published no result before the channel closed"))
+    | .empty =>
+        LeanIn.Task.Async.ofIO
+          (throw (IO.userError s!"{detail}: the service published no result")))
 
 /-- Bind a peer with its scripted answers, build the service over it, and run `program` on an
 executor and the fresh loop the runtime creates for the call. Exactly one worker is created: the
@@ -972,6 +1014,7 @@ private def exchangeCase (detail : String) (source : String) (operationName : Op
   withRig fixture fun rig => do
     acceptOperation rig.service operation
     let published ← awaitPublication rig.publications
+      s!"{detail}: the published classification"
     LeanIn.Task.Async.ofIO (do
       let mut failures ← requestBindingFailures detail (← rig.peer.records) document operationName
       match classificationFailure? detail published expected with
@@ -996,6 +1039,7 @@ private def subscriptionRefusalCase (fixture : ByteArray)
   withRig fixture fun rig => do
     acceptOperation rig.service control
     let controlResult ← awaitPublication rig.publications
+      "C3 query control: the published classification"
     LeanIn.Task.Async.ofIO (do
       let records ← rig.peer.records
       let mut failures ← requestBindingFailures "C3 query control" records controlDocument (some "Ping")
@@ -1008,6 +1052,7 @@ private def subscriptionRefusalCase (fixture : ByteArray)
     let before ← LeanIn.Task.Async.ofIO do pure (← rig.peer.records).size
     acceptOperation rig.service subscription
     let published ← awaitPublication rig.publications
+      "C3 selected-subscription refusal: the published value"
     LeanIn.Task.Async.ofIO (do
       let requests ← rig.peer.records
       let after := requests.size
@@ -1071,12 +1116,13 @@ private def cancellationCase (fixture : ByteArray)
     { document := targetDocument, operationName := targetName }
   withRigWith (withholdingNamed fixture "Withheld") false fun rig => do
     let controlEntry ← acceptEntry "C4 control" rig.service control
-    let controlRow ← rig.peer.nextRow
+    let controlRow ← rig.peer.nextRow "C4 control: the recorded-request row"
     LeanIn.Task.Async.ofIO (do
       match rowFailure? "C4 control" controlRow controlName false with
       | some failure => throw (IO.userError failure)
       | none => pure ())
     let controlResult ← awaitPublication rig.publications
+      "C4 control: the published classification"
     LeanIn.Task.Async.ofIO (do
       match classificationFailure? "C4 control" controlResult expected with
       | some failure => throw (IO.userError failure)
@@ -1088,7 +1134,7 @@ private def cancellationCase (fixture : ByteArray)
       unless (← ClientServiceLeanin.Service.cancel rig.service controlEntry) == false do
         throw (IO.userError "C4 control: cancelling a finished control entry did not return false"))
     let targetEntry ← acceptEntry "C4 target" rig.service target
-    let targetRow ← rig.peer.nextRow
+    let targetRow ← rig.peer.nextRow "C4 target: the recorded-request row"
     LeanIn.Task.Async.ofIO (do
       match rowFailure? "C4 target" targetRow targetName true with
       | some failure => throw (IO.userError failure)
@@ -1141,7 +1187,7 @@ private def drainCase (fixture : ByteArray)
     { document := gammaDocument, operationName := gammaName }
   withRigWith (withholdingAnswer fixture) true fun rig => do
     let _ ← acceptEntry "C5 Alpha" rig.service alpha
-    let firstRow ← rig.peer.nextRow
+    let firstRow ← rig.peer.nextRow "C5 Alpha: the recorded-request row"
     LeanIn.Task.Async.ofIO (do
       match rowFailure? "C5 Alpha" firstRow alphaName true with
       | some failure => throw (IO.userError failure)
@@ -1159,7 +1205,9 @@ private def drainCase (fixture : ByteArray)
     let drainHandle ← LeanIn.Task.Async.spawn (ClientServiceLeanin.Service.drain rig.service)
     LeanIn.Task.Async.ofIO rig.peer.release
     let firstPublication ← awaitPublication rig.publications
+      "C5: the first published classification"
     let secondPublication ← awaitPublication rig.publications
+      "C5: the second published classification"
     LeanIn.Task.Async.ofIO (do
       let outstanding ← ClientServiceLeanin.Service.outstanding rig.service
       unless outstanding == 2 do
@@ -1186,7 +1234,7 @@ private def drainCase (fixture : ByteArray)
       | none =>
           throw (IO.userError
             "C5 drain: the completed drain handle still probes as pending"))
-    let secondRow ← rig.peer.nextRow
+    let secondRow ← rig.peer.nextRow "C5 Beta: the recorded-request row"
     LeanIn.Task.Async.ofIO (do
       match classificationFailure? "C5 first publication" firstPublication expected with
       | some failure => throw (IO.userError failure)
@@ -1268,6 +1316,7 @@ private def subscriptionCase : IO Unit := do
         | .full => failTask "C6: the service refused the subscribe request: the dispatch queue is full"
         | .closed => failTask "C6: the service refused the subscribe request: it is draining"
         let published ← awaitPublication publications
+          "C6: the published subscription handle"
         let handle ← LeanIn.Task.Async.ofIO do
           match published with
           | .subscription handle => pure handle
@@ -1415,6 +1464,7 @@ private def exchangeClosedPortCase : IO Unit := do
     | .full => failTask s!"{detail}: the service refused the exchange request: the dispatch queue is full"
     | .closed => failTask s!"{detail}: the service refused the exchange request: it is draining"
     let published ← awaitPublication publications
+      s!"{detail}: the published carrier failure"
     match published with
     | .transportError error =>
         match error with
@@ -1449,6 +1499,7 @@ private def subscribeClosedPortCase : IO Unit := do
     | .full => failTask s!"{detail}: the service refused the subscribe request: the dispatch queue is full"
     | .closed => failTask s!"{detail}: the service refused the subscribe request: it is draining"
     let published ← awaitPublication publications
+      s!"{detail}: the published adapter failure"
     match published with
     | .subscriptionError error =>
         match error with
@@ -1479,10 +1530,14 @@ def runChecks : IO UInt32 := do
     exchangeClosedPortCase
   let subscribeClosedPortOk ← runCase "C7 subscribe to a closed port publishes its typed adapter failure"
     subscribeClosedPortCase
+  let faults ← serviceFaults.get
   if queryOk && mutationOk && refusalOk && cancellationOk && drainOk && subscriptionOk
-      && subscriptionCancellationOk && exchangeClosedPortOk && subscribeClosedPortOk then
+      && subscriptionCancellationOk && exchangeClosedPortOk && subscribeClosedPortOk
+      && faults.isEmpty then
     return 0
-  else
+  else do
+    unless faults.isEmpty do
+      IO.println s!"FAIL service faults: {String.intercalate "; " faults.toList}"
     return 1
 
 end ServiceCheck
