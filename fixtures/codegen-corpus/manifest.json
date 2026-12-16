@@ -1,0 +1,1275 @@
+{
+  "commitIds": {
+    "conformance": "24312f011178669d27e41dc2aa2b645c9febb45c",
+    "tla": "71cca4b6e91c8a1d28fe78119f54fe10cdc6cbb2"
+  },
+  "conformance": [
+    {
+      "id": "0",
+      "qid": "0",
+      "variablesVariant": null
+    },
+    {
+      "id": "034907e7",
+      "qid": "08233559",
+      "variablesVariant": "724a47a1"
+    },
+    {
+      "id": "03573f34",
+      "qid": "0bddac9f",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "055faeb7",
+      "qid": "1267a8d2",
+      "variablesVariant": "c9dde4df"
+    },
+    {
+      "id": "0565cafd",
+      "qid": "428c233b",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "067e429f",
+      "qid": "104a4553",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "0899731f",
+      "qid": "50a77f2b",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "08c504e7",
+      "qid": "01330b7e",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "0be3846f",
+      "qid": "0f576f46",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "0d5cbb16",
+      "qid": "294c5f85",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "0ec87937",
+      "qid": "051f8d6f",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "0eed9e38",
+      "qid": "78f1af26",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "121f1516",
+      "qid": "12beaedf",
+      "variablesVariant": "3e48aa3c"
+    },
+    {
+      "id": "13d19eff",
+      "qid": "19b62cba",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "15e18fa2",
+      "qid": "0e09adaf",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "15e70ec4",
+      "qid": "04bebd62",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "16b4f4d2",
+      "qid": "101fc46e",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "17265ef5",
+      "qid": "1dc55761",
+      "variablesVariant": "99caab03"
+    },
+    {
+      "id": "1790a98f",
+      "qid": "1003faa0",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "18be2825",
+      "qid": "0826feb1",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "18f2ddee",
+      "qid": "188e9d7c",
+      "variablesVariant": "51af3402"
+    },
+    {
+      "id": "19ab1352",
+      "qid": "1da10444",
+      "variablesVariant": "cc139658"
+    },
+    {
+      "id": "1a83f1c3",
+      "qid": "40e584c8",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "1b8ca2d8",
+      "qid": "119d971c",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "1be52ade",
+      "qid": "010acbba",
+      "variablesVariant": "4f351c3e"
+    },
+    {
+      "id": "1be779d9",
+      "qid": "10060292",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "1ca6b2ac",
+      "qid": "037efb91",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "1caa6308",
+      "qid": "2fb1ab47",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "1cb5ba1b",
+      "qid": "0c5f1e98",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "1ea7d1fa",
+      "qid": "0f00ac0c",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "1edbfeba",
+      "qid": "35d2216a",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "20342917",
+      "qid": "093067bb",
+      "variablesVariant": "48823fd6"
+    },
+    {
+      "id": "205a06c8",
+      "qid": "0a394770",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "2169ced7",
+      "qid": "09baa4f1",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "2337a7c2",
+      "qid": "0af5cfb4",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "23584ab4",
+      "qid": "004e4117",
+      "variablesVariant": "453dbeab"
+    },
+    {
+      "id": "260aa9c0",
+      "qid": "16c43ddf",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "27db55a1",
+      "qid": "1552fc65",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "2db08d69",
+      "qid": "7e367a7c",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "2dc7600f",
+      "qid": "34716077",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "2f4b86e7",
+      "qid": "03746f70",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "2f664669",
+      "qid": "0fa46a63",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "3275639d",
+      "qid": "03fe281b",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "3369ca5b",
+      "qid": "3a0433ed",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "34ac85a9",
+      "qid": "1f7ca9bb",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "35eb76f9",
+      "qid": "021ba3b4",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "38784eca",
+      "qid": "087e658f",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "3972fb23",
+      "qid": "03b73dc2",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "3a31b195",
+      "qid": "1a439521",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "3a424f41",
+      "qid": "144fd8ff",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "3bd02d70",
+      "qid": "21fc3b61",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "3cc3d70d",
+      "qid": "13a8d635",
+      "variablesVariant": "bdf84cab"
+    },
+    {
+      "id": "3f9cb060",
+      "qid": "2435bff2",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "40f58723",
+      "qid": "26b04a46",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "413a4988",
+      "qid": "1b392548",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "417118fd",
+      "qid": "04370a83",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "41d9d3ef",
+      "qid": "15394a82",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "42b6dc89",
+      "qid": "239475fa",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "42ecee76",
+      "qid": "0665ac39",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "440a045d",
+      "qid": "0a415ae8",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "47834276",
+      "qid": "367d7777",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "47eedc83",
+      "qid": "029b1f0c",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "496938c3",
+      "qid": "08ffa552",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "49af2520",
+      "qid": "2ec0dcab",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "4bf3407d",
+      "qid": "0604b6b4",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "4ca7530a",
+      "qid": "525d14eb",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "4e835cbb",
+      "qid": "515718d6",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "4e90b577",
+      "qid": "395eb752",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "4ffdf37e",
+      "qid": "149055bb",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "5129834e",
+      "qid": "37916ff2",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "51b51859",
+      "qid": "1bc79518",
+      "variablesVariant": "01bad318"
+    },
+    {
+      "id": "54bcfd5c",
+      "qid": "03a3179e",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "55c06ca8",
+      "qid": "59221463",
+      "variablesVariant": "82375390"
+    },
+    {
+      "id": "562f04bf",
+      "qid": "7aa57c0b",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "5710d820",
+      "qid": "11c2ac02",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "57ccfce3",
+      "qid": "2aa053ae",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "57f738ff",
+      "qid": "06257553",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "587ef7ad",
+      "qid": "0150397e",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "5be9cbe6",
+      "qid": "11e82443",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "5d5c69f2",
+      "qid": "0570c1fa",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "5e72c907",
+      "qid": "1c4e88cb",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "5f0c9cfc",
+      "qid": "0f974dac",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "601b7c57",
+      "qid": "156fe6e9",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "617609d1",
+      "qid": "38f47c4a",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "64d808be",
+      "qid": "206c7fa3",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "64dd8f5e",
+      "qid": "0bbd1e82",
+      "variablesVariant": "122f9449"
+    },
+    {
+      "id": "656ced21",
+      "qid": "007ffb7b",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "67e8ec5a",
+      "qid": "122873ab",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "6c1da540",
+      "qid": "091fa0b8",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "6dd95864",
+      "qid": "13266556",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "6ef3708c",
+      "qid": "26a6e2f1",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "6f4740e0",
+      "qid": "204d9fab",
+      "variablesVariant": "1d734a60"
+    },
+    {
+      "id": "6ff00908",
+      "qid": "123e5179",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "73eec96b",
+      "qid": "0e995b4f",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "74e092dd",
+      "qid": "35e74889",
+      "variablesVariant": "c968caa9"
+    },
+    {
+      "id": "751da379",
+      "qid": "0dfa36d3",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "75c32778",
+      "qid": "0d392630",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "7740c46d",
+      "qid": "2d30cf90",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "77c47f99",
+      "qid": "00d617d9",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "78f84eea",
+      "qid": "4b02e375",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "7924b527",
+      "qid": "0642664e",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "79e9ed05",
+      "qid": "3b6ed7d5",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "7b69c437",
+      "qid": "147539c4",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "7bd746db",
+      "qid": "369bcf7c",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "7ccfb973",
+      "qid": "1b895d94",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "7cda742a",
+      "qid": "3dd48a04",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "7cf73087",
+      "qid": "293a8339",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "7e415b66",
+      "qid": "23bdf652",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "7e5a78a1",
+      "qid": "25ed2975",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "80686ec8",
+      "qid": "191ff326",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "80f38d8b",
+      "qid": "1170f169",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "819cab46",
+      "qid": "0cb0bf81",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "827d149b",
+      "qid": "1fc75d50",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "832b1931",
+      "qid": "16fbbbc8",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "8454a0ec",
+      "qid": "0093fe8e",
+      "variablesVariant": "1f054e15"
+    },
+    {
+      "id": "84c75692",
+      "qid": "1362f04b",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "84d71c26",
+      "qid": "012b4a51",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "86f51892",
+      "qid": "094c80b9",
+      "variablesVariant": "a6599302"
+    },
+    {
+      "id": "894709f1",
+      "qid": "387ee446",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "8a55f678",
+      "qid": "26efc599",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "8ab22499",
+      "qid": "0a298097",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "8d95f11d",
+      "qid": "4c044106",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "8fc8855d",
+      "qid": "08aa1a05",
+      "variablesVariant": "96b9c716"
+    },
+    {
+      "id": "8fdbff84",
+      "qid": "229fc736",
+      "variablesVariant": "a7547eec"
+    },
+    {
+      "id": "8ffc685b",
+      "qid": "236eef53",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "9021bced",
+      "qid": "05ab169d",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "91204779",
+      "qid": "19970043",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "9124ab4a",
+      "qid": "24955c5f",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "9159bc79",
+      "qid": "269ebed1",
+      "variablesVariant": "25ab6270"
+    },
+    {
+      "id": "94139223",
+      "qid": "270bf029",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "97eef707",
+      "qid": "0da69db1",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "989abafa",
+      "qid": "0cee05ee",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "996bfe47",
+      "qid": "2006204b",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "99e8f8ff",
+      "qid": "2aad82dc",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "9a7f5ddf",
+      "qid": "7750b1a3",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "9c2997a8",
+      "qid": "12060b48",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "9c43f4e7",
+      "qid": "74874cde",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "9d66ebf6",
+      "qid": "000355f9",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "9df3dc91",
+      "qid": "203cc9c2",
+      "variablesVariant": "502eb25b"
+    },
+    {
+      "id": "9ed6534a",
+      "qid": "10dba152",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "9fbe640e",
+      "qid": "06c115a5",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "9ff6287c",
+      "qid": "03130ef7",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "a06b987d",
+      "qid": "2013c730",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "a138e7ad",
+      "qid": "2f19888b",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "a2833872",
+      "qid": "1b86fc25",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "a2bbcd19",
+      "qid": "0fad624e",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "a2f75a35",
+      "qid": "28dec388",
+      "variablesVariant": "2138b849"
+    },
+    {
+      "id": "a302a7d3",
+      "qid": "02c8eb83",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "a3bb705f",
+      "qid": "00d9f2cd",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "a43b201b",
+      "qid": "1eaa3285",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "a4dc0d7a",
+      "qid": "10d981e5",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "a6cd09e8",
+      "qid": "0d11ac9d",
+      "variablesVariant": "00919366"
+    },
+    {
+      "id": "a6df8769",
+      "qid": "04e0785b",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "a7d92162",
+      "qid": "2481d2a5",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "a7da1af8",
+      "qid": "198269f8",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "ab5d8d4c",
+      "qid": "01718510",
+      "variablesVariant": "03f4cf2a"
+    },
+    {
+      "id": "ab6bb26b",
+      "qid": "2c1e705f",
+      "variablesVariant": "28c12d19"
+    },
+    {
+      "id": "ac82eaa7",
+      "qid": "012adb58",
+      "variablesVariant": "3c47761c"
+    },
+    {
+      "id": "ad7d8a19",
+      "qid": "099e5dd4",
+      "variablesVariant": "6fc0a581"
+    },
+    {
+      "id": "ad81708f",
+      "qid": "0413d76c",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "ae24e0f3",
+      "qid": "00d198d2",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "ae2526a7",
+      "qid": "008c3521",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "b0ffd16b",
+      "qid": "036e6c34",
+      "variablesVariant": "c943788e"
+    },
+    {
+      "id": "b1c8c7f3",
+      "qid": "2368e1fa",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "b39f048c",
+      "qid": "04ee85f2",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "b4ee5f6c",
+      "qid": "1cfe8ef8",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "b5104c6d",
+      "qid": "09fee25d",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "b6577cd2",
+      "qid": "399b129d",
+      "variablesVariant": "9175b896"
+    },
+    {
+      "id": "b8097180",
+      "qid": "12386188",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "b91358c0",
+      "qid": "07050bd0",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "b99f1caa",
+      "qid": "076fea00",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "ba1917a2",
+      "qid": "221d511d",
+      "variablesVariant": "49748ccf"
+    },
+    {
+      "id": "ba4b36ca",
+      "qid": "01d8616a",
+      "variablesVariant": "7013f6bf"
+    },
+    {
+      "id": "bc3b6d6a",
+      "qid": "15d544dc",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "bccdd2d1",
+      "qid": "1c8c90b1",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "bce56595",
+      "qid": "0bce5a1a",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "bdf2e1bb",
+      "qid": "10646f77",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "be0c0740",
+      "qid": "1b0d9634",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "be9bc44d",
+      "qid": "18d56134",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "bf42baab",
+      "qid": "21c0bfa4",
+      "variablesVariant": "14ac722d"
+    },
+    {
+      "id": "c0be5f2b",
+      "qid": "61b53f05",
+      "variablesVariant": "e12a4e66"
+    },
+    {
+      "id": "c1064ddb",
+      "qid": "23496be6",
+      "variablesVariant": "4588e391"
+    },
+    {
+      "id": "c112bdde",
+      "qid": "09c535a0",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "c2d3ee54",
+      "qid": "0ec3ccb7",
+      "variablesVariant": "3f3c03dd"
+    },
+    {
+      "id": "c2e4cd30",
+      "qid": "2073d95c",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "c306044e",
+      "qid": "41699f8c",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "c5417b81",
+      "qid": "07b766d8",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "c5e8fa3c",
+      "qid": "2fed22fc",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "c5ea3d3d",
+      "qid": "130fad49",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "c61b14f1",
+      "qid": "476a9f5f",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "c6a74676",
+      "qid": "2bb1ea72",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "c7e14b7a",
+      "qid": "018f73b6",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "c7ebdeaa",
+      "qid": "00d0f1bc",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "c8300c0a",
+      "qid": "32ed7a7c",
+      "variablesVariant": "02726ad7"
+    },
+    {
+      "id": "c9c62c5b",
+      "qid": "1d611817",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "ca0e05d4",
+      "qid": "012f286e",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "ca2f5bbb",
+      "qid": "2338894c",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "ca8b9739",
+      "qid": "20adbbf0",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "caea6e06",
+      "qid": "09e7935a",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "cb07640a",
+      "qid": "17034967",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "cb2e514e",
+      "qid": "2a59c9c9",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "cc8d8995",
+      "qid": "0bf78489",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "ce60a42b",
+      "qid": "514ca5cd",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "cee9bffb",
+      "qid": "17dfc6ff",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "d0a0fcfa",
+      "qid": "5effe636",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "d0f72165",
+      "qid": "059e919b",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "d1870756",
+      "qid": "295c51b6",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "d1e96843",
+      "qid": "0382a318",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "d377f36e",
+      "qid": "07ab5cd3",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "d3d289c6",
+      "qid": "158cb80a",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "d45b4195",
+      "qid": "211b8180",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "d46389f3",
+      "qid": "0fe1d216",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "d4ad0eef",
+      "qid": "08d7dbb4",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "d7f9b102",
+      "qid": "1a475325",
+      "variablesVariant": "d778e58f"
+    },
+    {
+      "id": "d87718f3",
+      "qid": "20717764",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "d8a1bb64",
+      "qid": "0054df4d",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "d9d4ff60",
+      "qid": "052a81b1",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "db693fe3",
+      "qid": "0ca7f189",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "dc26e6b4",
+      "qid": "6e608f45",
+      "variablesVariant": "18d30f6a"
+    },
+    {
+      "id": "dc5a64db",
+      "qid": "0ddcb402",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "de82485d",
+      "qid": "67abdfe3",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "e0413b14",
+      "qid": "423e00b7",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "e0b58892",
+      "qid": "277e09ff",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "e0c0a435",
+      "qid": "08c2f403",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "e254fdcd",
+      "qid": "0f810edd",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "e270db7a",
+      "qid": "17a4a71f",
+      "variablesVariant": "2fb52211"
+    },
+    {
+      "id": "e4d8c8b3",
+      "qid": "1dc0a678",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "e520ea47",
+      "qid": "4dcc1b4d",
+      "variablesVariant": "b25766f8"
+    },
+    {
+      "id": "e62a5c27",
+      "qid": "2ceaf113",
+      "variablesVariant": "251b236b"
+    },
+    {
+      "id": "e63e7a70",
+      "qid": "21b342f3",
+      "variablesVariant": "8a2e0091"
+    },
+    {
+      "id": "e8a9114e",
+      "qid": "1285a328",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "e93b98ab",
+      "qid": "0aa9d8ce",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "e9eb29fb",
+      "qid": "2983e13c",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "eb1666d4",
+      "qid": "00373d61",
+      "variablesVariant": "b96e77f9"
+    },
+    {
+      "id": "eb37d747",
+      "qid": "4d84b63a",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "ebb56c07",
+      "qid": "1ba9e57c",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "ecd6440c",
+      "qid": "0fd8c3bc",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "edfebd99",
+      "qid": "071d7286",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "ef108ec7",
+      "qid": "001d4b62",
+      "variablesVariant": "18c84856"
+    },
+    {
+      "id": "f1c497c4",
+      "qid": "15c84c4b",
+      "variablesVariant": "027b88ba"
+    },
+    {
+      "id": "f3d46b2e",
+      "qid": "2184f22a",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "f3f478d5",
+      "qid": "2a656c79",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "f48df69e",
+      "qid": "4d5a85c5",
+      "variablesVariant": "a46f8c7e"
+    },
+    {
+      "id": "f5153b76",
+      "qid": "2c721316",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "f6e28f4b",
+      "qid": "22a12e40",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "f6e327a3",
+      "qid": "24d8f9ec",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "f73bbed3",
+      "qid": "52871068",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "fa4727c7",
+      "qid": "0b8f7391",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "fd52a5f5",
+      "qid": "06bdd492",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "fdbb248c",
+      "qid": "3275d025",
+      "variablesVariant": "44136fa3"
+    },
+    {
+      "id": "ff2b430c",
+      "qid": "0cbf05ef",
+      "variablesVariant": "44136fa3"
+    }
+  ],
+  "counts": {
+    "conformanceSchemas": 251,
+    "conformanceQueries": 251,
+    "tlaFixtures": 27,
+    "variables": 250
+  },
+  "retrievalDate": "2026-12-16",
+  "selectionRule": "conformance: all corpus/<id>/schema.graphqls; per schema the lexicographically-smallest <qid> directory + its query.graphql; variables.json flattened from the lexicographically-smallest <hash> variant under <qid>. tla: all fixtures/*.graphql.",
+  "upstreams": {
+    "conformance": "https://github.com/jbellenger/graphql-conformance",
+    "tla": "https://github.com/JoviDeCroock/graphql-tla"
+  }
+}

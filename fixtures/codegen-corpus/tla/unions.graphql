@@ -1,0 +1,34 @@
+# A union resolved to its member types, __typename, a nested list, and
+# results of the wrong shape: an object for a scalar (a result coercion
+# error) and a non-list for a list.
+# maxListLength: 1
+# invalidResults: true
+# spec: 3.8, 3.11, 3.5, 6.4.3, 6.4.4
+
+union SearchResult = User | Post
+
+type User {
+  name: String
+}
+
+type Post {
+  title: String!
+}
+
+type Query {
+  search: [SearchResult!]
+  matrix: [[Int!]]!
+}
+
+query {
+  search {
+    __typename
+    ... on User {
+      name
+    }
+    ... on Post {
+      title
+    }
+  }
+  matrix
+}

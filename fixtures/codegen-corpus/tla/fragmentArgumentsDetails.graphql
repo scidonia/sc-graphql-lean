@@ -1,0 +1,40 @@
+# Outside every release: fragment arguments (graphql-spec#1081), and the
+# field details its CollectSubfields keeps. `friend` is selected twice, by
+# the operation and inside Friend, so its field set has two entries, each
+# with the variables in scope where it was selected. Its sub-selections are
+# collected entry by entry: `name` from the operation's, and `email` from
+# Friend's, where $email is true. A fragment's variables stay in scope
+# under the fields inside it. (The inline fragment's `name` shows nothing
+# here, since the operation selects `name` too: fragmentArgumentsScope has
+# an inline fragment whose scope decides the response.) The fixture cites
+# no section, and the kit reports its failures under the informational
+# fragmentArguments check.
+# maxListLength: 0
+
+type Query {
+  user: User
+}
+
+type User {
+  name: String
+  email: String
+  friend: User
+}
+
+query {
+  user {
+    friend {
+      name
+    }
+    ...Friend(email: true)
+  }
+}
+
+fragment Friend($email: Boolean!) on User {
+  friend {
+    email @include(if: $email)
+    ... on User {
+      name @skip(if: $email)
+    }
+  }
+}
