@@ -29,7 +29,7 @@ private def scalarMappingFixture : String := "fixtures/codegen/scalar-mapping.js
 private def generatedEventFixture : String := "fixtures/codegen/GeneratedEvent.lean"
 private def codegenExecutable : String := "./codegen/.lake/build/bin/codegen"
 
-private def eventSchemaText : String := "directive @include(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT\ndirective @skip(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT\n\nscalar DateTime\n\nenum EventStatus {\n  SCHEDULED\n  LIVE\n  CONCLUDED\n}\n\ntype User {\n  id: ID!\n  name: String!\n  nickname: String\n  friends: [User]\n  bestFriend: User\n}\n\ntype Event {\n  id: ID!\n  startsAt: DateTime!\n  recordedAt: DateTime\n  milestones: [DateTime!]\n  status: EventStatus!\n  previousStatus: EventStatus\n  statusHistory: [EventStatus!]\n}\n\ntype Query {\n  user(id: ID!): User\n  users(first: Int = 10, status: String): [User]\n  event(id: ID!, since: DateTime, until: DateTime!): Event\n  events(status: EventStatus, requiredStatus: EventStatus!): [Event!]!\n}\n"
+private def eventSchemaText : String := "directive @include(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT\ndirective @skip(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT\n\nscalar DateTime\n\nenum EventStatus {\n  SCHEDULED\n  LIVE\n  CONCLUDED\n}\n\ntype User {\n  id: ID!\n  name: String!\n  nickname: String\n  friends: [User]\n  bestFriend: User\n}\n\ntype Event {\n  id: ID!\n  startsAt: DateTime!\n  recordedAt: DateTime\n  milestones: [DateTime!]\n  status: EventStatus!\n  previousStatus: EventStatus\n  statusHistory: [EventStatus!]\n}\n\ntype Query {\n  user(id: ID!): User\n  users(first: Int = 10, status: String): [User]\n  event(id: ID!, since: DateTime, until: DateTime!): Event\n  events(status: EventStatus, requiredStatus: EventStatus!): [Event!]!\n  eventsByIds(ids: [ID!]!, tags: [String], matrix: [[Int!]], statuses: [EventStatus!], windows: [DateTime!]): [Event!]!\n}\n"
 
 private def eventOperationText : String := "query GetEvent($id: ID!, $since: DateTime, $until: DateTime!) {\n  event(id: $id, since: $since, until: $until) {\n    id\n    startsAt\n    recordedAt\n    milestones\n  }\n}\n"
 
@@ -38,6 +38,10 @@ private def eventMappingText : String := "[\n  {\n    \"name\": \"DateTime\",\n 
 private def tournamentOperationText : String := "query GetTournament($status: EventStatus, $requiredStatus: EventStatus!) {\n  events(status: $status, requiredStatus: $requiredStatus) {\n    id\n    status\n    previousStatus\n    statusHistory\n  }\n}\n"
 private def generatedTournamentFixture : String := "fixtures/codegen/GeneratedTournament.lean"
 private def tournamentOperationFixture : String := "fixtures/codegen/get_tournament.graphql"
+
+private def listOperationText : String := "query GetEventsByList($ids: [ID!]!, $tags: [String], $matrix: [[Int!]], $statuses: [EventStatus!], $windows: [DateTime!]) {\n  eventsByIds(ids: $ids, tags: $tags, matrix: $matrix, statuses: $statuses, windows: $windows) {\n    id\n  }\n}\n"
+private def generatedListOpsFixture : String := "fixtures/codegen/GeneratedListOps.lean"
+private def listOperationFixture : String := "fixtures/codegen/get_events_by_list.graphql"
 
 /-- Fail unless `condition` holds, reporting `message`. -/
 private def expect (condition : Bool) (message : String) : Except String Unit :=
@@ -464,6 +468,37 @@ private def checkTournamentEnumGeneration : IO (Except String Unit) := do
       expect (tournamentOperationText.toUTF8 == trackedOperation)
         s!"the embedded operation differs from {tournamentOperationFixture}"
 
+/-- Actor: a package consumer invoking the built executable with the 5-argument form.
+Boundary: the codegen CLI over the `GetEventsByList` operation taking required and nullable
+list variables against the shared event schema.
+Outcome: the CLI exits 0, writes the output file, the output file equals the tracked
+`fixtures/codegen/GeneratedListOps.lean` byte for byte, and the embedded operation equals the
+tracked `fixtures/codegen/get_events_by_list.graphql` byte for byte. -/
+private def checkListOperationGeneration : IO (Except String Unit) := do
+  IO.FS.withTempDir fun directory => do
+    let schema := directory / "schema.graphql"
+    let operation := directory / "get_events_by_list.graphql"
+    let mapping := directory / "scalar-mapping.json"
+    let output := directory / "GeneratedListOps.lean"
+    IO.FS.writeFile schema eventSchemaText
+    IO.FS.writeFile operation listOperationText
+    IO.FS.writeFile mapping eventMappingText
+    let run ← runCodegenWithMapping schema.toString operation.toString "GetEventsByList"
+      output.toString mapping.toString
+    if run.exitCode != 0 then
+      return .error s!"the CLI exited {run.exitCode}, expected 0: {run.stderr}"
+    let wroteOutput ← output.pathExists
+    if !wroteOutput then
+      return .error s!"the CLI exited 0 but wrote no {output}"
+    let outputBytes ← IO.FS.readBinFile output
+    let trackedBytes ← IO.FS.readBinFile generatedListOpsFixture
+    let trackedOperation ← IO.FS.readBinFile listOperationFixture
+    pure do
+      let _ ← expect (outputBytes == trackedBytes)
+        s!"the output differs from {generatedListOpsFixture} ({outputBytes.size} and {trackedBytes.size} bytes)"
+      expect (listOperationText.toUTF8 == trackedOperation)
+        s!"the embedded operation differs from {listOperationFixture}"
+
 def main : IO Unit := do
   let checks : List (String × IO (Except String Unit)) := [
     ("CG1 an undefined variable is rejected before generation", checkUndefinedVariable),
@@ -480,7 +515,9 @@ def main : IO Unit := do
     ("VT2 an unmapped custom scalar is refused through the public CLI",
       checkUnmappedScalarRefusal),
     ("VT4 the enum operation generates through the public CLI",
-      checkTournamentEnumGeneration)
+      checkTournamentEnumGeneration),
+    ("VT7 the list operation generates through the public CLI",
+      checkListOperationGeneration)
   ]
   let mut failures := 0
   for (scenario, check) in checks do

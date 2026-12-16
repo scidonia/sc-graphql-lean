@@ -14,22 +14,23 @@ The model keeps the facts the generated code needs:
 * an output shape records the built-in scalar kind, a mapped custom scalar, an enum with its
   declared value list, the id of a nested object shape, a list element, or nullability, so the
   renderer can emit `Option`/`Array` types and decoders without looking at the schema again;
-* a variable records its name, its type (a built-in scalar, a mapped custom scalar, or an enum
-  with its declared value list), whether it is required, and whether its declared type is
-  nullable, so a required variable, an omittable non-null variable, and an omittable nullable
-  variable stay three different states.
+* a variable records its name, its declared type as a tree over list and nullable wrappers with
+  a leaf that is a built-in scalar, a mapped custom scalar, or an enum carrying its declared
+  value list, and whether it is required (a non-null type with no default), so a required
+  variable, an omittable non-null variable, and an omittable nullable variable stay three
+  different states.
 
 The supported first-slice boundary is one named query, concrete object selections, the built-in
 scalars `String`, `ID`, `Boolean`, `Int`, and `Float`, custom scalars the caller maps to a Lean
 type, decoder, and encoder, enums in output and variables carrying their declared values,
 nested nullable and list output, response aliases, compatible same-type named-fragment merges,
-and one variable-controlled `@include` or `@skip` on a field. Everything outside that boundary
-is refused with a diagnostic rather than modelled approximately: multiple or anonymous
-operations, mutations and subscriptions, inline fragments, fragments on another type, abstract
-interface and union selections, input-object types, unmapped custom scalars, directives other
-than a field-level variable-controlled `@include`/`@skip`, list or nested variable types, and a
-field selected both unconditionally and under a variable condition with different child
-selections.
+list and nested variable types over those scalar leaves, and one variable-controlled `@include`
+or `@skip` on a field. Everything outside that boundary is refused with a diagnostic rather
+than modelled approximately: multiple or anonymous operations, mutations and subscriptions,
+inline fragments, fragments on another type, abstract interface and union selections,
+input-object types, unmapped custom scalars, directives other than a field-level
+variable-controlled `@include`/`@skip`, and a field selected both unconditionally and under a
+variable condition with different child selections.
 
 Every generated field and variable projection carries a `gql_` category prefix in front of its
 unchanged GraphQL spelling, so the generated name is injective and cannot coincide with a Lean
@@ -127,6 +128,18 @@ def VariableScalar.leanType : VariableScalar → String
   | .custom mapping => mapping.leanType
   | .enum definition => definition.leanType
 
+/-- The declared type of an operation variable: a scalar leaf wrapped by list and nullable
+wrappers, where a nullable position is marked by a `.nullable` wrapper and a non-null position
+carries none. -/
+inductive InputType where
+  /-- A built-in scalar, a mapped custom scalar, or an enum leaf. -/
+  | scalar (scalar : VariableScalar)
+  /-- A list whose elements have their own input type. -/
+  | list (element : InputType)
+  /-- A nullable value. -/
+  | nullable (inner : InputType)
+deriving Repr, BEq
+
 /-! ## Model -/
 
 /-- An output shape: a scalar leaf, an enum leaf, a nested object shape, a list, or a nullable
@@ -168,12 +181,10 @@ deriving Repr, BEq
 structure InputVariable where
   /-- The variable name, without the leading `$`. -/
   name : String
-  /-- The variable type: a built-in scalar, a mapped custom scalar, or an enum. -/
-  scalar : VariableScalar
+  /-- The variable's declared type: a scalar leaf wrapped by list and nullable wrappers. -/
+  inputType : InputType
   /-- Whether a value must be supplied: a non-null type with no default. -/
   required : Bool
-  /-- Whether the declared type is nullable. -/
-  nullable : Bool
 deriving Repr, BEq
 
 /-- A supported operation: its name, its root object id, its object shapes in dependency order,
@@ -466,7 +477,37 @@ private def requireScalar (schema : Schema) (mappings : List ScalarMapping) (nam
       | none => .error s!"custom scalar type {name} is not mapped; supply a mapping for it"
     | some (.enum definition) => .ok (.enum (enumType definition))
     | _ =>
-      .error s!"variable type {name} is not a supported variable type; input objects and lists are not supported"
+      .error s!"variable type {name} is not a supported variable type; input objects are not supported"
+
+mutual
+
+/-- The input type a declared variable type reference denotes. Nullability is carried by a
+`.nullable` wrapper at each nullable position; a non-null wrapper removes it. -/
+private partial def buildInputType (schema : Schema) (mappings : List ScalarMapping)
+    (typeRef : TypeRef) : Except String InputType :=
+  match typeRef with
+  | .named typeName => do
+    let scalar ← requireScalar schema mappings typeName
+    .ok (.nullable (.scalar scalar))
+  | .list element => do
+    let elementType ← buildInputType schema mappings element
+    .ok (.nullable (.list elementType))
+  | .nonNull inner => buildInputTypeNonNull schema mappings inner
+
+/-- The input type of a non-null type reference: the inner type without a nullable wrapper at
+this position. -/
+private partial def buildInputTypeNonNull (schema : Schema) (mappings : List ScalarMapping)
+    (inner : TypeRef) : Except String InputType :=
+  match inner with
+  | .named typeName => do
+    let scalar ← requireScalar schema mappings typeName
+    .ok (.scalar scalar)
+  | .list element => do
+    let elementType ← buildInputType schema mappings element
+    .ok (.list elementType)
+  | .nonNull _ => .error "a non-null type cannot wrap a non-null type"
+
+end
 
 /-- One variable's model, or a diagnostic when its declared type or directives are outside the
 supported boundary. -/
@@ -474,22 +515,11 @@ private def buildVariable (schema : Schema) (mappings : List ScalarMapping)
     (definition : VariableDefinition) : Except String InputVariable := do
   ensure definition.directives.isEmpty
     s!"variable ${definition.name} carries a directive; directives on variable definitions are not supported"
-  match definition.typeRef with
-  | .named typeName => do
-    let scalar ← requireScalar schema mappings typeName
-    .ok { name := definition.name, scalar, required := false, nullable := true }
-  | .nonNull (.named typeName) => do
-    let scalar ← requireScalar schema mappings typeName
-    .ok { name := definition.name
-          scalar
-          required := definition.defaultValue.isNone
-          nullable := false }
-  | .nonNull (.list _) =>
-    .error s!"variable ${definition.name} has a list type; only built-in scalar variables are supported"
-  | .nonNull (.nonNull _) =>
-    .error s!"variable ${definition.name} has a nested non-null type"
-  | .list _ =>
-    .error s!"variable ${definition.name} has a list type; only built-in scalar variables are supported"
+  let inputType ← buildInputType schema mappings definition.typeRef
+  let required := match definition.typeRef with
+    | .nonNull _ => definition.defaultValue.isNone
+    | _ => false
+  .ok { name := definition.name, inputType, required }
 
 /-- Build the model of the named operation in a parsed document. -/
 def buildOperation (schema : Schema) (document : Document) (name : String)

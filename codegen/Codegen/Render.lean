@@ -59,6 +59,19 @@ def typeExpr : OutputShape → String
   | .nullable inner => s!"Option {typeAtom inner}"
   | shape => typeAtom shape
 
+/-- The Lean type expression of an input type, parenthesized when it is compound, so it can sit
+inside a larger type expression. -/
+private def inputTypeAtom : InputType → String
+  | .scalar scalar => scalar.leanType
+  | .list element => s!"(Array {inputTypeAtom element})"
+  | .nullable inner => s!"(Option {inputTypeAtom inner})"
+
+/-- The Lean type expression of an input type, without redundant outer parentheses. -/
+private def inputTypeExpr : InputType → String
+  | .scalar scalar => scalar.leanType
+  | .list element => s!"Array {inputTypeAtom element}"
+  | .nullable inner => s!"Option {inputTypeAtom inner}"
+
 mutual
 
 /-- The decoder expression of an output shape. A nullable shape is decoded with `nullable`; any
@@ -128,9 +141,26 @@ private def usesFloatOutput (operation : TypedOperation) : Bool :=
   operation.objects.any fun object =>
     object.fields.any fun field => shapeUsesFloat field.shape
 
+/-- Whether an input type contains a list. -/
+private def inputTypeUsesList : InputType → Bool
+  | .scalar _ => false
+  | .list _ => true
+  | .nullable inner => inputTypeUsesList inner
+
+/-- Whether an input type contains a `Float` leaf. -/
+private def inputTypeUsesFloat : InputType → Bool
+  | .scalar (.builtin .float) => true
+  | .scalar _ => false
+  | .list element => inputTypeUsesFloat element
+  | .nullable inner => inputTypeUsesFloat inner
+
+/-- Whether any variable needs `GqlEncodeArray`. -/
+private def usesArrayInput (operation : TypedOperation) : Bool :=
+  operation.variables.any fun input => inputTypeUsesList input.inputType
+
 /-- Whether any variable needs `GqlEncodeFloat`. -/
 private def usesFloatInput (operation : TypedOperation) : Bool :=
-  operation.variables.any fun input => input.scalar == .builtin .float
+  operation.variables.any fun input => inputTypeUsesFloat input.inputType
 
 /-! ## Blocks -/
 
@@ -183,6 +213,15 @@ private def arrayDecoder : List String :=
   , "      { gqlError with path := #[PathSegment.index gqlIndex] ++ gqlError.path }"
   , "" ]
 
+/-- The list encoder: every element encodes through its own encoder, so an element refusal
+propagates unchanged as the list's refusal. -/
+private def arrayEncoder : List String :=
+  [ "private def GqlEncodeArray (gqlEncode : α → Except String Json) (gqlValues : Array α) :"
+  , "    Except String Json := do"
+  , "  let gqlEncoded ← gqlValues.mapM gqlEncode"
+  , "  return Json.arr gqlEncoded"
+  , "" ]
+
 /-- The `Float` response decoder. -/
 private def floatDecoder : List String :=
   [ "private def GqlDecodeFloat (gqlJson : Json) : Except DecodeError Float :="
@@ -226,13 +265,11 @@ private def objectBlock (object : OutputObject) : List String :=
     [literal, ""]
   structureLines ++ decoder
 
-/-- The Lean type of one variable: a required variable is its scalar, and an omittable variable
-is a presence value whose payload keeps a nullable value inside the presence. -/
+/-- The Lean type of one variable: a required variable is its declared type, and an omittable
+variable is a presence value whose payload keeps a nullable value inside the presence. -/
 private def variableType (input : InputVariable) : String :=
-  let base := input.scalar.leanType
-  if input.required then base
-  else if input.nullable then s!"GqlPresence (Option {base})"
-  else s!"GqlPresence {base}"
+  if input.required then inputTypeExpr input.inputType
+  else s!"GqlPresence {inputTypeAtom input.inputType}"
 
 /-- The Lean constructor name of one declared enum value. The declared spelling is kept and
 escaped as a Lean identifier, except a declared value literally named `other`, which gets a
@@ -275,11 +312,16 @@ private def shapeEnums : OutputShape → List EnumType
   | .nullable inner => shapeEnums inner
   | _ => []
 
-/-- The enum type a variable mentions, if any. -/
+/-- The enum types an input type mentions, in type order. -/
+private def inputTypeEnums : InputType → List EnumType
+  | .scalar (.enum definition) => [definition]
+  | .scalar _ => []
+  | .list element => inputTypeEnums element
+  | .nullable inner => inputTypeEnums inner
+
+/-- The enum types a variable mentions, in type order. -/
 private def variableEnums (input : InputVariable) : List EnumType :=
-  match input.scalar with
-  | .enum definition => [definition]
-  | _ => []
+  inputTypeEnums input.inputType
 
 /-- Deduplicate enums by name, keeping first-seen order. -/
 private def uniqueEnums (candidates : List EnumType) : List EnumType :=
@@ -304,17 +346,20 @@ private def encodeValue (scalar : ScalarKind) (value : String) : String :=
   | .int => s!"Json.num {value}"
   | .float => value
 
-/-- The encoder statements for one variable: a required variable is always written, and an
+/-- The scalar and top-level nullability of an input type with no list wrapper. -/
+private def leafScalar? : InputType → Option (VariableScalar × Bool)
+  | .scalar scalar => some (scalar, false)
+  | .nullable (.scalar scalar) => some (scalar, true)
+  | _ => none
+
+/-- The encoder statements for one scalar variable: a required variable is always written, and an
 omittable variable is written only when present, with a nullable payload written as `null` when
 it is present and null. A mapped custom scalar reads its encoder expression instead of a built-in
 encoding. -/
-private def encodeVariable (input : InputVariable) : List String :=
-  let key := stringLiteral input.name
-  let access := s!"gqlVariables.{fieldLabel input.name}"
-  let pushValue (value : String) : String :=
-    s!"gqlMembers := gqlMembers.push ({key}, {value})"
-  if input.required then
-    match input.scalar with
+private def encodeScalarVariable (access : String) (pushValue : String → String)
+    (required : Bool) (scalar : VariableScalar) (nullable : Bool) : List String :=
+  if required then
+    match scalar with
     | .builtin .float =>
       ["  let gqlEncoded ← GqlEncodeFloat " ++ access
       , "  " ++ pushValue "gqlEncoded"]
@@ -330,9 +375,9 @@ private def encodeVariable (input : InputVariable) : List String :=
     let header :=
       ["  match " ++ access ++ " with", "  | .omitted => pure ()", "  | .present gqlValue =>"]
     let body :=
-      if input.nullable then
+      if nullable then
         ["      match gqlValue with", "      | none => " ++ pushValue "Json.null"] ++
-          match input.scalar with
+          match scalar with
           | .builtin .float =>
             ["      | some gqlNumber => do"
             , "          let gqlEncoded ← GqlEncodeFloat gqlNumber"
@@ -348,7 +393,7 @@ private def encodeVariable (input : InputVariable) : List String :=
             , "          let gqlEncoded ← GqlEncodeEnum_" ++ definition.name ++ " gqlEnum"
             , "          " ++ pushValue "gqlEncoded"]
       else
-        match input.scalar with
+        match scalar with
         | .builtin .float =>
           ["      let gqlEncoded ← GqlEncodeFloat gqlValue"
           , "      " ++ pushValue "gqlEncoded"]
@@ -361,6 +406,45 @@ private def encodeVariable (input : InputVariable) : List String :=
           ["      let gqlEncoded ← GqlEncodeEnum_" ++ definition.name ++ " gqlValue"
           , "      " ++ pushValue "gqlEncoded"]
     header ++ body
+
+/-- The Lean expression that encodes a value of an input type as JSON, including its list and
+nullable wrappers. A list encodes elementwise with `GqlEncodeArray`; a nullable value encodes a
+present null as JSON null and any present value through its inner encoder. -/
+private def inputEncoderExpr : InputType → String
+  | .scalar (.builtin .string) => "(fun gqlValue => .ok (Json.str gqlValue))"
+  | .scalar (.builtin .id) => "(fun gqlValue => .ok (Json.str gqlValue))"
+  | .scalar (.builtin .boolean) => "(fun gqlValue => .ok (Json.bool gqlValue))"
+  | .scalar (.builtin .int) => "(fun (gqlValue : Int) => .ok (Json.num gqlValue))"
+  | .scalar (.builtin .float) => "GqlEncodeFloat"
+  | .scalar (.custom mapping) => s!"({mapping.encoder})"
+  | .scalar (.enum definition) => s!"GqlEncodeEnum_{definition.name}"
+  | .list element => s!"(GqlEncodeArray {inputEncoderExpr element})"
+  | .nullable inner =>
+    s!"(fun gqlValue => match gqlValue with | none => .ok Json.null | some gqlInner => {inputEncoderExpr inner} gqlInner)"
+
+/-- The encoder statements for one variable. A scalar variable keeps the direct single-value
+encoding; a variable whose type contains a list encodes its value through the composed
+elementwise encoder. A required variable is always written, and an omittable variable is written
+only when present. -/
+private def encodeVariable (input : InputVariable) : List String :=
+  let key := stringLiteral input.name
+  let access := s!"gqlVariables.{fieldLabel input.name}"
+  let pushValue (value : String) : String :=
+    s!"gqlMembers := gqlMembers.push ({key}, {value})"
+  match leafScalar? input.inputType with
+  | some (scalar, nullable) =>
+    encodeScalarVariable access pushValue input.required scalar nullable
+  | none =>
+    let encode := inputEncoderExpr input.inputType
+    if input.required then
+      ["  let gqlEncoded ← " ++ encode ++ " " ++ access
+      , "  " ++ pushValue "gqlEncoded"]
+    else
+      [ "  match " ++ access ++ " with"
+      , "  | .omitted => pure ()"
+      , "  | .present gqlValue => do"
+      , "      let gqlEncoded ← " ++ encode ++ " gqlValue"
+      , "      " ++ pushValue "gqlEncoded" ]
 
 /-- The variables structure and its encoder. Every operation gets both, so a query with no
 variables still has the uniform `GqlVariables_<operation>` type and an encoder that returns the
@@ -394,6 +478,7 @@ def render (operation : TypedOperation) : String :=
     (if usesFieldPresence operation || usesVariablesPresence operation then presenceType else []) ++
     (if usesFieldPresence operation then presenceDecoder else []) ++
     (if usesArray operation then arrayDecoder else []) ++
+    (if usesArrayInput operation then arrayEncoder else []) ++
     (if usesFloatOutput operation then floatDecoder else []) ++
     (if usesFloatInput operation then floatEncoder else [])
   let enums := (usedEnums operation).flatMap enumBlock
