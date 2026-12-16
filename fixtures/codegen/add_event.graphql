@@ -1,0 +1,9 @@
+mutation AddEvent($input: EventWindow!, $title: String!) {
+  createEvent(title: $title, window: $input) {
+    id
+    title
+    startsAt
+    status
+    tags
+  }
+}

@@ -13,7 +13,8 @@ encoder in `Generated`.
 Every case prints one result and the run exits nonzero when a case does not hold. The cases read
 the tracked `fixtures/codegen/` inputs and write only into a temporary directory. Build the
 executable and compile `fixtures/codegen/Generated.lean` into a directory on `LEAN_PATH` before
-running the check; no case reaches a network, clock, or external service.
+running the check. The check itself also verifies that every tracked generated module under
+`fixtures/codegen/` compiles; no case reaches a network, clock, or external service.
 -/
 
 open Lean (Json)
@@ -24,7 +25,34 @@ private def responseFixture : String := "fixtures/codegen/response.json"
 private def schemaFixture : String := "fixtures/codegen/schema.graphql"
 private def operationFixture : String := "fixtures/codegen/get_user.graphql"
 private def generatedFixture : String := "fixtures/codegen/Generated.lean"
+private def eventOperationFixture : String := "fixtures/codegen/get_event.graphql"
+private def scalarMappingFixture : String := "fixtures/codegen/scalar-mapping.json"
+private def generatedEventFixture : String := "fixtures/codegen/GeneratedEvent.lean"
 private def codegenExecutable : String := "./codegen/.lake/build/bin/codegen"
+
+private def eventSchemaText : String := "directive @include(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT\ndirective @skip(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT\n\nscalar DateTime\n\nenum EventStatus {\n  SCHEDULED\n  LIVE\n  CONCLUDED\n}\n\ntype User {\n  id: ID!\n  name: String!\n  nickname: String\n  friends: [User]\n  bestFriend: User\n}\n\ntype Event {\n  id: ID!\n  title: String!\n  startsAt: DateTime!\n  recordedAt: DateTime\n  milestones: [DateTime!]\n  status: EventStatus!\n  previousStatus: EventStatus\n  statusHistory: [EventStatus!]\n  tags: [EventStatus!]\n}\n\ninput EventWindow {\n  startsAt: DateTime!\n  endsAt: DateTime\n}\n\ninput EventFilter {\n  status: EventStatus!\n  tags: [String!] = [\"general\"]\n  windows: [EventWindow!]!\n  statuses: [EventStatus!]\n  limit: Int! = 10\n  note: String\n  when: DateTime\n}\n\ntype Query {\n  user(id: ID!): User\n  users(first: Int = 10, status: String): [User]\n  event(id: ID!, since: DateTime, until: DateTime!): Event\n  events(status: EventStatus, requiredStatus: EventStatus!): [Event!]!\n  eventsByIds(ids: [ID!]!, tags: [String], matrix: [[Int!]], statuses: [EventStatus!], windows: [DateTime!]): [Event!]!\n  filterEvents(filter: EventFilter!, alt: EventWindow): [Event!]\n}\n\ntype Mutation {\n  createEvent(title: String!, window: EventWindow!, tags: [EventStatus!] = []): Event\n}\n"
+
+private def eventOperationText : String := "query GetEvent($id: ID!, $since: DateTime, $until: DateTime!) {\n  event(id: $id, since: $since, until: $until) {\n    id\n    startsAt\n    recordedAt\n    milestones\n  }\n}\n"
+
+private def eventMappingText : String := "[\n  {\n    \"name\": \"DateTime\",\n    \"leanType\": \"String\",\n    \"decoder\": \"asString\",\n    \"encoder\": \"fun gqlValue => .ok (Json.str gqlValue)\"\n  }\n]\n"
+
+private def tournamentOperationText : String := "query GetTournament($status: EventStatus, $requiredStatus: EventStatus!) {\n  events(status: $status, requiredStatus: $requiredStatus) {\n    id\n    status\n    previousStatus\n    statusHistory\n  }\n}\n"
+private def generatedTournamentFixture : String := "fixtures/codegen/GeneratedTournament.lean"
+private def tournamentOperationFixture : String := "fixtures/codegen/get_tournament.graphql"
+
+private def listOperationText : String := "query GetEventsByList($ids: [ID!]!, $tags: [String], $matrix: [[Int!]], $statuses: [EventStatus!], $windows: [DateTime!]) {\n  eventsByIds(ids: $ids, tags: $tags, matrix: $matrix, statuses: $statuses, windows: $windows) {\n    id\n  }\n}\n"
+private def generatedListOpsFixture : String := "fixtures/codegen/GeneratedListOps.lean"
+private def listOperationFixture : String := "fixtures/codegen/get_events_by_list.graphql"
+
+private def filteredOperationText : String := "query GetFilteredEvents($filter: EventFilter!, $alt: EventWindow) {\n  filterEvents(filter: $filter, alt: $alt) {\n    id\n    status\n  }\n}\n"
+private def generatedFilteredEventsFixture : String := "fixtures/codegen/GeneratedFilteredEvents.lean"
+private def filteredOperationFixture : String := "fixtures/codegen/create_event_filter.graphql"
+
+private def addEventOperationText : String := "mutation AddEvent($input: EventWindow!, $title: String!) {\n  createEvent(title: $title, window: $input) {\n    id\n    title\n    startsAt\n    status\n    tags\n  }\n}\n"
+private def generatedAddEventFixture : String := "fixtures/codegen/GeneratedAddEvent.lean"
+private def addEventOperationFixture : String := "fixtures/codegen/add_event.graphql"
+
+private def subscriptionOperationText : String := "subscription OnEventAdded { eventAdded { id } }\n"
 
 /-- Fail unless `condition` holds, reporting `message`. -/
 private def expect (condition : Bool) (message : String) : Except String Unit :=
@@ -68,6 +96,16 @@ private def runCodegen (schema operation operationName output : String) :
   IO.Process.output {
     cmd := codegenExecutable
     args := #[schema, operation, operationName, output]
+    cwd := some "."
+  }
+
+/-- Run the built executable with a scalar-mapping spec and the repository root as its working
+directory. -/
+private def runCodegenWithMapping (schema operation operationName output mapping : String) :
+    IO IO.Process.Output :=
+  IO.Process.output {
+    cmd := codegenExecutable
+    args := #[schema, operation, operationName, output, mapping]
     cwd := some "."
   }
 
@@ -337,6 +375,264 @@ private def checkGuardedSameKeyRefusal : IO (Except String Unit) := do
         "guarded_pal"
         "selected both unconditionally and under a variable condition with different child selections"
 
+/-- Actor: a package consumer invoking the built executable with the 5-argument form.
+Boundary: the codegen CLI over a schema declaring a custom scalar, an operation selecting and
+taking that scalar, and a scalar-mapping spec supplying its decoder and encoder.
+Outcome: the CLI exits 0, the generated output file equals the tracked
+`fixtures/codegen/GeneratedEvent.lean` byte for byte, and the embedded inputs equal the tracked
+schema, operation, and mapping fixtures byte for byte. -/
+private def checkScalarMappingGeneration : IO (Except String Unit) := do
+  IO.FS.withTempDir fun directory => do
+    let schema := directory / "schema.graphql"
+    let operation := directory / "get_event.graphql"
+    let mapping := directory / "scalar-mapping.json"
+    let output := directory / "GeneratedEvent.lean"
+    IO.FS.writeFile schema eventSchemaText
+    IO.FS.writeFile operation eventOperationText
+    IO.FS.writeFile mapping eventMappingText
+    let run ← runCodegenWithMapping schema.toString operation.toString "GetEvent"
+      output.toString mapping.toString
+    if run.exitCode != 0 then
+      return .error s!"the CLI exited {run.exitCode}, expected 0: {run.stderr}"
+    let wroteOutput ← output.pathExists
+    if !wroteOutput then
+      return .error s!"the CLI exited 0 but wrote no {output}"
+    let outputBytes ← IO.FS.readBinFile output
+    let trackedBytes ← IO.FS.readBinFile generatedEventFixture
+    let trackedSchema ← IO.FS.readBinFile schemaFixture
+    let trackedOperation ← IO.FS.readBinFile eventOperationFixture
+    let trackedMapping ← IO.FS.readBinFile scalarMappingFixture
+    pure do
+      let _ ← expect (outputBytes == trackedBytes)
+        s!"the output differs from {generatedEventFixture} ({outputBytes.size} and {trackedBytes.size} bytes)"
+      let _ ← expect (eventSchemaText.toUTF8 == trackedSchema)
+        s!"the embedded schema differs from {schemaFixture}"
+      let _ ← expect (eventOperationText.toUTF8 == trackedOperation)
+        s!"the embedded operation differs from {eventOperationFixture}"
+      expect (eventMappingText.toUTF8 == trackedMapping)
+        s!"the embedded mapping differs from {scalarMappingFixture}"
+
+/-- Actor: a package consumer invoking the built executable with the 5-argument form and an empty
+scalar-mapping spec covering no scalar.
+Boundary: the codegen CLI over a schema declaring `DateTime` and an operation using it, with a
+mapping spec that is an empty array.
+Outcome: the CLI exits nonzero, writes no output file, and prints exactly one nonempty diagnostic
+line naming the unmapped custom scalar. -/
+private def checkUnmappedScalarRefusal : IO (Except String Unit) := do
+  let mappingText := "[]"
+  IO.FS.withTempDir fun directory => do
+    let schema := directory / "schema.graphql"
+    let operation := directory / "get_event.graphql"
+    let mapping := directory / "scalar-mapping.json"
+    let output := directory / "GeneratedEvent.lean"
+    IO.FS.writeFile schema eventSchemaText
+    IO.FS.writeFile operation eventOperationText
+    IO.FS.writeFile mapping mappingText
+    let run ← runCodegenWithMapping schema.toString operation.toString "GetEvent"
+      output.toString mapping.toString
+    let wroteOutput ← output.pathExists
+    pure do
+      let _ ← expect (run.exitCode != 0)
+        "the CLI accepted the operation with an unmapped custom scalar at exit 0"
+      let _ ← expect (!wroteOutput)
+        s!"the CLI wrote {output} for an operation with an unmapped custom scalar"
+      let lines := (run.stderr.splitOn "\n").filter fun line =>
+        !line.trimAscii.toString.isEmpty
+      let _ ← expect (lines.length == 1)
+        s!"expected exactly one nonempty diagnostic line, got {lines.length}: {run.stderr}"
+      let diagnostic := (lines[0]?).getD ""
+      let _ ← expect (diagnostic.contains "error:")
+        s!"the diagnostic was not an error line: {run.stderr}"
+      let _ ← expect (diagnostic.contains "DateTime")
+        s!"the diagnostic did not name DateTime: {run.stderr}"
+      expect (diagnostic.contains "not mapped")
+        s!"the diagnostic did not report the unmapped scalar: {run.stderr}"
+
+/-- Actor: a package consumer invoking the built executable with the 5-argument form.
+Boundary: the codegen CLI over a schema declaring an enum and an operation returning and taking
+that enum, with a scalar-mapping spec.
+Outcome: the CLI exits 0, the generated output file equals the tracked
+`fixtures/codegen/GeneratedTournament.lean` byte for byte, and the embedded operation equals the
+tracked `fixtures/codegen/get_tournament.graphql` byte for byte. -/
+private def checkTournamentEnumGeneration : IO (Except String Unit) := do
+  IO.FS.withTempDir fun directory => do
+    let schema := directory / "schema.graphql"
+    let operation := directory / "get_tournament.graphql"
+    let mapping := directory / "scalar-mapping.json"
+    let output := directory / "GeneratedTournament.lean"
+    IO.FS.writeFile schema eventSchemaText
+    IO.FS.writeFile operation tournamentOperationText
+    IO.FS.writeFile mapping eventMappingText
+    let run ← runCodegenWithMapping schema.toString operation.toString "GetTournament"
+      output.toString mapping.toString
+    if run.exitCode != 0 then
+      return .error s!"the CLI exited {run.exitCode}, expected 0: {run.stderr}"
+    let wroteOutput ← output.pathExists
+    if !wroteOutput then
+      return .error s!"the CLI exited 0 but wrote no {output}"
+    let outputBytes ← IO.FS.readBinFile output
+    let trackedBytes ← IO.FS.readBinFile generatedTournamentFixture
+    let trackedOperation ← IO.FS.readBinFile tournamentOperationFixture
+    pure do
+      let _ ← expect (outputBytes == trackedBytes)
+        s!"the output differs from {generatedTournamentFixture} ({outputBytes.size} and {trackedBytes.size} bytes)"
+      expect (tournamentOperationText.toUTF8 == trackedOperation)
+        s!"the embedded operation differs from {tournamentOperationFixture}"
+
+/-- Actor: a package consumer invoking the built executable with the 5-argument form.
+Boundary: the codegen CLI over the `GetEventsByList` operation taking required and nullable
+list variables against the shared event schema.
+Outcome: the CLI exits 0, writes the output file, the output file equals the tracked
+`fixtures/codegen/GeneratedListOps.lean` byte for byte, and the embedded operation equals the
+tracked `fixtures/codegen/get_events_by_list.graphql` byte for byte. -/
+private def checkListOperationGeneration : IO (Except String Unit) := do
+  IO.FS.withTempDir fun directory => do
+    let schema := directory / "schema.graphql"
+    let operation := directory / "get_events_by_list.graphql"
+    let mapping := directory / "scalar-mapping.json"
+    let output := directory / "GeneratedListOps.lean"
+    IO.FS.writeFile schema eventSchemaText
+    IO.FS.writeFile operation listOperationText
+    IO.FS.writeFile mapping eventMappingText
+    let run ← runCodegenWithMapping schema.toString operation.toString "GetEventsByList"
+      output.toString mapping.toString
+    if run.exitCode != 0 then
+      return .error s!"the CLI exited {run.exitCode}, expected 0: {run.stderr}"
+    let wroteOutput ← output.pathExists
+    if !wroteOutput then
+      return .error s!"the CLI exited 0 but wrote no {output}"
+    let outputBytes ← IO.FS.readBinFile output
+    let trackedBytes ← IO.FS.readBinFile generatedListOpsFixture
+    let trackedOperation ← IO.FS.readBinFile listOperationFixture
+    pure do
+      let _ ← expect (outputBytes == trackedBytes)
+        s!"the output differs from {generatedListOpsFixture} ({outputBytes.size} and {trackedBytes.size} bytes)"
+      expect (listOperationText.toUTF8 == trackedOperation)
+        s!"the embedded operation differs from {listOperationFixture}"
+
+/-- Actor: a package consumer invoking the built executable with the 5-argument form.
+Boundary: the codegen CLI over the named `AddEvent` mutation against the shared event schema
+carrying the mutation root, with a scalar-mapping spec.
+Outcome: the CLI exits 0, writes the output file, the output file equals the tracked
+`fixtures/codegen/GeneratedAddEvent.lean` byte for byte, and the embedded operation equals the
+tracked `fixtures/codegen/add_event.graphql` byte for byte. -/
+private def checkAddEventGeneration : IO (Except String Unit) := do
+  IO.FS.withTempDir fun directory => do
+    let schema := directory / "schema.graphql"
+    let operation := directory / "add_event.graphql"
+    let mapping := directory / "scalar-mapping.json"
+    let output := directory / "GeneratedAddEvent.lean"
+    IO.FS.writeFile schema eventSchemaText
+    IO.FS.writeFile operation addEventOperationText
+    IO.FS.writeFile mapping eventMappingText
+    let run ← runCodegenWithMapping schema.toString operation.toString "AddEvent"
+      output.toString mapping.toString
+    if run.exitCode != 0 then
+      return .error s!"the CLI exited {run.exitCode}, expected 0: {run.stderr}"
+    let wroteOutput ← output.pathExists
+    if !wroteOutput then
+      return .error s!"the CLI exited 0 but wrote no {output}"
+    let outputBytes ← IO.FS.readBinFile output
+    let trackedBytes ← IO.FS.readBinFile generatedAddEventFixture
+    let trackedOperation ← IO.FS.readBinFile addEventOperationFixture
+    pure do
+      let _ ← expect (outputBytes == trackedBytes)
+        s!"the output differs from {generatedAddEventFixture} ({outputBytes.size} and {trackedBytes.size} bytes)"
+      expect (addEventOperationText.toUTF8 == trackedOperation)
+        s!"the embedded operation differs from {addEventOperationFixture}"
+
+/-- Actor: a package consumer invoking the built executable.
+Boundary: the codegen CLI over a schema derived from the shared event schema by declaring a
+`Subscription` root, and an embedded subscription operation, invoked with the 4-argument form.
+Outcome: the CLI exits nonzero, writes no output file, and prints the diagnostic refusing
+subscription operations. -/
+private def checkSubscriptionRefusal : IO (Except String Unit) := do
+  match derive eventSchemaText "type Mutation {"
+      "type Subscription { eventAdded: Event }\n\ntype Mutation {"
+      "the subscription schema" with
+  | .error message => pure (.error message)
+  | .ok subscriptionSchema =>
+    IO.FS.withTempDir fun directory => do
+      let schema := directory / "schema.graphql"
+      let operation := directory / "on_event_added.graphql"
+      let output := directory / "OnEventAdded.lean"
+      IO.FS.writeFile schema subscriptionSchema
+      IO.FS.writeFile operation subscriptionOperationText
+      let run ← runCodegen schema.toString operation.toString "OnEventAdded" output.toString
+      let wroteOutput ← output.pathExists
+      pure do
+        let _ ← expect (run.exitCode != 0)
+          "the CLI accepted a subscription operation with exit 0"
+        let _ ← expect (!wroteOutput)
+          s!"the CLI wrote {output} for a subscription operation"
+        expect (run.stderr.contains "subscription operations are not supported")
+          s!"the diagnostic was not the subscription refusal: {run.stderr}"
+
+/-- Actor: a package consumer invoking the built executable with the 5-argument form.
+Boundary: the codegen CLI over the `GetFilteredEvents` operation taking required and nullable
+input-object variables against the shared event schema.
+Outcome: the CLI exits 0, writes the output file, the output file equals the tracked
+`fixtures/codegen/GeneratedFilteredEvents.lean` byte for byte, and the embedded operation equals
+the tracked `fixtures/codegen/create_event_filter.graphql` byte for byte. -/
+private def checkFilteredEventsGeneration : IO (Except String Unit) := do
+  IO.FS.withTempDir fun directory => do
+    let schema := directory / "schema.graphql"
+    let operation := directory / "create_event_filter.graphql"
+    let mapping := directory / "scalar-mapping.json"
+    let output := directory / "GeneratedFilteredEvents.lean"
+    IO.FS.writeFile schema eventSchemaText
+    IO.FS.writeFile operation filteredOperationText
+    IO.FS.writeFile mapping eventMappingText
+    let run ← runCodegenWithMapping schema.toString operation.toString "GetFilteredEvents"
+      output.toString mapping.toString
+    if run.exitCode != 0 then
+      return .error s!"the CLI exited {run.exitCode}, expected 0: {run.stderr}"
+    let wroteOutput ← output.pathExists
+    if !wroteOutput then
+      return .error s!"the CLI exited 0 but wrote no {output}"
+    let outputBytes ← IO.FS.readBinFile output
+    let trackedBytes ← IO.FS.readBinFile generatedFilteredEventsFixture
+    let trackedOperation ← IO.FS.readBinFile filteredOperationFixture
+    pure do
+      let _ ← expect (outputBytes == trackedBytes)
+        s!"the output differs from {generatedFilteredEventsFixture} ({outputBytes.size} and {trackedBytes.size} bytes)"
+      expect (filteredOperationText.toUTF8 == trackedOperation)
+        s!"the embedded operation differs from {filteredOperationFixture}"
+
+/-- Actor: a maintainer running the codegen check from the repository root.
+Boundary: the check run itself, which enumerates every tracked generated module under
+`fixtures/codegen/` and compiles each one with the Lean compiler through `IO.Process.output`.
+Outcome: the enumeration includes every tracked generated module without pinning the set closed,
+and each enumerated module's compiler invocation exits 0 and writes its requested olean in the
+scenario's temporary directory. -/
+private def checkFixtureModules : IO (Except String Unit) := do
+  let fixtureDirectory : System.FilePath := "fixtures/codegen"
+  let entries ← System.FilePath.readDir fixtureDirectory
+  let modules := (entries.map fun entry => entry.fileName).filter fun name =>
+    name.startsWith "Generated" && name.endsWith ".lean"
+  let sortedModules := modules.qsort fun a b => a < b
+  let tracked :=
+    ["Generated.lean", "GeneratedAddEvent.lean", "GeneratedEvent.lean",
+      "GeneratedFilteredEvents.lean", "GeneratedListOps.lean", "GeneratedTournament.lean"]
+  let missing := tracked.filter fun name => !sortedModules.contains name
+  if !missing.isEmpty then
+    return .error s!"the generated-module enumeration missed {repr missing}; it found {repr sortedModules}"
+  IO.FS.withTempDir fun directory => do
+    for name in sortedModules do
+      let source := fixtureDirectory / name
+      let olean := directory / s!"{name}.olean"
+      let run ← IO.Process.output {
+        cmd := "lean"
+        args := #["-o", olean.toString, source.toString]
+        cwd := some "."
+      }
+      if run.exitCode != 0 then
+        return .error s!"{name} did not compile (exit {run.exitCode}): {run.stderr}"
+      let oleanExists ← olean.pathExists
+      if !oleanExists then
+        return .error s!"{name} compiled with exit 0 but produced no {olean}"
+    pure (.ok ())
+
 def main : IO Unit := do
   let checks : List (String × IO (Except String Unit)) := [
     ("CG1 an undefined variable is rejected before generation", checkUndefinedVariable),
@@ -347,7 +643,22 @@ def main : IO Unit := do
     ("CG6 regeneration is deterministic and matches the checked-in module", checkRegeneration),
     ("CG7a an inline fragment is refused through the public CLI", checkInlineFragmentRefusal),
     ("CG7b a guarded same-key child selection is refused through the public CLI",
-      checkGuardedSameKeyRefusal)
+      checkGuardedSameKeyRefusal),
+    ("VT1 a mapped custom scalar generates through the public CLI",
+      checkScalarMappingGeneration),
+    ("VT2 an unmapped custom scalar is refused through the public CLI",
+      checkUnmappedScalarRefusal),
+    ("VT4 the enum operation generates through the public CLI",
+      checkTournamentEnumGeneration),
+    ("VT7 the list operation generates through the public CLI",
+      checkListOperationGeneration),
+    ("VT11 the input-object operation generates through the public CLI",
+      checkFilteredEventsGeneration),
+    ("VT17 the mutation operation generates through the public CLI",
+      checkAddEventGeneration),
+    ("VT21 a subscription is refused through the public CLI with its own diagnostic",
+      checkSubscriptionRefusal),
+    ("VT22 every tracked generated module compiles", checkFixtureModules)
   ]
   let mut failures := 0
   for (scenario, check) in checks do
