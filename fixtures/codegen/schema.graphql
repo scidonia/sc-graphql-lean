@@ -27,10 +27,26 @@ type Event {
   statusHistory: [EventStatus!]
 }
 
+input EventWindow {
+  startsAt: DateTime!
+  endsAt: DateTime
+}
+
+input EventFilter {
+  status: EventStatus!
+  tags: [String!] = ["general"]
+  windows: [EventWindow!]!
+  statuses: [EventStatus!]
+  limit: Int! = 10
+  note: String
+  when: DateTime
+}
+
 type Query {
   user(id: ID!): User
   users(first: Int = 10, status: String): [User]
   event(id: ID!, since: DateTime, until: DateTime!): Event
   events(status: EventStatus, requiredStatus: EventStatus!): [Event!]!
   eventsByIds(ids: [ID!]!, tags: [String], matrix: [[Int!]], statuses: [EventStatus!], windows: [DateTime!]): [Event!]!
+  filterEvents(filter: EventFilter!, alt: EventWindow): [Event!]
 }

@@ -6,9 +6,10 @@ import Codegen.Model
 The renderer turns a `Codegen.TypedOperation` into one Lean source file.
 
 The output order is fixed: the module header, then only the helpers the operation needs, then
-one inductive, open decoder, and closed encoder per used enum, then each object structure with
-its decoder in dependency order, then the variables structure and its encoder, then the response
-entry point. Every declaration is scoped to a namespace named after
+one inductive, open decoder, and closed encoder per used enum, then each input object structure
+with its presence-aware encoder in dependency order, then each object structure with its decoder
+in dependency order, then the variables structure and its encoder, then the response entry
+point. Every declaration is scoped to a namespace named after
 the operation, and every response key and variable name is emitted as a structure field through
 `fieldLabel`, which puts the `gql_` category prefix in front of the unchanged GraphQL spelling
 and so cannot collide with a Lean keyword or another generated name. A response key inside the
@@ -63,12 +64,14 @@ def typeExpr : OutputShape → String
 inside a larger type expression. -/
 private def inputTypeAtom : InputType → String
   | .scalar scalar => scalar.leanType
+  | .inputObject typeName => s!"GqlInput_{typeName}"
   | .list element => s!"(Array {inputTypeAtom element})"
   | .nullable inner => s!"(Option {inputTypeAtom inner})"
 
 /-- The Lean type expression of an input type, without redundant outer parentheses. -/
 private def inputTypeExpr : InputType → String
   | .scalar scalar => scalar.leanType
+  | .inputObject typeName => s!"GqlInput_{typeName}"
   | .list element => s!"Array {inputTypeAtom element}"
   | .nullable inner => s!"Option {inputTypeAtom inner}"
 
@@ -141,26 +144,39 @@ private def usesFloatOutput (operation : TypedOperation) : Bool :=
   operation.objects.any fun object =>
     object.fields.any fun field => shapeUsesFloat field.shape
 
-/-- Whether an input type contains a list. -/
+/-- Whether an input type contains a list. A list inside a referenced input object's fields is
+counted separately over the operation's input object definitions. -/
 private def inputTypeUsesList : InputType → Bool
   | .scalar _ => false
+  | .inputObject _ => false
   | .list _ => true
   | .nullable inner => inputTypeUsesList inner
 
-/-- Whether an input type contains a `Float` leaf. -/
+/-- Whether an input type contains a `Float` leaf. A `Float` inside a referenced input object's
+fields is counted separately over the operation's input object definitions. -/
 private def inputTypeUsesFloat : InputType → Bool
   | .scalar (.builtin .float) => true
   | .scalar _ => false
+  | .inputObject _ => false
   | .list element => inputTypeUsesFloat element
   | .nullable inner => inputTypeUsesFloat inner
 
-/-- Whether any variable needs `GqlEncodeArray`. -/
+/-- Whether any variable or input-object field needs `GqlEncodeArray`. -/
 private def usesArrayInput (operation : TypedOperation) : Bool :=
-  operation.variables.any fun input => inputTypeUsesList input.inputType
+  operation.variables.any (fun input => inputTypeUsesList input.inputType) ||
+  operation.inputObjects.any fun inputObject =>
+    inputObject.fields.any fun field => inputTypeUsesList field.inputType
 
-/-- Whether any variable needs `GqlEncodeFloat`. -/
+/-- Whether any variable or input-object field needs `GqlEncodeFloat`. -/
 private def usesFloatInput (operation : TypedOperation) : Bool :=
-  operation.variables.any fun input => inputTypeUsesFloat input.inputType
+  operation.variables.any (fun input => inputTypeUsesFloat input.inputType) ||
+  operation.inputObjects.any fun inputObject =>
+    inputObject.fields.any fun field => inputTypeUsesFloat field.inputType
+
+/-- Whether an input object has a non-required field, which needs the presence type. -/
+private def usesInputObjectPresence (operation : TypedOperation) : Bool :=
+  operation.inputObjects.any fun inputObject =>
+    inputObject.fields.any fun field => !field.required
 
 /-! ## Blocks -/
 
@@ -312,10 +328,12 @@ private def shapeEnums : OutputShape → List EnumType
   | .nullable inner => shapeEnums inner
   | _ => []
 
-/-- The enum types an input type mentions, in type order. -/
+/-- The enum types an input type mentions directly, in type order. Enums inside a referenced
+input object's fields are collected separately over the operation's input object definitions. -/
 private def inputTypeEnums : InputType → List EnumType
   | .scalar (.enum definition) => [definition]
   | .scalar _ => []
+  | .inputObject _ => []
   | .list element => inputTypeEnums element
   | .nullable inner => inputTypeEnums inner
 
@@ -323,19 +341,24 @@ private def inputTypeEnums : InputType → List EnumType
 private def variableEnums (input : InputVariable) : List EnumType :=
   inputTypeEnums input.inputType
 
+/-- The enum types an input-object field mentions, in field order. -/
+private def inputObjectEnums (inputObject : InputObject) : List EnumType :=
+  inputObject.fields.toList.flatMap fun field => inputTypeEnums field.inputType
+
 /-- Deduplicate enums by name, keeping first-seen order. -/
 private def uniqueEnums (candidates : List EnumType) : List EnumType :=
   candidates.foldl (fun accumulated enum =>
     if accumulated.any (fun existing => existing.name == enum.name) then accumulated
     else accumulated ++ [enum]) []
 
-/-- Every enum the operation uses, in deterministic first-seen order over the output shapes and
-then the variables. -/
+/-- Every enum the operation uses, in deterministic first-seen order over the output shapes, the
+variables, and then the input-object fields. -/
 private def usedEnums (operation : TypedOperation) : List EnumType :=
   let outputEnums := operation.objects.toList.flatMap fun object =>
     object.fields.toList.flatMap fun field => shapeEnums field.shape
   let inputEnums := operation.variables.toList.flatMap variableEnums
-  uniqueEnums (outputEnums ++ inputEnums)
+  let inputObjectEnumsList := operation.inputObjects.toList.flatMap inputObjectEnums
+  uniqueEnums (outputEnums ++ inputEnums ++ inputObjectEnumsList)
 
 /-- A scalar value encoded as JSON. -/
 private def encodeValue (scalar : ScalarKind) (value : String) : String :=
@@ -418,9 +441,51 @@ private def inputEncoderExpr : InputType → String
   | .scalar (.builtin .float) => "GqlEncodeFloat"
   | .scalar (.custom mapping) => s!"({mapping.encoder})"
   | .scalar (.enum definition) => s!"GqlEncodeEnum_{definition.name}"
+  | .inputObject typeName => s!"GqlEncodeInput_{typeName}"
   | .list element => s!"(GqlEncodeArray {inputEncoderExpr element})"
   | .nullable inner =>
     s!"(fun gqlValue => match gqlValue with | none => .ok Json.null | some gqlInner => {inputEncoderExpr inner} gqlInner)"
+
+/-- The Lean type of one input-object field: a required field is its declared type, and a
+non-required field is a presence value wrapping its declared type, so omitted and explicitly
+null stay distinct while an omitted field leaves the member absent. -/
+private def inputFieldType (field : InputObjectField) : String :=
+  if field.required then inputTypeExpr field.inputType
+  else s!"GqlPresence {inputTypeAtom field.inputType}"
+
+/-- The encoder statements for one input-object field. A required field is always written; a
+non-required field is written only when present, and a present null is encoded as JSON null by
+the composed input encoder. A non-required field's omission writes no member, so the server
+applies its declared default. -/
+private def encodeInputField (field : InputObjectField) : List String :=
+  let key := stringLiteral field.name
+  let access := s!"gqlInput.{fieldLabel field.name}"
+  let encode := inputEncoderExpr field.inputType
+  if field.required then
+    [ "  let gqlEncoded ← " ++ encode ++ " " ++ access
+    , "  gqlMembers := gqlMembers.push (" ++ key ++ ", gqlEncoded)" ]
+  else
+    [ "  match " ++ access ++ " with"
+    , "  | .omitted => pure ()"
+    , "  | .present gqlValue => do"
+    , "      let gqlEncoded ← " ++ encode ++ " gqlValue"
+    , "      gqlMembers := gqlMembers.push (" ++ key ++ ", gqlEncoded)" ]
+
+/-- One input object's structure and encoder. -/
+private def inputObjectBlock (inputObject : InputObject) : List String :=
+  let typeName := s!"GqlInput_{inputObject.typeName}"
+  let encoderName := s!"GqlEncodeInput_{inputObject.typeName}"
+  let fields := inputObject.fields.toList
+  let structureLines :=
+    [s!"structure {typeName} where"] ++
+    fields.map (fun field => s!"  {fieldLabel field.name} : {inputFieldType field}") ++
+    ["deriving Repr, BEq", ""]
+  let encoder :=
+    [s!"def {encoderName} (gqlInput : {typeName}) : Except String Json := do"
+    , "  let mut gqlMembers : Array (String × Json) := #[]"] ++
+    fields.flatMap encodeInputField ++
+    ["  return Json.mkObj gqlMembers.toList", ""]
+  structureLines ++ encoder
 
 /-- The encoder statements for one variable. A scalar variable keeps the direct single-value
 encoding; a variable whose type contains a list encodes its value through the composed
@@ -475,16 +540,18 @@ private def entryPoint (operation : TypedOperation) : List String :=
 /-- Render the whole generated module. -/
 def render (operation : TypedOperation) : String :=
   let helpers :=
-    (if usesFieldPresence operation || usesVariablesPresence operation then presenceType else []) ++
+    (if usesFieldPresence operation || usesVariablesPresence operation ||
+        usesInputObjectPresence operation then presenceType else []) ++
     (if usesFieldPresence operation then presenceDecoder else []) ++
     (if usesArray operation then arrayDecoder else []) ++
     (if usesArrayInput operation then arrayEncoder else []) ++
     (if usesFloatOutput operation then floatDecoder else []) ++
     (if usesFloatInput operation then floatEncoder else [])
   let enums := (usedEnums operation).flatMap enumBlock
+  let inputObjects := operation.inputObjects.toList.flatMap inputObjectBlock
   let objects := operation.objects.toList.flatMap objectBlock
   let lines :=
-    header operation ++ helpers ++ enums ++ objects ++ variablesBlock operation ++
+    header operation ++ helpers ++ enums ++ inputObjects ++ objects ++ variablesBlock operation ++
       entryPoint operation
   String.intercalate "\n" lines ++ "\n"
 

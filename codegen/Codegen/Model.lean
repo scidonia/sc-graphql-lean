@@ -15,22 +15,28 @@ The model keeps the facts the generated code needs:
   declared value list, the id of a nested object shape, a list element, or nullability, so the
   renderer can emit `Option`/`Array` types and decoders without looking at the schema again;
 * a variable records its name, its declared type as a tree over list and nullable wrappers with
-  a leaf that is a built-in scalar, a mapped custom scalar, or an enum carrying its declared
-  value list, and whether it is required (a non-null type with no default), so a required
-  variable, an omittable non-null variable, and an omittable nullable variable stay three
-  different states.
+  a leaf that is a built-in scalar, a mapped custom scalar, an enum carrying its declared value
+  list, or an input object named by its type, and whether it is required (a non-null type with
+  no default), so a required variable, an omittable non-null variable, and an omittable
+  nullable variable stay three different states;
+* an input object records its type name and its fields in declared order, each field carrying
+  its input type, whether it is required (a non-null type with no default), and whether the
+  schema declares a default value, so the encoder writes a required field always, omits an
+  omitted non-required field so the server applies its declared default, and keeps a present
+  null distinct from an absent member.
 
 The supported first-slice boundary is one named query, concrete object selections, the built-in
 scalars `String`, `ID`, `Boolean`, `Int`, and `Float`, custom scalars the caller maps to a Lean
 type, decoder, and encoder, enums in output and variables carrying their declared values,
 nested nullable and list output, response aliases, compatible same-type named-fragment merges,
-list and nested variable types over those scalar leaves, and one variable-controlled `@include`
-or `@skip` on a field. Everything outside that boundary is refused with a diagnostic rather
-than modelled approximately: multiple or anonymous operations, mutations and subscriptions,
-inline fragments, fragments on another type, abstract interface and union selections,
-input-object types, unmapped custom scalars, directives other than a field-level
-variable-controlled `@include`/`@skip`, and a field selected both unconditionally and under a
-variable condition with different child selections.
+list and nested variable types over those scalar leaves, input objects as variables and nested
+inside input objects, and one variable-controlled `@include` or `@skip` on a field. Everything
+outside that boundary is refused with a diagnostic rather than modelled approximately:
+multiple or anonymous operations, mutations and subscriptions, inline fragments, fragments on
+another type, abstract interface and union selections, recursive input objects, unmapped custom
+scalars, directives other than a field-level variable-controlled `@include`/`@skip`, and a
+field selected both unconditionally and under a variable condition with different child
+selections.
 
 Every generated field and variable projection carries a `gql_` category prefix in front of its
 unchanged GraphQL spelling, so the generated name is injective and cannot coincide with a Lean
@@ -40,6 +46,9 @@ namespace named after the operation.
 Object shape ids are assigned in preorder from the operation's root selection set, and the
 object list is kept in dependency order (a nested object's definition precedes the definition
 that names it), so the renderer emits structures in an order Lean accepts without `mutual`.
+Input object definitions are kept in dependency order the same way (a nested input object's
+definition precedes the definition that names it) and deduplicated by type name, holding only
+the input objects the variables reference.
 
 Traversal and merge are functions of the source order of the operation and its reachable
 fragments; no hash map, clock, or absolute path takes part, so the same inputs always produce
@@ -111,7 +120,7 @@ deriving Repr, BEq
 def EnumType.leanType (enum : EnumType) : String :=
   "GqlEnum_" ++ enum.name
 
-/-- The variable type of an operation: a built-in scalar kind, a mapped custom scalar carrying
+/-- The scalar leaf of an input type: a built-in scalar kind, a mapped custom scalar carrying
 its mapping, or an enum carrying its declared values. -/
 inductive VariableScalar where
   /-- A built-in scalar. -/
@@ -128,16 +137,39 @@ def VariableScalar.leanType : VariableScalar → String
   | .custom mapping => mapping.leanType
   | .enum definition => definition.leanType
 
-/-- The declared type of an operation variable: a scalar leaf wrapped by list and nullable
-wrappers, where a nullable position is marked by a `.nullable` wrapper and a non-null position
-carries none. -/
+/-- The declared type of an operation variable or input-object field: a scalar leaf or an input
+object leaf wrapped by list and nullable wrappers, where a nullable position is marked by a
+`.nullable` wrapper and a non-null position carries none. -/
 inductive InputType where
   /-- A built-in scalar, a mapped custom scalar, or an enum leaf. -/
   | scalar (scalar : VariableScalar)
+  /-- An input object leaf, naming the input object the operation's input-object list carries. -/
+  | inputObject (typeName : String)
   /-- A list whose elements have their own input type. -/
   | list (element : InputType)
   /-- A nullable value. -/
   | nullable (inner : InputType)
+deriving Repr, BEq
+
+/-- One input-object field: its GraphQL name, its declared input type, whether it must be
+supplied (a non-null type with no default), and whether the schema declares a default value. -/
+structure InputObjectField where
+  /-- The field name, without a leading `$`. -/
+  name : String
+  /-- The field's declared input type, with nullable wrappers and an `.inputObject` leaf. -/
+  inputType : InputType
+  /-- Whether a value must be supplied: a non-null type with no default. -/
+  required : Bool
+  /-- Whether the schema declares a default value for the field. -/
+  hasDefault : Bool
+deriving Repr, BEq
+
+/-- One input object type: its GraphQL name and its fields in declared order. -/
+structure InputObject where
+  /-- The GraphQL input object type name, rendered as the suffix of `GqlInput_<name>`. -/
+  typeName : String
+  /-- The input object's fields in declared order. -/
+  fields : Array InputObjectField
 deriving Repr, BEq
 
 /-! ## Model -/
@@ -181,14 +213,15 @@ deriving Repr, BEq
 structure InputVariable where
   /-- The variable name, without the leading `$`. -/
   name : String
-  /-- The variable's declared type: a scalar leaf wrapped by list and nullable wrappers. -/
+  /-- The variable's declared type: a scalar or input-object leaf wrapped by list and nullable
+  wrappers. -/
   inputType : InputType
   /-- Whether a value must be supplied: a non-null type with no default. -/
   required : Bool
 deriving Repr, BEq
 
 /-- A supported operation: its name, its root object id, its object shapes in dependency order,
-and its variables in declaration order. -/
+its input object definitions in dependency order, and its variables in declaration order. -/
 structure TypedOperation where
   /-- The operation name. -/
   name : String
@@ -198,6 +231,9 @@ structure TypedOperation where
   objects : Array OutputObject
   /-- The variables in declaration order. -/
   variables : Array InputVariable
+  /-- The input object definitions the variables reference, each nested definition before the
+  one that names it. -/
+  inputObjects : Array InputObject := #[]
 deriving Repr, BEq
 
 /-! ## Merge state -/
@@ -463,63 +499,118 @@ private def queryRoot (schema : Schema) : Except String String :=
     | some roots => .ok roots.query
     | none => .error "the schema declares no query root"
 
-/-- The scalar a variable's named type denotes: a built-in scalar, a mapped custom scalar, or a
-diagnostic when the type is outside the supported boundary or a custom scalar has no mapping. -/
-private def requireScalar (schema : Schema) (mappings : List ScalarMapping) (name : String) :
-    Except String VariableScalar :=
-  match ScalarKind.ofTypeName? name with
-  | some scalar => .ok (.builtin scalar)
-  | none =>
-    match schema.findType name with
-    | some (.scalar _) =>
-      match findMapping mappings name with
-      | some mapping => .ok (.custom mapping)
-      | none => .error s!"custom scalar type {name} is not mapped; supply a mapping for it"
-    | some (.enum definition) => .ok (.enum (enumType definition))
-    | _ =>
-      .error s!"variable type {name} is not a supported variable type; input objects are not supported"
+/-- The state threaded through input-type construction: the input object definitions built so
+far in dependency order, and the type names currently open for recursive-reference refusal. -/
+private structure InputState where
+  inputObjects : Array InputObject := #[]
+  visiting : List String := []
 
 mutual
 
-/-- The input type a declared variable type reference denotes. Nullability is carried by a
-`.nullable` wrapper at each nullable position; a non-null wrapper removes it. -/
-private partial def buildInputType (schema : Schema) (mappings : List ScalarMapping)
-    (typeRef : TypeRef) : Except String InputType :=
+/-- Build one input object definition: refuse a recursive reference, build its fields (so every
+nested input object definition is appended first), then append this definition. -/
+private partial def buildInputObject (context : Context) (state : InputState)
+    (definition : InputObjectTypeDefinition) : Except String InputState := do
+  if state.inputObjects.any (fun existing => existing.typeName == definition.name) then
+    return state
+  ensure (!state.visiting.contains definition.name)
+    s!"input object type {definition.name} is recursive; recursive input objects are not supported"
+  let (stateAfter, fields) ← buildInputObjectFields context
+    { state with visiting := definition.name :: state.visiting }
+    definition.inputFields #[]
+  .ok { stateAfter with
+    inputObjects := stateAfter.inputObjects.push { typeName := definition.name, fields }
+    visiting := state.visiting }
+
+/-- Build the fields of one input object in declared order, thread-building every nested input
+object definition they reference. -/
+private partial def buildInputObjectFields (context : Context) (state : InputState)
+    (fields : List InputValueDefinition) (accumulated : Array InputObjectField) :
+    Except String (InputState × Array InputObjectField) :=
+  match fields with
+  | [] => .ok (state, accumulated)
+  | field :: rest => do
+    let (state, inputType) ← buildInputType context state field.typeRef
+    let required := match field.typeRef with
+      | .nonNull _ => field.defaultValue.isNone
+      | _ => false
+    let fieldModel : InputObjectField := {
+      name := field.name
+      inputType := inputType
+      required := required
+      hasDefault := field.defaultValue.isSome
+    }
+    buildInputObjectFields context state rest (accumulated.push fieldModel)
+
+/-- The input type a declared type reference denotes. Nullability is carried by a `.nullable`
+wrapper at each nullable position; a non-null wrapper removes it. -/
+private partial def buildInputType (context : Context) (state : InputState)
+    (typeRef : TypeRef) : Except String (InputState × InputType) :=
   match typeRef with
   | .named typeName => do
-    let scalar ← requireScalar schema mappings typeName
-    .ok (.nullable (.scalar scalar))
+    let (state, leaf) ← buildNamedInput context state typeName
+    .ok (state, .nullable leaf)
   | .list element => do
-    let elementType ← buildInputType schema mappings element
-    .ok (.nullable (.list elementType))
-  | .nonNull inner => buildInputTypeNonNull schema mappings inner
+    let (state, elementType) ← buildInputType context state element
+    .ok (state, .nullable (.list elementType))
+  | .nonNull inner => buildInputTypeNonNull context state inner
 
 /-- The input type of a non-null type reference: the inner type without a nullable wrapper at
 this position. -/
-private partial def buildInputTypeNonNull (schema : Schema) (mappings : List ScalarMapping)
-    (inner : TypeRef) : Except String InputType :=
+private partial def buildInputTypeNonNull (context : Context) (state : InputState)
+    (inner : TypeRef) : Except String (InputState × InputType) :=
   match inner with
-  | .named typeName => do
-    let scalar ← requireScalar schema mappings typeName
-    .ok (.scalar scalar)
+  | .named typeName => buildNamedInput context state typeName
   | .list element => do
-    let elementType ← buildInputType schema mappings element
-    .ok (.list elementType)
+    let (state, elementType) ← buildInputType context state element
+    .ok (state, .list elementType)
   | .nonNull _ => .error "a non-null type cannot wrap a non-null type"
+
+/-- The leaf a named input type denotes: a built-in scalar, a mapped custom scalar, an enum, or
+an input object leaf whose definition is built into the state when first needed. A diagnostic
+reports a custom scalar with no mapping or a type outside the supported boundary. -/
+private partial def buildNamedInput (context : Context) (state : InputState) (name : String) :
+    Except String (InputState × InputType) :=
+  match ScalarKind.ofTypeName? name with
+  | some scalar => .ok (state, .scalar (.builtin scalar))
+  | none =>
+    match context.schema.findType name with
+    | some (.scalar _) =>
+      match findMapping context.scalarMappings name with
+      | some mapping => .ok (state, .scalar (.custom mapping))
+      | none => .error s!"custom scalar type {name} is not mapped; supply a mapping for it"
+    | some (.enum definition) => .ok (state, .scalar (.enum (enumType definition)))
+    | some (.inputObject definition) => do
+      let state ← buildInputObject context state definition
+      .ok (state, .inputObject definition.name)
+    | some _ =>
+      .error s!"type {name} is not a supported input type; only scalars, enums, and input objects are"
+    | none => .error s!"type {name} is not declared by the schema"
 
 end
 
 /-- One variable's model, or a diagnostic when its declared type or directives are outside the
 supported boundary. -/
-private def buildVariable (schema : Schema) (mappings : List ScalarMapping)
-    (definition : VariableDefinition) : Except String InputVariable := do
+private def buildVariable (context : Context) (state : InputState)
+    (definition : VariableDefinition) : Except String (InputState × InputVariable) := do
   ensure definition.directives.isEmpty
     s!"variable ${definition.name} carries a directive; directives on variable definitions are not supported"
-  let inputType ← buildInputType schema mappings definition.typeRef
+  let (state, inputType) ← buildInputType context state definition.typeRef
   let required := match definition.typeRef with
     | .nonNull _ => definition.defaultValue.isNone
     | _ => false
-  .ok { name := definition.name, inputType, required }
+  .ok (state, { name := definition.name, inputType, required })
+
+/-- Build every variable in declaration order, thread-building the input objects they
+reference. -/
+private partial def buildVariables (context : Context) (state : InputState)
+    (definitions : List VariableDefinition) (accumulated : List InputVariable) :
+    Except String (InputState × List InputVariable) :=
+  match definitions with
+  | [] => .ok (state, accumulated.reverse)
+  | definition :: rest => do
+    let (state, input) ← buildVariable context state definition
+    buildVariables context state rest (input :: accumulated)
 
 /-- Build the model of the named operation in a parsed document. -/
 def buildOperation (schema : Schema) (document : Document) (name : String)
@@ -548,13 +639,18 @@ def buildOperation (schema : Schema) (document : Document) (name : String)
   let fragmentNames := fragments.map (fun fragment => fragment.name)
   ensure (fragmentNames.eraseDups.length == fragmentNames.length)
     "the document declares a fragment name more than once"
-  let variables ← operation.variableDefinitions.mapM (buildVariable schema scalarMappings)
+  let context : Context := { schema, fragments, scalarMappings }
+  let (inputState, variables) ←
+    buildVariables context {} operation.variableDefinitions []
   let variableNames := variables.map (fun input => input.name)
   ensure (variableNames.eraseDups.length == variableNames.length)
     "the operation declares a variable name more than once"
   let rootName ← queryRoot schema
-  let context : Context := { schema, fragments, scalarMappings }
   let (state, root) ← buildObject context {} rootName operation.selectionSet
-  .ok { name := operationName, root, objects := state.objects, variables := variables.toArray }
+  .ok { name := operationName
+        root := root
+        objects := state.objects
+        variables := variables.toArray
+        inputObjects := inputState.inputObjects }
 
 end Codegen
