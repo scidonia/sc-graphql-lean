@@ -29,20 +29,24 @@ those rows and binds its assertions to the parsed request, never to text it mere
 passing, and it decodes the delivered events with the pure protocol core.
 
 Each case prints one result and the run exits nonzero when any case does not hold. The clock is
-read only for the local monotonic watchdog and by the transport's own exchange bounds; it is
-never protocol input, and no assertion depends on elapsed time. Those bounds are hang guards: a
-correct exchange finishes well inside them. The carrier connects with a 5000 ms connect timeout,
-and each pool exchange receives fresh controls with a 10000 ms absolute deadline and per-read
-bound (2000 ms for the request-count case), so a stalled exchange returns its typed failure rather
-than holding the case. The peer-row watchdog covers the compiled peer's port row and every later
-reported row of the case for 60000 ms, while compilation has its own 60000 ms bound. When the
-watchdog expires it stops and reaps whatever that case has started and gives the case a bounded
-window to settle; a stop, reap, or temporary removal it cannot confirm is reported, and the run
-stops there instead of starting another case, so a miss cannot leave a process behind or race a
-later case. No public network, DNS, or external service is involved.
+read for the local monotonic watchdog, by the transport's own exchange bounds, and — for SSE5 —
+by the loopback peer's monotonic clock to timestamp the close observation. No assertion other
+than SSE5's promptness bound depends on elapsed time: SSE5's peer prints
+`CLOSED <conn> <elapsed-ms>`, and the case asserts that parsed elapsed is under 2500 ms, strictly
+under half the 5000 ms exchange deadline this case configures, so a drain-to-deadline close fails
+the assertion instead of passing by a hair. The bounds are hang guards: a correct exchange
+finishes well inside them. The carrier connects with a 5000 ms connect timeout, and each pool
+exchange receives fresh controls with a 10000 ms absolute deadline and per-read bound (5000 ms
+for the prompt-close case, 2000 ms for the request-count case), so a stalled exchange returns its
+typed failure rather than holding the case. The peer-row watchdog covers the compiled peer's port
+row and every later reported row of the case for 60000 ms, while compilation has its own 60000 ms
+bound. When the watchdog expires it stops and reaps whatever that case has started and gives the
+case a bounded window to settle; a stop, reap, or temporary removal it cannot confirm is
+reported, and the run stops there instead of starting another case, so a miss cannot leave a
+process behind or race a later case. No public network, DNS, or external service is involved.
 
 Run one case with its name, or every case with no argument:
-  transport-sse-check [SSE1|SSE2|SSE3|SSE4|SSE6|SSE7|SSE8]
+  transport-sse-check [SSE1|SSE2|SSE3|SSE4|SSE5|SSE6|SSE7|SSE8]
 -/
 
 open Lean (Json)
@@ -788,6 +792,54 @@ private def caseSse4 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : 
     pullEnd resumed "the pull after the resumed exchange's completion"
     resumed.close
 
+/-- SSE5: an explicit caller close of an OPEN close-delimited stream is observed promptly by the
+loopback peer. The peer writes the event-stream head and one `next` event carrying an event ID,
+then blocks reading until the client's close arrives, measuring the monotonic milliseconds
+between its finished event write and the observed close (EOF or connection reset). The case pulls
+that event, closes the still-open handle, and asserts the peer's parsed elapsed is under 2500 ms
+— strictly under half the 5000 ms exchange deadline configured for this case — so a
+drain-to-deadline close fails the assertion rather than passing by a hair. The 2500 ms bound is
+an assertion input measured by the peer's monotonic clock; no watchdog timeout substitutes for
+it. -/
+private def caseSse5 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Unit :=
+  withPeer "SSE5" "sse5" fun peer => do
+    let pool ← openPool lp e 5000
+    let request ← graphqlRequest subscriptionDocument (some "WatchHero")
+    let handle ←
+      match ← TransportSse.openSubscription pool (endpoint peer) request with
+      | .error error =>
+          throw (IO.userError s!"the adapter opens the subscription stream: {error}")
+      | .ok handle => pure handle
+    assertMappedRequest peer request
+    let expectedData ← parseJsonIO "the peer's open-stream event"
+      "{\"event\":\"open\"}"
+    match ← pullEvent handle "the open-stream event pull" with
+    | .next response =>
+        expectData "the open stream delivers the peer's next event"
+          (GraphQL.Response.Data.value expectedData) response.data
+    | other =>
+        throw (IO.userError
+          s!"the open-stream pull is {describeEvent other}, not next")
+    -- The stream is still open: the peer holds it close-delimited with no terminal event.
+    handle.close
+    let closedRow ← peer.nextLine
+    let (closedConn, elapsedMs) ←
+      match closedRow.splitOn " " with
+      | ["CLOSED", connText, elapsedText] =>
+          match connText.toNat?, elapsedText.toNat? with
+          | some conn, some elapsed => pure (conn, elapsed)
+          | _, _ =>
+              throw (IO.userError
+                s!"the peer's close row is not a CLOSED row: {reprStr closedRow}")
+      | _ =>
+          throw (IO.userError
+            s!"the peer reported {reprStr closedRow} instead of a CLOSED row")
+    expectEq "the peer observes the close on the same connection" 1 closedConn
+    unless elapsedMs < 2500 do
+      throw (IO.userError
+        s!"the peer observed the close after {elapsedMs} ms; expected less than 2500 ms \
+          (half the 5000 ms exchange deadline)")
+
 /-- SSE6: a non-200 response is refused with its status before any event is pulled. -/
 private def caseSse6 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Unit :=
   withPeer "SSE6" "sse6" fun peer => do
@@ -871,7 +923,7 @@ private def caseSse8 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : 
 /-! ## Entry point -/
 
 private def caseNames : List String :=
-  ["SSE1", "SSE2", "SSE3", "SSE4", "SSE6", "SSE7", "SSE8"]
+  ["SSE1", "SSE2", "SSE3", "SSE4", "SSE5", "SSE6", "SSE7", "SSE8"]
 
 /-- Each case action owns a carrier loop for its whole body, so every pool operation and every use
 of a carrier the pool hands out runs on the loop's owner thread inside this continuation. -/
@@ -880,6 +932,7 @@ private def caseActions (e : CheckExecutor) : List (String × IO Bool) :=
   , ("SSE2", LeanIn.Runtime.withCarrierLoop fun lp => runCase "SSE2" (caseSse2 lp e))
   , ("SSE3", LeanIn.Runtime.withCarrierLoop fun lp => runCase "SSE3" (caseSse3 lp e))
   , ("SSE4", LeanIn.Runtime.withCarrierLoop fun lp => runCase "SSE4" (caseSse4 lp e))
+  , ("SSE5", LeanIn.Runtime.withCarrierLoop fun lp => runCase "SSE5" (caseSse5 lp e))
   , ("SSE6", LeanIn.Runtime.withCarrierLoop fun lp => runCase "SSE6" (caseSse6 lp e))
   , ("SSE7", LeanIn.Runtime.withCarrierLoop fun lp => runCase "SSE7" (caseSse7 lp e))
   , ("SSE8", LeanIn.Runtime.withCarrierLoop fun lp => runCase "SSE8" (caseSse8 lp e)) ]

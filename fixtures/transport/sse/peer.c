@@ -12,8 +12,10 @@
  *
  * Output rows: `PORT <port>`, `REQUEST <conn> <method> <target>`,
  * `HEADER <conn> <lowercase name> <hex value>`, `BODY <conn> <hex octets>`,
- * `ENDREQUEST <conn>`, and `COUNT <n>` (sse8: its `GET /count` probe). A probe request is
- * answered without being reported or counted as a GraphQL request.
+ * `ENDREQUEST <conn>`, `CLOSED <conn> <elapsed-ms>` (sse5: the peer's monotonic milliseconds
+ * between finishing its event write and observing the client's close), and `COUNT <n>` (sse8:
+ * its `GET /count` probe). A probe request is answered without being reported or counted as a
+ * GraphQL request.
  *
  * Scripts:
  *   sse1  one request; a 200 `text/event-stream; charset=utf-8` response carrying one `next`
@@ -23,13 +25,16 @@
  *         `complete`
  *   sse4  two requests; the first response names an event ID and a retry value before its events,
  *         the second response answers the resumed request
+ *   sse5  one request; a close-delimited stream (head and one `next` event carrying an event ID),
+ *         then the peer blocks reading until the client's close arrives and reports
+ *         `CLOSED <conn> <elapsed-ms>`
  *   sse6  one request; a `503` response whose media type is an event stream
  *   sse7  one request; a `200` response whose media type is `application/json`
  *   sse8  request-count detector: serves and counts every `/graphql` request, and answers a
  *         `GET /count` probe with `COUNT <n>`
  *
  * Usage:
- *   peer <sse1|sse2|sse3|sse4|sse6|sse7|sse8>
+ *   peer <sse1|sse2|sse3|sse4|sse5|sse6|sse7|sse8>
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -43,6 +48,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #define HEAD_CAP 65536u
@@ -72,6 +78,9 @@ static const char *sse4_first =
 static const char *sse4_second =
     "event: next\ndata: {\"data\":{\"event\":\"second\"}}\n\n"
     "event: complete\ndata: \n\n";
+
+static const char *sse5_event =
+    "id: close-event\nevent: next\ndata: {\"data\":{\"event\":\"open\"}}\n\n";
 
 /* ------------------------------------------------------------------------------------------ */
 /* Reporting helpers.                                                                          */
@@ -344,6 +353,92 @@ static void serve_sse8(int listen_fd) {
   }
 }
 
+/* Read the monotonic clock in nanoseconds, or -1 with errno set. */
+static int monotonic_ns(int64_t *out) {
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+    return -1;
+  }
+  *out = (int64_t)now.tv_sec * 1000000000LL + (int64_t)now.tv_nsec;
+  return 0;
+}
+
+/* The sse5 script: serve a close-delimited stream — the event-stream head and exactly one
+ * `next` event carrying an event ID — then block reading the same connection until the client's
+ * close arrives. It measures the monotonic milliseconds between finishing the event write and
+ * observing the close (a clean EOF or ECONNRESET/EPIPE), reports `CLOSED <conn> <elapsed-ms>`,
+ * and returns without closing the socket before the close was observed. */
+static int serve_sse5(int listen_fd) {
+  int fd;
+  char drain[64];
+  int64_t started_ns;
+  int64_t closed_ns;
+  int64_t elapsed_ms;
+
+  for (;;) {
+    fd = accept(listen_fd, NULL, NULL);
+    if (fd >= 0) {
+      break;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    printf("ERROR accept: %s\n", strerror(errno));
+    fflush(stdout);
+    return 1;
+  }
+  if (handle_request(fd, 1) != 0) {
+    printf("ERROR reading request 1\n");
+    fflush(stdout);
+    close(fd);
+    return 1;
+  }
+  if (send_str(fd, event_stream_head) != 0 || send_str(fd, sse5_event) != 0) {
+    printf("ERROR writing the event stream: %s\n", strerror(errno));
+    fflush(stdout);
+    close(fd);
+    return 1;
+  }
+  if (monotonic_ns(&started_ns) != 0) {
+    printf("ERROR reading the monotonic clock: %s\n", strerror(errno));
+    fflush(stdout);
+    close(fd);
+    return 1;
+  }
+  for (;;) {
+    ssize_t got = recv(fd, drain, sizeof drain, 0);
+    if (got == 0) {
+      break;
+    }
+    if (got < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      if (errno == ECONNRESET || errno == EPIPE) {
+        break;
+      }
+      printf("ERROR recv: %s\n", strerror(errno));
+      fflush(stdout);
+      close(fd);
+      return 1;
+    }
+  }
+  if (monotonic_ns(&closed_ns) != 0) {
+    printf("ERROR reading the monotonic clock: %s\n", strerror(errno));
+    fflush(stdout);
+    close(fd);
+    return 1;
+  }
+  elapsed_ms = (closed_ns - started_ns) / 1000000LL;
+  if (elapsed_ms < 0) {
+    elapsed_ms = 0;
+  }
+  printf("CLOSED 1 %lld\n", (long long)elapsed_ms);
+  fflush(stdout);
+  close(fd);
+  return 0;
+}
+
 /* ------------------------------------------------------------------------------------------ */
 /* Entry point.                                                                                */
 /* ------------------------------------------------------------------------------------------ */
@@ -384,13 +479,13 @@ int main(int argc, char **argv) {
   int conn;
 
   if (argc < 2) {
-    fprintf(stderr, "usage: peer <sse1|sse2|sse3|sse4|sse6|sse7|sse8>\n");
+    fprintf(stderr, "usage: peer <sse1|sse2|sse3|sse4|sse5|sse6|sse7|sse8>\n");
     return 2;
   }
   mode = argv[1];
   if (strcmp(mode, "sse1") != 0 && strcmp(mode, "sse2") != 0 && strcmp(mode, "sse3") != 0 &&
-      strcmp(mode, "sse4") != 0 && strcmp(mode, "sse6") != 0 && strcmp(mode, "sse7") != 0 &&
-      strcmp(mode, "sse8") != 0) {
+      strcmp(mode, "sse4") != 0 && strcmp(mode, "sse5") != 0 && strcmp(mode, "sse6") != 0 &&
+      strcmp(mode, "sse7") != 0 && strcmp(mode, "sse8") != 0) {
     fprintf(stderr, "unknown script %s\n", mode);
     return 2;
   }
@@ -407,6 +502,12 @@ int main(int argc, char **argv) {
     serve_sse8(listen_fd);
     close(listen_fd);
     return 0;
+  }
+
+  if (strcmp(mode, "sse5") == 0) {
+    int status = serve_sse5(listen_fd);
+    close(listen_fd);
+    return status;
   }
 
   for (conn = 1; conn <= (strcmp(mode, "sse4") == 0 ? 2 : 1); conn++) {
