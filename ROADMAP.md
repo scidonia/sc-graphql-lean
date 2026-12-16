@@ -1184,7 +1184,7 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "every require line and the five lake-manifest files resolve to the v0.21.0 tag commit (LeanIn v0.18.0, sc-tls-lean v0.7.0)",
+        "every require line and the seven lake-manifest files resolve to the v0.21.0 tag commit (LeanIn v0.18.0, sc-tls-lean v0.7.0)",
         "the root lake build succeeds (33 jobs) on the bumped pin",
         "the ws, ws-leanin, and integration check executables build and pass their loopback cases",
         "the pure protocol check passes"
