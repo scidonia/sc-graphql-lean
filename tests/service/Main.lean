@@ -18,13 +18,16 @@ import Std.Time
 # The LeanIn service-model client's loopback checks
 
 Actor: a Lean package consumer that submits operations through the public
-`ClientServiceLeanin.Service.new`, `accept`, `cancel`, `drain`, and `outstanding`, observes the
-results at the public `publish` callback, and never calls the service's private handler or exchange
-code.
+`ClientServiceLeanin.Service.new`, `accept`, `cancel`, `drain`, and `outstanding`, drives a
+published subscription handle through the public `Subscription.next`, `cancel`, and `close`,
+observes the results at the public `publish` callback, and never calls the service's private
+handler or exchange code.
 
 Boundary: the accepted service operation, the `GraphQL.Protocol.Http` request mapping, the
 `transport-leanin` exchange to a loopback HTTP peer on `127.0.0.1`, the response classification,
-the service's stop handles and lifecycle operations, and the published `ClientServiceLeanin.Result`.
+the `TransportWsLeanin` session over the compiled loopback WebSocket peer, the service's stop
+handles and lifecycle operations, the subscription handle's operations, and the published
+`ClientServiceLeanin.Result`.
 
 The cases:
 
@@ -33,7 +36,7 @@ The cases:
   `query` and `operationName` members. The peer serves the tracked `fixtures/service/response.json`
   bytes, and the published value is exactly `GraphQL.Protocol.Http.classifyResponse`'s
   classification of that response.
-* `C1 mutation`: the same exchange path for one mutation operation, with the peer's parsed
+* `C2 mutation`: the same exchange path for one mutation operation, with the peer's parsed
   `query` and `operationName` bound to the submitted document and selection and the published
   value equal to the classification of the served response.
 * `C3 selected-subscription refusal`: first a query control is submitted through the same service
@@ -53,9 +56,11 @@ The cases:
   outstanding units. `drain` starts while both handlers are in flight; releasing the peer lets both
   exchanges finish and publish. Each publication hands its classified result to the case and then
   waits in the case's publication gate, so the case observes both units still outstanding while
-  their publications are in flight. Releasing the gate lets the publications finish and `drain`
-  return; `outstanding` reaches 0. A further `accept` on the drained service returns `.closed`,
-  leaves `outstanding` at 0, publishes nothing, and contacts no peer.
+  their publications are in flight. A non-blocking completion probe observes `drain` still pending
+  while both publications are held. Releasing the gate lets the publications finish and `drain`
+  return (its handle then probes completed); `outstanding` reaches 0. A further `accept` on the
+  drained service returns `.closed`, leaves `outstanding` at 0, publishes nothing, and contacts no
+  peer.
 * `C6 subscription service handle`: a subscription document is submitted through the service's
   subscribe path with an operation id and variables. The handler connects a `TransportWsLeanin`
   session to the compiled loopback peer on `127.0.0.1`, initiates the protocol connection,

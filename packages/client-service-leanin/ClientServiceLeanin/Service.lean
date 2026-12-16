@@ -117,12 +117,12 @@ private def ofImpl {ε : Type} (impl : ServiceImpl ε) : Service ε :=
 private def toImpl {ε : Type} (service : Service ε) : ServiceImpl ε :=
   (Service.spec ε).toImpl service
 
-/-- **Build a local service** for `config`. `publish` receives every handler result and is counted
-with the handler that produced it, so `drain` waits through publication; `onFault` receives handler
-and publication failures; `push` is the executor's shared push the dispatcher starts and settles
-through, while the handler's transport continuations are routed to its entry's carrier; `capacity`
-is the dispatch queue's bound. `accept` starts the dispatcher, so a caller does not start it
-separately. -/
+/-- **Build a local service** for `config`. `publish` receives each result the shell publishes and
+is counted with the handler that produced it, so `drain` waits through publication; a cancelled
+entry's late result is dropped by the shell, and `onFault` receives handler and publication
+failures; `push` is the executor's shared push the dispatcher starts and settles through, while the
+handler's transport continuations are routed to its entry's carrier; `capacity` is the dispatch
+queue's bound. `accept` starts the dispatcher, so a caller does not start it separately. -/
 def new {ε : Type} (config : Config) (publish : Result → LeanIn.Task.EAsync ε Unit)
     (onFault : LeanIn.Async.Service.Fault ε → IO Unit)
     (push : LeanIn.Task.Item → BaseIO Unit) (capacity : Nat) : IO (Service ε) := do
