@@ -21,6 +21,12 @@ structure SweepReport where
   successes : Nat
 deriving Repr
 
+/-- One complete sweep: the rendered summary plus the case results the compile stage samples. -/
+structure SweepRun where
+  report : SweepReport
+  results : Array CaseResult
+deriving Repr
+
 private def sanitizeDiagnostic (text : String) : String :=
   ((text.replace "\r" "\\r").replace "\n" "\\n")
 
@@ -119,13 +125,14 @@ def renderSummary (results : Array CaseResult) : SweepReport := Id.run do
     successes := successes
   }
 
-/-- Run the complete corpus sweep once: scan the corpus, run every case in-process, and render
-the summary. A corpus or manifest problem is returned as an error. -/
-def runSweep : IO (Except String SweepReport) := do
+/-- Run the complete corpus sweep once: scan the corpus, run every case in-process, render the
+summary, and keep the case results for the compile stage. A corpus or manifest problem is
+returned as an error. -/
+def runSweep : IO (Except String SweepRun) := do
   try
     let cases ← scanCorpus
     let results ← cases.mapM runCase
-    pure (.ok (renderSummary results))
+    pure (.ok { report := renderSummary results, results := results })
   catch error =>
     pure (.error s!"corpus sweep failed: {error}")
 

@@ -83,6 +83,8 @@ deriving Repr
 structure CaseResult where
   caseId : String
   outcome : Outcome
+  /-- The rendered Lean module for a success, if the render stage produced one. -/
+  rendered : Option String
 deriving Repr
 
 private def containsSubstring (haystack needle : String) : Bool :=
@@ -139,37 +141,37 @@ private def operationNameFor (document : Document) : String :=
     | some name => name
     | none => ""
 
-private def runPipeline (schemaSource operationSource : String) : Outcome :=
+private def runPipeline (schemaSource operationSource : String) : Outcome × Option String :=
   match SDL.parse schemaSource with
   | .error error =>
     let diagnostic :=
       s!"schema parse error at {error.position.line}:{error.position.column}: {error.message}"
-    .refused .schemaParse (classifyDiagnostic diagnostic) diagnostic
+    (.refused .schemaParse (classifyDiagnostic diagnostic) diagnostic, none)
   | .ok schema =>
     match parseLocated operationSource with
     | .error error =>
       let diagnostic :=
         s!"operation parse error at {error.position.line}:{error.position.column}: {error.message}"
-      .refused .opParse (classifyDiagnostic diagnostic) diagnostic
+      (.refused .opParse (classifyDiagnostic diagnostic) diagnostic, none)
     | .ok located =>
       match GraphQL.Validation.validate schema located with
       | .error error =>
         let diagnostic :=
           s!"operation validation failed in the {validationLayerName error.layer} rules: {repr error}"
-        .refused .validation (classifyDiagnostic diagnostic) diagnostic
+        (.refused .validation (classifyDiagnostic diagnostic) diagnostic, none)
       | .ok () =>
         let name := operationNameFor located.document
         match Codegen.buildOperation schema located.document name with
         | .error message =>
-          .refused .modelBuild (classifyDiagnostic message) message
+          (.refused .modelBuild (classifyDiagnostic message) message, none)
         | .ok operation =>
-          let _rendered := Codegen.render operation
-          .success
+          let rendered := Codegen.render operation
+          (.success, some rendered)
 
-private def runMixed (source : String) : Outcome :=
+private def runMixed (source : String) : Outcome × Option String :=
   match splitMixed source with
   | .error message =>
-    .refused .schemaParse (classifyDiagnostic message) message
+    (.refused .schemaParse (classifyDiagnostic message) message, none)
   | .ok (schemaSource, operationSource) =>
     runPipeline schemaSource operationSource
 
@@ -181,11 +183,14 @@ def runCase (case : CorpusCase) : IO CaseResult := do
     | .conformance schemaPath operationPath =>
       let schemaSource ← IO.FS.readFile schemaPath
       let operationSource ← IO.FS.readFile operationPath
-      pure { caseId := case.caseId, outcome := runPipeline schemaSource operationSource }
+      let (outcome, rendered) := runPipeline schemaSource operationSource
+      pure { caseId := case.caseId, outcome := outcome, rendered := rendered }
     | .tla path =>
       let source ← IO.FS.readFile path
-      pure { caseId := case.caseId, outcome := runMixed source }
+      let (outcome, rendered) := runMixed source
+      pure { caseId := case.caseId, outcome := outcome, rendered := rendered }
   catch error =>
-    pure { caseId := case.caseId, outcome := .unhandled s!"unexpected exception: {error}" }
+    pure { caseId := case.caseId, outcome := .unhandled s!"unexpected exception: {error}",
+           rendered := none }
 
 end CodegenCorpus
