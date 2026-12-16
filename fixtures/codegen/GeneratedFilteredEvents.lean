@@ -147,3 +147,5 @@ def GqlEncodeVariables_GetFilteredEvents (gqlVariables : GqlVariables_GetFiltere
 def GqlDecode_GetFilteredEvents (gqlJson : Json) :
     Except DecodeError (Response GqlObject_0) :=
   decodeResponse GqlDecodeObject_0 gqlJson
+
+def gqlDocument : String := "query GetFilteredEvents($filter: EventFilter!, $alt: EventWindow) {\n  filterEvents(filter: $filter, alt: $alt) {\n    id\n    status\n  }\n}"

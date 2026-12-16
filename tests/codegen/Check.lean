@@ -29,7 +29,7 @@ private def scalarMappingFixture : String := "fixtures/codegen/scalar-mapping.js
 private def generatedEventFixture : String := "fixtures/codegen/GeneratedEvent.lean"
 private def codegenExecutable : String := "./codegen/.lake/build/bin/codegen"
 
-private def eventSchemaText : String := "directive @include(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT\ndirective @skip(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT\n\nscalar DateTime\n\nenum EventStatus {\n  SCHEDULED\n  LIVE\n  CONCLUDED\n}\n\ntype User {\n  id: ID!\n  name: String!\n  nickname: String\n  friends: [User]\n  bestFriend: User\n}\n\ntype Event {\n  id: ID!\n  startsAt: DateTime!\n  recordedAt: DateTime\n  milestones: [DateTime!]\n  status: EventStatus!\n  previousStatus: EventStatus\n  statusHistory: [EventStatus!]\n}\n\ninput EventWindow {\n  startsAt: DateTime!\n  endsAt: DateTime\n}\n\ninput EventFilter {\n  status: EventStatus!\n  tags: [String!] = [\"general\"]\n  windows: [EventWindow!]!\n  statuses: [EventStatus!]\n  limit: Int! = 10\n  note: String\n  when: DateTime\n}\n\ntype Query {\n  user(id: ID!): User\n  users(first: Int = 10, status: String): [User]\n  event(id: ID!, since: DateTime, until: DateTime!): Event\n  events(status: EventStatus, requiredStatus: EventStatus!): [Event!]!\n  eventsByIds(ids: [ID!]!, tags: [String], matrix: [[Int!]], statuses: [EventStatus!], windows: [DateTime!]): [Event!]!\n  filterEvents(filter: EventFilter!, alt: EventWindow): [Event!]\n}\n"
+private def eventSchemaText : String := "directive @include(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT\ndirective @skip(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT\n\nscalar DateTime\n\nenum EventStatus {\n  SCHEDULED\n  LIVE\n  CONCLUDED\n}\n\ntype User {\n  id: ID!\n  name: String!\n  nickname: String\n  friends: [User]\n  bestFriend: User\n}\n\ntype Event {\n  id: ID!\n  title: String!\n  startsAt: DateTime!\n  recordedAt: DateTime\n  milestones: [DateTime!]\n  status: EventStatus!\n  previousStatus: EventStatus\n  statusHistory: [EventStatus!]\n  tags: [EventStatus!]\n}\n\ninput EventWindow {\n  startsAt: DateTime!\n  endsAt: DateTime\n}\n\ninput EventFilter {\n  status: EventStatus!\n  tags: [String!] = [\"general\"]\n  windows: [EventWindow!]!\n  statuses: [EventStatus!]\n  limit: Int! = 10\n  note: String\n  when: DateTime\n}\n\ntype Query {\n  user(id: ID!): User\n  users(first: Int = 10, status: String): [User]\n  event(id: ID!, since: DateTime, until: DateTime!): Event\n  events(status: EventStatus, requiredStatus: EventStatus!): [Event!]!\n  eventsByIds(ids: [ID!]!, tags: [String], matrix: [[Int!]], statuses: [EventStatus!], windows: [DateTime!]): [Event!]!\n  filterEvents(filter: EventFilter!, alt: EventWindow): [Event!]\n}\n\ntype Mutation {\n  createEvent(title: String!, window: EventWindow!, tags: [EventStatus!] = []): Event\n}\n"
 
 private def eventOperationText : String := "query GetEvent($id: ID!, $since: DateTime, $until: DateTime!) {\n  event(id: $id, since: $since, until: $until) {\n    id\n    startsAt\n    recordedAt\n    milestones\n  }\n}\n"
 
@@ -46,6 +46,12 @@ private def listOperationFixture : String := "fixtures/codegen/get_events_by_lis
 private def filteredOperationText : String := "query GetFilteredEvents($filter: EventFilter!, $alt: EventWindow) {\n  filterEvents(filter: $filter, alt: $alt) {\n    id\n    status\n  }\n}\n"
 private def generatedFilteredEventsFixture : String := "fixtures/codegen/GeneratedFilteredEvents.lean"
 private def filteredOperationFixture : String := "fixtures/codegen/create_event_filter.graphql"
+
+private def addEventOperationText : String := "mutation AddEvent($input: EventWindow!, $title: String!) {\n  createEvent(title: $title, window: $input) {\n    id\n    title\n    startsAt\n    status\n    tags\n  }\n}\n"
+private def generatedAddEventFixture : String := "fixtures/codegen/GeneratedAddEvent.lean"
+private def addEventOperationFixture : String := "fixtures/codegen/add_event.graphql"
+
+private def subscriptionOperationText : String := "subscription OnEventAdded { eventAdded { id } }\n"
 
 /-- Fail unless `condition` holds, reporting `message`. -/
 private def expect (condition : Bool) (message : String) : Except String Unit :=
@@ -504,6 +510,64 @@ private def checkListOperationGeneration : IO (Except String Unit) := do
         s!"the embedded operation differs from {listOperationFixture}"
 
 /-- Actor: a package consumer invoking the built executable with the 5-argument form.
+Boundary: the codegen CLI over the named `AddEvent` mutation against the shared event schema
+carrying the mutation root, with a scalar-mapping spec.
+Outcome: the CLI exits 0, writes the output file, the output file equals the tracked
+`fixtures/codegen/GeneratedAddEvent.lean` byte for byte, and the embedded operation equals the
+tracked `fixtures/codegen/add_event.graphql` byte for byte. -/
+private def checkAddEventGeneration : IO (Except String Unit) := do
+  IO.FS.withTempDir fun directory => do
+    let schema := directory / "schema.graphql"
+    let operation := directory / "add_event.graphql"
+    let mapping := directory / "scalar-mapping.json"
+    let output := directory / "GeneratedAddEvent.lean"
+    IO.FS.writeFile schema eventSchemaText
+    IO.FS.writeFile operation addEventOperationText
+    IO.FS.writeFile mapping eventMappingText
+    let run ← runCodegenWithMapping schema.toString operation.toString "AddEvent"
+      output.toString mapping.toString
+    if run.exitCode != 0 then
+      return .error s!"the CLI exited {run.exitCode}, expected 0: {run.stderr}"
+    let wroteOutput ← output.pathExists
+    if !wroteOutput then
+      return .error s!"the CLI exited 0 but wrote no {output}"
+    let outputBytes ← IO.FS.readBinFile output
+    let trackedBytes ← IO.FS.readBinFile generatedAddEventFixture
+    let trackedOperation ← IO.FS.readBinFile addEventOperationFixture
+    pure do
+      let _ ← expect (outputBytes == trackedBytes)
+        s!"the output differs from {generatedAddEventFixture} ({outputBytes.size} and {trackedBytes.size} bytes)"
+      expect (addEventOperationText.toUTF8 == trackedOperation)
+        s!"the embedded operation differs from {addEventOperationFixture}"
+
+/-- Actor: a package consumer invoking the built executable.
+Boundary: the codegen CLI over a schema derived from the shared event schema by declaring a
+`Subscription` root, and an embedded subscription operation, invoked with the 4-argument form.
+Outcome: the CLI exits nonzero, writes no output file, and prints the diagnostic refusing
+subscription operations. -/
+private def checkSubscriptionRefusal : IO (Except String Unit) := do
+  match derive eventSchemaText "type Mutation {"
+      "type Subscription { eventAdded: Event }\n\ntype Mutation {"
+      "the subscription schema" with
+  | .error message => pure (.error message)
+  | .ok subscriptionSchema =>
+    IO.FS.withTempDir fun directory => do
+      let schema := directory / "schema.graphql"
+      let operation := directory / "on_event_added.graphql"
+      let output := directory / "OnEventAdded.lean"
+      IO.FS.writeFile schema subscriptionSchema
+      IO.FS.writeFile operation subscriptionOperationText
+      let run ← runCodegen schema.toString operation.toString "OnEventAdded" output.toString
+      let wroteOutput ← output.pathExists
+      pure do
+        let _ ← expect (run.exitCode != 0)
+          "the CLI accepted a subscription operation with exit 0"
+        let _ ← expect (!wroteOutput)
+          s!"the CLI wrote {output} for a subscription operation"
+        expect (run.stderr.contains "subscription operations are not supported")
+          s!"the diagnostic was not the subscription refusal: {run.stderr}"
+
+/-- Actor: a package consumer invoking the built executable with the 5-argument form.
 Boundary: the codegen CLI over the `GetFilteredEvents` operation taking required and nullable
 input-object variables against the shared event schema.
 Outcome: the CLI exits 0, writes the output file, the output file equals the tracked
@@ -554,7 +618,11 @@ def main : IO Unit := do
     ("VT7 the list operation generates through the public CLI",
       checkListOperationGeneration),
     ("VT11 the input-object operation generates through the public CLI",
-      checkFilteredEventsGeneration)
+      checkFilteredEventsGeneration),
+    ("VT17 the mutation operation generates through the public CLI",
+      checkAddEventGeneration),
+    ("VT21 a subscription is refused through the public CLI with its own diagnostic",
+      checkSubscriptionRefusal)
   ]
   let mut failures := 0
   for (scenario, check) in checks do

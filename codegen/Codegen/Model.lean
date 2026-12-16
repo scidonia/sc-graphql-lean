@@ -4,39 +4,43 @@ import GraphQL.Schema.Type
 /-!
 # `Codegen.Model`
 
-The code-generation model: one selected query operation is normalized into an ordered tree of
-output shapes and a list of typed variables, and only then rendered as Lean source.
+The code-generation model: one selected query or mutation operation is normalized into an
+ordered tree of output shapes, a list of typed variables, and the operation data the document
+text is reconstructed from, and only then rendered as Lean source.
 
 The model keeps the facts the generated code needs:
 
-* an output field records its GraphQL response key, its output shape, and whether a
-  variable-controlled `@include`/`@skip` can omit it;
+* an output field records its GraphQL response key, its GraphQL field name, its output shape,
+  its presence condition, and its arguments, so the renderer can emit the field's selection
+  with its alias, arguments, and directives as well as decode its response value;
 * an output shape records the built-in scalar kind, a mapped custom scalar, an enum with its
   declared value list, the id of a nested object shape, a list element, or nullability, so the
   renderer can emit `Option`/`Array` types and decoders without looking at the schema again;
 * a variable records its name, its declared type as a tree over list and nullable wrappers with
   a leaf that is a built-in scalar, a mapped custom scalar, an enum carrying its declared value
-  list, or an input object named by its type, and whether it is required (a non-null type with
-  no default), so a required variable, an omittable non-null variable, and an omittable
-  nullable variable stay three different states;
+  list, or an input object named by its type, its default value, and whether it is required (a
+  non-null type with no default), so a required variable, an omittable non-null variable, and
+  an omittable nullable variable stay three different states and a variable definition keeps
+  its declared type and default;
 * an input object records its type name and its fields in declared order, each field carrying
   its input type, whether it is required (a non-null type with no default), and whether the
   schema declares a default value, so the encoder writes a required field always, omits an
   omitted non-required field so the server applies its declared default, and keeps a present
   null distinct from an absent member.
 
-The supported first-slice boundary is one named query, concrete object selections, the built-in
-scalars `String`, `ID`, `Boolean`, `Int`, and `Float`, custom scalars the caller maps to a Lean
-type, decoder, and encoder, enums in output and variables carrying their declared values,
-nested nullable and list output, response aliases, compatible same-type named-fragment merges,
-list and nested variable types over those scalar leaves, input objects as variables and nested
-inside input objects, and one variable-controlled `@include` or `@skip` on a field. Everything
-outside that boundary is refused with a diagnostic rather than modelled approximately:
-multiple or anonymous operations, mutations and subscriptions, inline fragments, fragments on
-another type, abstract interface and union selections, recursive input objects, unmapped custom
-scalars, directives other than a field-level variable-controlled `@include`/`@skip`, and a
-field selected both unconditionally and under a variable condition with different child
-selections.
+The supported first-slice boundary is one named query or mutation, concrete object selections,
+the built-in scalars `String`, `ID`, `Boolean`, `Int`, and `Float`, custom scalars the caller
+maps to a Lean type, decoder, and encoder, enums in output and variables carrying their
+declared values, nested nullable and list output, response aliases, compatible same-type
+named-fragment merges, list and nested variable types over those scalar leaves, input objects
+as variables and nested inside input objects, and one variable-controlled `@include` or `@skip`
+on a field. A query resolves its root through the schema's query root and a mutation through
+its mutation root. Everything outside that boundary is refused with a diagnostic rather than
+modelled approximately: multiple or anonymous operations, subscriptions, inline fragments,
+fragments on another type, abstract interface and union selections, recursive input objects,
+unmapped custom scalars, directives other than a field-level variable-controlled
+`@include`/`@skip`, and a field selected both unconditionally and under a variable condition
+with different child selections.
 
 Every generated field and variable projection carries a `gql_` category prefix in front of its
 unchanged GraphQL spelling, so the generated name is injective and cannot coincide with a Lean
@@ -137,6 +141,16 @@ def VariableScalar.leanType : VariableScalar → String
   | .custom mapping => mapping.leanType
   | .enum definition => definition.leanType
 
+/-- The GraphQL type name of a variable's scalar. -/
+def VariableScalar.graphqlName : VariableScalar → String
+  | .builtin .string => "String"
+  | .builtin .id => "ID"
+  | .builtin .boolean => "Boolean"
+  | .builtin .int => "Int"
+  | .builtin .float => "Float"
+  | .custom mapping => mapping.name
+  | .enum definition => definition.name
+
 /-- The declared type of an operation variable or input-object field: a scalar leaf or an input
 object leaf wrapped by list and nullable wrappers, where a nullable position is marked by a
 `.nullable` wrapper and a non-null position carries none. -/
@@ -172,6 +186,27 @@ structure InputObject where
   fields : Array InputObjectField
 deriving Repr, BEq
 
+/-- The operation kind a generated module serves. -/
+inductive OperationKind where
+  /-- A read-only query operation. -/
+  | query
+  /-- A write mutation operation. -/
+  | mutation
+deriving Repr, BEq, DecidableEq
+
+/-- The runtime presence condition of one field occurrence. -/
+inductive PresenceCondition where
+  /-- The occurrence is unconditional. -/
+  | always
+  /-- The occurrence is guarded by `@include` or `@skip` on one Boolean variable. -/
+  | conditional (directive : String) (conditionVariable : String)
+deriving Repr, BEq
+
+/-- Whether a presence condition is conditional. -/
+def PresenceCondition.isConditional : PresenceCondition → Bool
+  | .always => false
+  | .conditional _ _ => true
+
 /-! ## Model -/
 
 /-- An output shape: a scalar leaf, an enum leaf, a nested object shape, a list, or a nullable
@@ -195,10 +230,14 @@ deriving Repr, BEq
 structure OutputField where
   /-- The GraphQL response key: the alias when one was written, otherwise the field name. -/
   key : String
+  /-- The GraphQL field name, without an alias. -/
+  fieldName : String
   /-- The field's output shape. -/
   shape : OutputShape
-  /-- Whether a variable-controlled `@include`/`@skip` can omit the field. -/
-  conditional : Bool
+  /-- The field's presence condition in the operation document. -/
+  condition : PresenceCondition
+  /-- The field's GraphQL arguments, in the order they appear in the request document. -/
+  arguments : List Argument := []
 deriving Repr, BEq
 
 /-- One object shape: its preorder id and its fields in first-seen response-key order. -/
@@ -218,6 +257,8 @@ structure InputVariable where
   inputType : InputType
   /-- Whether a value must be supplied: a non-null type with no default. -/
   required : Bool
+  /-- The variable's default value, when the operation declares one. -/
+  defaultValue : Option Value := none
 deriving Repr, BEq
 
 /-- A supported operation: its name, its root object id, its object shapes in dependency order,
@@ -225,7 +266,9 @@ its input object definitions in dependency order, and its variables in declarati
 structure TypedOperation where
   /-- The operation name. -/
   name : String
-  /-- The id of the root (query object) shape. -/
+  /-- Whether the operation is a query or a mutation. -/
+  operationType : OperationKind := .query
+  /-- The id of the root operation object shape. -/
   root : Nat
   /-- The object shapes, each nested shape before the shape that names it. -/
   objects : Array OutputObject
@@ -238,25 +281,14 @@ deriving Repr, BEq
 
 /-! ## Merge state -/
 
-/-- The runtime presence condition of one field occurrence. -/
-inductive PresenceCondition where
-  /-- The occurrence is unconditional. -/
-  | always
-  /-- The occurrence is guarded by `@include` or `@skip` on one Boolean variable. -/
-  | conditional (directive : String) (conditionVariable : String)
-deriving Repr, BEq
-
-/-- Whether a presence condition is conditional. -/
-def PresenceCondition.isConditional : PresenceCondition → Bool
-  | .always => false
-  | .conditional _ _ => true
-
 /-- One response key's occurrences, merged. -/
 structure MergedField where
   /-- The response key. -/
   key : String
   /-- The field name, which every occurrence of the key must share. -/
   fieldName : String
+  /-- The field's arguments, taken from the first occurrence. -/
+  arguments : List Argument := []
   /-- The merged presence condition. -/
   condition : PresenceCondition
   /-- The merged child selections, in first-seen order. -/
@@ -364,12 +396,13 @@ private partial def expandSelections (fragments : List FragmentDefinition) (stac
   | [] => .ok accumulated
   | selection :: rest =>
     match selection with
-    | .field alias name _arguments directives children => do
+    | .field alias name arguments directives children => do
       let key := alias.getD name
       let condition ← presenceCondition key directives
       let accumulated ← mergeOne accumulated
         { key := key
           fieldName := name
+          arguments := arguments
           condition := condition
           children := children.getD [] }
       expandSelections fragments stack parentType accumulated rest
@@ -473,7 +506,11 @@ private partial def buildFields (context : Context) (state : BuildState) (typeNa
     let definition ← requireField context.schema typeName field
     let (state, shape) ← buildShape context state definition.typeRef field.children
     buildFields context state typeName rest
-      (accumulated.push { key := field.key, shape, conditional := field.condition.isConditional })
+      (accumulated.push { key := field.key
+                          fieldName := field.fieldName
+                          shape
+                          condition := field.condition
+                          arguments := field.arguments })
 
 /-- Build one object shape: assign its preorder id, build its fields, then append its definition
 after the definitions its fields need. -/
@@ -498,6 +535,26 @@ private def queryRoot (schema : Schema) : Except String String :=
     match schema.defaultRootOperationTypes with
     | some roots => .ok roots.query
     | none => .error "the schema declares no query root"
+
+/-- The mutation root type name a schema declares, or the default root name it implies. -/
+private def mutationRoot (schema : Schema) : Except String String :=
+  match schema.mutationRoot with
+  | some name => .ok name
+  | none =>
+    match schema.defaultRootOperationTypes with
+    | some roots =>
+      match roots.mutation with
+      | some name => .ok name
+      | none => .error "the schema declares no mutation root"
+    | none => .error "the schema declares no mutation root"
+
+/-- The model operation kind of a parsed operation, refusing a subscription. -/
+private def operationKind (operationType : OperationType) : Except String OperationKind :=
+  match operationType with
+  | .query => .ok .query
+  | .mutation => .ok .mutation
+  | .subscription =>
+    .error "subscription operations are not supported; only query and mutation operations are supported"
 
 /-- The state threaded through input-type construction: the input object definitions built so
 far in dependency order, and the type names currently open for recursive-reference refusal. -/
@@ -599,7 +656,8 @@ private def buildVariable (context : Context) (state : InputState)
   let required := match definition.typeRef with
     | .nonNull _ => definition.defaultValue.isNone
     | _ => false
-  .ok (state, { name := definition.name, inputType, required })
+  .ok (state, { name := definition.name, inputType, required,
+                defaultValue := definition.defaultValue })
 
 /-- Build every variable in declaration order, thread-building the input objects they
 reference. -/
@@ -627,12 +685,11 @@ def buildOperation (schema : Schema) (document : Document) (name : String)
   let operation ← match operations with
     | [operation] => .ok operation
     | [] => .error "the document declares no operation"
-    | _ => .error "the document declares more than one operation; one named query is supported"
-  ensure (operation.operationType == OperationType.query)
-    "only a query operation is supported; mutations and subscriptions are not"
+    | _ => .error "the document declares more than one operation; one named operation is supported"
+  let kind ← operationKind operation.operationType
   let operationName ← match operation.name with
     | some operationName => .ok operationName
-    | none => .error "the operation is anonymous; a named query is supported"
+    | none => .error "the operation is anonymous; a named operation is supported"
   ensure (operationName == name) s!"the operation is named {operationName}, not {name}"
   ensure operation.directives.isEmpty
     "the operation carries a directive; operation-level directives are not supported"
@@ -645,9 +702,12 @@ def buildOperation (schema : Schema) (document : Document) (name : String)
   let variableNames := variables.map (fun input => input.name)
   ensure (variableNames.eraseDups.length == variableNames.length)
     "the operation declares a variable name more than once"
-  let rootName ← queryRoot schema
+  let rootName ← match kind with
+    | .query => queryRoot schema
+    | .mutation => mutationRoot schema
   let (state, root) ← buildObject context {} rootName operation.selectionSet
   .ok { name := operationName
+        operationType := kind
         root := root
         objects := state.objects
         variables := variables.toArray

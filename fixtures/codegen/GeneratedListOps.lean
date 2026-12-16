@@ -104,3 +104,5 @@ def GqlEncodeVariables_GetEventsByList (gqlVariables : GqlVariables_GetEventsByL
 def GqlDecode_GetEventsByList (gqlJson : Json) :
     Except DecodeError (Response GqlObject_0) :=
   decodeResponse GqlDecodeObject_0 gqlJson
+
+def gqlDocument : String := "query GetEventsByList($ids: [ID!]!, $tags: [String], $matrix: [[Int!]], $statuses: [EventStatus!], $windows: [DateTime!]) {\n  eventsByIds(ids: $ids, tags: $tags, matrix: $matrix, statuses: $statuses, windows: $windows) {\n    id\n  }\n}"

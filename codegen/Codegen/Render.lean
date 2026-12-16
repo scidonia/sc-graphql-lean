@@ -9,8 +9,9 @@ The output order is fixed: the module header, then only the helpers the operatio
 one inductive, open decoder, and closed encoder per used enum, then each input object structure
 with its presence-aware encoder in dependency order, then each object structure with its decoder
 in dependency order, then the variables structure and its encoder, then the response entry
-point. Every declaration is scoped to a namespace named after
-the operation, and every response key and variable name is emitted as a structure field through
+point, then the `gqlDocument` operation document text. Every declaration is scoped to a
+namespace named after the operation, and every response key and variable name is emitted as a
+structure field through
 `fieldLabel`, which puts the `gql_` category prefix in front of the unchanged GraphQL spelling
 and so cannot collide with a Lean keyword or another generated name. A response key inside the
 JSON it addresses is emitted through `stringLiteral`, so the key never becomes source syntax.
@@ -20,6 +21,8 @@ so the same model renders the same bytes every time.
 -/
 
 namespace Codegen
+
+open GraphQL.Language
 
 /-! ## Literals and shapes -/
 
@@ -104,7 +107,7 @@ end
 /-- The Lean type of one output field. A conditional field is a presence value, so an omitted
 field and a present null stay distinct. -/
 private def fieldType (field : OutputField) : String :=
-  if field.conditional then s!"GqlPresence {typeAtom field.shape}" else typeExpr field.shape
+  if field.condition.isConditional then s!"GqlPresence {typeAtom field.shape}" else typeExpr field.shape
 
 /-- Whether any shape in the operation is a list. -/
 private def shapeUsesArray : OutputShape → Bool
@@ -128,7 +131,7 @@ private def shapeUsesFloat : OutputShape → Bool
 /-- Whether the operation has a conditional field. -/
 private def usesFieldPresence (operation : TypedOperation) : Bool :=
   operation.objects.any fun object =>
-    object.fields.any fun field => field.conditional
+    object.fields.any fun field => field.condition.isConditional
 
 /-- Whether the operation has an omittable variable. -/
 private def usesVariablesPresence (operation : TypedOperation) : Bool :=
@@ -266,7 +269,7 @@ private def objectBlock (object : OutputObject) : List String :=
   let decoderBinding (field : OutputField) : String :=
     let localName := fieldLabel field.key
     let decoded := decoderExpr field.shape
-    if field.conditional then
+    if field.condition.isConditional then
       s!"  let {localName} ← GqlDecodePresent {stringLiteral field.key} {decoded} gqlJson"
     else
       s!"  let {localName} ← field {stringLiteral field.key} {decoded} gqlJson"
@@ -537,6 +540,77 @@ private def entryPoint (operation : TypedOperation) : List String :=
   ++ [s!"    Except DecodeError (Response GqlObject_{operation.root}) :="]
   ++ [s!"  decodeResponse GqlDecodeObject_{operation.root} gqlJson"]
 
+/-! ## Operation document text -/
+
+/-- The GraphQL type reference of an input type, reconstructed from the model's wrappers so a
+nullable position omits `!` and a non-null position carries it. -/
+private def inputTypeRef : InputType → TypeRef
+  | .nullable (.scalar scalar) => .named scalar.graphqlName
+  | .nullable (.inputObject typeName) => .named typeName
+  | .nullable (.list element) => .list (inputTypeRef element)
+  | .nullable (.nullable inner) => inputTypeRef inner
+  | .scalar scalar => .nonNull (.named scalar.graphqlName)
+  | .inputObject typeName => .nonNull (.named typeName)
+  | .list element => .nonNull (.list (inputTypeRef element))
+
+/-- The id of the object shape a field selects through its output shape, if it selects one. -/
+private def shapeObjectId? : OutputShape → Option Nat
+  | .object id => some id
+  | .array element => shapeObjectId? element
+  | .nullable inner => shapeObjectId? inner
+  | _ => none
+
+/-- The directive list a field's presence condition renders as. -/
+private def fieldDirectives : PresenceCondition → List Directive
+  | .always => []
+  | .conditional directive conditionVariable =>
+    [{ name := directive, arguments := [{ name := "if", value := .variable conditionVariable }] }]
+
+/-- One output field as a document selection, with the field's alias, arguments, directives, and
+the merged selection set of the object shape it names. The fuel bounds the selection tree by the
+model's object count, so the recursion is structural over the fuel rather than partial. -/
+private def documentSelection (fuel : Nat) (operation : TypedOperation) (field : OutputField) :
+    Selection :=
+  let alias := if field.key == field.fieldName then none else some field.key
+  let selectionSet := match fuel, shapeObjectId? field.shape with
+    | 0, _ => none
+    | fuel + 1, some id =>
+      match operation.objects.find? (fun object => object.id == id) with
+      | some object => some (object.fields.toList.map (documentSelection fuel operation))
+      | none => none
+    | _, none => none
+  .field alias field.fieldName field.arguments (fieldDirectives field.condition) selectionSet
+
+/-- The operation definition the model reconstructs: its kind, name, variable definitions with
+their GraphQL types and defaults, and the merged root selection set. -/
+private def documentOperation (operation : TypedOperation) : OperationDefinition :=
+  let operationType : OperationType := match operation.operationType with
+    | .query => .query
+    | .mutation => .mutation
+  let fuel := operation.objects.size + 1
+  let rootSelections :=
+    match operation.objects.find? (fun object => object.id == operation.root) with
+    | some object => object.fields.toList.map (documentSelection fuel operation)
+    | none => []
+  { operationType := operationType
+    name := some operation.name
+    variableDefinitions := operation.variables.toList.map fun input =>
+      { name := input.name
+        typeRef := inputTypeRef input.inputType
+        defaultValue := input.defaultValue
+        directives := [] }
+    directives := []
+    selectionSet := rootSelections }
+
+/-- The operation document text the generated module carries, reconstructed from the model
+rather than echoed from the operation source. -/
+private def operationDocumentText (operation : TypedOperation) : String :=
+  printDocument { definitions := [.operation (documentOperation operation)] }
+
+/-- The generated `gqlDocument` constant. -/
+private def documentBlock (operation : TypedOperation) : List String :=
+  [ "", s!"def gqlDocument : String := {stringLiteral (operationDocumentText operation)}" ]
+
 /-- Render the whole generated module. -/
 def render (operation : TypedOperation) : String :=
   let helpers :=
@@ -552,7 +626,7 @@ def render (operation : TypedOperation) : String :=
   let objects := operation.objects.toList.flatMap objectBlock
   let lines :=
     header operation ++ helpers ++ enums ++ inputObjects ++ objects ++ variablesBlock operation ++
-      entryPoint operation
+      entryPoint operation ++ documentBlock operation
   String.intercalate "\n" lines ++ "\n"
 
 end Codegen

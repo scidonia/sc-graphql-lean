@@ -90,3 +90,5 @@ def GqlEncodeVariables_GetTournament (gqlVariables : GqlVariables_GetTournament)
 def GqlDecode_GetTournament (gqlJson : Json) :
     Except DecodeError (Response GqlObject_0) :=
   decodeResponse GqlDecodeObject_0 gqlJson
+
+def gqlDocument : String := "query GetTournament($status: EventStatus, $requiredStatus: EventStatus!) {\n  events(status: $status, requiredStatus: $requiredStatus) {\n    id\n    status\n    previousStatus\n    statusHistory\n  }\n}"

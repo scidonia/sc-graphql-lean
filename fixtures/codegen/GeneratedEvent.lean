@@ -70,3 +70,5 @@ def GqlEncodeVariables_GetEvent (gqlVariables : GqlVariables_GetEvent) :
 def GqlDecode_GetEvent (gqlJson : Json) :
     Except DecodeError (Response GqlObject_0) :=
   decodeResponse GqlDecodeObject_0 gqlJson
+
+def gqlDocument : String := "query GetEvent($id: ID!, $since: DateTime, $until: DateTime!) {\n  event(id: $id, since: $since, until: $until) {\n    id\n    startsAt\n    recordedAt\n    milestones\n  }\n}"

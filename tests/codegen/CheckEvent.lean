@@ -5,8 +5,9 @@ import GeneratedEvent
 
 Actor: a package consumer of the generated `GetEvent` module.
 
-Boundary: the generated public decoder `Generated_GetEvent.GqlDecode_GetEvent` and variable
-encoder `Generated_GetEvent.GqlEncodeVariables_GetEvent`, compiled from the tracked
+Boundary: the generated public decoder `Generated_GetEvent.GqlDecode_GetEvent`, variable
+encoder `Generated_GetEvent.GqlEncodeVariables_GetEvent`, and document constant
+`Generated_GetEvent.gqlDocument`, compiled from the tracked
 `fixtures/codegen/GeneratedEvent.lean`.
 
 Every case prints one result and the run exits nonzero when a case does not hold. Compile
@@ -105,10 +106,25 @@ private def checkEventScalarMapping : IO (Except String Unit) := do
         expect (suppliedSinceMember == Json.str supplied)
           s!"the encoded since was {suppliedSinceMember.compress}, expected {supplied}"
 
+/-- Actor: a package consumer of the generated `GetEvent` module.
+Boundary: `Generated_GetEvent.gqlDocument`.
+Outcome: the document constant equals the operation text exactly, and followed by a newline it
+equals the tracked `fixtures/codegen/get_event.graphql` bytes. -/
+private def checkDocumentText : IO (Except String Unit) := do
+  let expected := "query GetEvent($id: ID!, $since: DateTime, $until: DateTime!) {\n  event(id: $id, since: $since, until: $until) {\n    id\n    startsAt\n    recordedAt\n    milestones\n  }\n}"
+  let trackedBytes ← IO.FS.readBinFile "fixtures/codegen/get_event.graphql"
+  pure do
+    let _ ← expect (Generated_GetEvent.gqlDocument == expected)
+      s!"the document constant was {repr Generated_GetEvent.gqlDocument}, expected {repr expected}"
+    expect ((Generated_GetEvent.gqlDocument ++ "\n").toUTF8 == trackedBytes)
+      "the document constant followed by a newline differs from fixtures/codegen/get_event.graphql"
+
 def main : IO Unit := do
   let checks : List (String × IO (Except String Unit)) := [
     ("VT3 a mapped custom scalar decodes and encodes through the generated Event module",
-      checkEventScalarMapping)
+      checkEventScalarMapping),
+    ("VT19 the generated Event module reconstructs the operation document",
+      checkDocumentText)
   ]
   let mut failures := 0
   for (scenario, check) in checks do
