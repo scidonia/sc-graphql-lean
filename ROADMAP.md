@@ -1137,7 +1137,7 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
       "id": "T4",
       "title": "LeanIn service-model client",
       "outcome": "A GraphQL client that runs as a LeanIn service: operations accepted as service requests with handlers performing the exchange, cancellation and drain through the service's stop handles, and subscriptions exposed as service handles - no custom loop in the library.",
-      "dependsOn": ["T2", "T3b", "L5"],
+      "dependsOn": ["T2", "T3b", "L5", "T6"],
       "consumes": ["LANG", "RESP"],
       "ownedPaths": ["packages/client-service-leanin/", "tests/service/", "fixtures/service/"],
       "profile": "Standard",
@@ -1164,6 +1164,32 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
         "multi-line data framing and reconnection behavior"
       ],
       "commit": "transport: add the SSE subscription and incremental adapter"
+    },
+    {
+      "id": "T6",
+      "title": "Adopt sc-http-lean v0.21.0",
+      "outcome": "The root package, both WebSocket adapters, the integration check, and the code generator pin and resolve sc-http-lean v0.21.0 (LeanIn v0.18.0, sc-tls-lean v0.7.0), and the root build plus the WebSocket (std and LeanIn), integration, and pure-protocol checks pass on that release; the measured pins in ROADMAP prose match.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "lakefile.lean",
+        "lake-manifest.json",
+        "packages/transport-ws-std/",
+        "packages/transport-ws-leanin/",
+        "tests/integration/",
+        "tests/transport/ws/",
+        "tests/transport/ws-leanin/",
+        "codegen/lake-manifest.json",
+        "ROADMAP.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "every require line and the five lake-manifest files resolve to the v0.21.0 tag commit (LeanIn v0.18.0, sc-tls-lean v0.7.0)",
+        "the root lake build succeeds (33 jobs) on the bumped pin",
+        "the ws, ws-leanin, and integration check executables build and pass their loopback cases",
+        "the pure protocol check passes"
+      ],
+      "commit": "deps: adopt sc-http-lean v0.21.0 and LeanIn v0.18.0"
     },
     {
       "id": "L3a",
