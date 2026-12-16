@@ -565,11 +565,15 @@ well-understood and small.
 
 ### 7.1 How code generation works in Lean
 
-Status: the bounded slice has landed - the `codegen` executable (its own Lake package), the
-checked-in `GetUser` fixture with its generated types, response decoder, and variables encoder,
-and the `tests/codegen/Check.lean` check. The broader design in this section is the intended
-full-generator direction, not all landed fact; the slice deliberately refuses abstract types,
-enums, custom scalars, input objects, and transports.
+Status: the generator covers named query and mutation operations over the built-in scalars,
+enums (open output decode, closed input encode), caller-mapped custom scalars, input objects
+with presence-aware variable encoders, list and nested variable types, aliases, same-type named
+fragments, and a variable-controlled `@include`/`@skip` on a field; it emits the operation's
+types, decoders, variable encoder, and `gqlDocument` text. Six fixtures with their generated
+modules and check files are tracked under `fixtures/codegen/` and `tests/codegen/`. The broader
+design in this section is the intended full-generator direction; remaining in this wave is
+abstract-type support (CG2), the GitHub-schema acceptance (CG3), and the corpus sweep (CG4).
+The generator does not map transports.
 
 Generation is an ordinary Lean program, not a macro. A Lake executable in its own package
 (`codegen`) imports the core's parser, schema model, and validator, reads the pinned SDL
@@ -595,9 +599,11 @@ Why not a type-level schema: a large service schema is cyclic; indexing selectio
 names would make inference and compile times worse, and mutation inputs are deep. Generated
 ordinary types give the same field-level checking with none of that.
 
-What one operation generates (target design; the landed slice emits `namespace Generated_GetUser`
-with `GqlObject_<n>`, `GqlVariables_GetUser`, `GqlDecode_GetUser`, and
-`GqlEncodeVariables_GetUser` types and no `document` binding):
+What one operation generates (the example below is target design; the landed generator emits
+`namespace Generated_<Operation>` with `GqlObject_<n>`, `GqlVariables_<Operation>`,
+`GqlDecode_<Operation>`, `GqlEncodeVariables_<Operation>`, and a `gqlDocument : String`
+binding, plus `GqlEnum_<Name>`/`GqlDecodeEnum_<Name>`/`GqlEncodeEnum_<Name>` and
+`GqlInput_<Name>`/`GqlEncodeInput_<Name>` where the operation uses them):
 
 ```lean
 namespace GraphQL.Generated.GetOrder
@@ -645,10 +651,12 @@ Lean-specific decisions:
 - Abstract types get a collision-free `__typename` injected into the document text and decode to
   a sum type of the selected possible types plus `other` carrying the common fields and the
   typename, so a schema addition does not fail every decode.
-- Enums get one constructor per known value plus `other (value : String)` for output. The fallback
+- Enums get one constructor per known value plus `other (raw : String)` for output. The fallback
   is output-only; an input enum stays closed, because sending an unknown value is not useful.
-- Custom scalars are explicit. A hand-written `Scalars.lean` maps each scalar to a Lean type with
-  both an encoder and a decoder; an unmapped scalar is a generation error, not a silent `String`.
+- Custom scalars are explicit. The caller supplies a mapping (each scalar: name, Lean type,
+  decoder, and encoder): the executable takes an optional JSON mapping file as its fifth
+  argument, and the `Codegen` library takes the same mapping as configuration; an unmapped
+  scalar is a generation error, not a silent `String`.
 - Input objects need a presence rule, and derived JSON cannot supply it: `ToJson`/`FromJson` map
   both `none` and `some none` to `{"x":null}` and map absent and null back to `none`. Generate
   presence-aware encoders for every omittable nullable input, including variable and input-field
