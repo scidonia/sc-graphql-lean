@@ -241,3 +241,226 @@ Reachability: `new surface`.
 Base observation: `meta/SchemaModule/Facts.lean` is absent at
 `62a0e8f2f3c1d5cce94b2a777a21914fb295bb89` (`git show` fails; `meta/` absent from `git ls-tree`),
 while the detector finds the base module `GraphQL/Schema/Type.lean` at the same revision.
+
+## C2 base observation (SM7–SM13)
+
+Nominated pre-item base revision: `f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb` (the C1 tip; the C2
+implementation sits in the worktree uncommitted on top of it). All base observation commands below
+ran against that revision from the repository root; no cut was staged.
+
+Worktree state observed at `f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb`:
+
+- `git rev-parse HEAD` → `f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb` (exit 0).
+- `git status --porcelain` →
+  ```
+   M meta/lakefile.lean
+  ?? meta/Main.lean
+  ```
+
+Absence evidence at `f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb`:
+
+- `git show f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb:meta/Main.lean` →
+  `fatal: path 'meta/Main.lean' exists on disk, but not in 'f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb'`
+  (exit 128).
+- `git show f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb:meta/lakefile.lean` declares only
+  `lean_lib SchemaModule`; it has no `lean_exe` target.
+- `git ls-tree -r --name-only f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb -- meta` →
+  `meta/SchemaModule.lean`, `meta/SchemaModule/Facts.lean`, `meta/lake-manifest.json`,
+  `meta/lakefile.lean`, `meta/lean-toolchain` (exit 0); no generator source and no generated-module
+  template.
+- `git show f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb:tests/schema-module/Main.lean` imports only
+  `SchemaModuleCheck.C1` and calls `C1.cases`; no C2 module is tracked at the base.
+- `git grep -n 'schema-module-gen' f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb` (exit 0) matches only
+  the check package's own harness and lakefile (`tests/schema-module/SchemaModuleCheck/Harness.lean`
+  lines 128, 409, 416 and `tests/schema-module/lakefile.lean` line 6); no production source or
+  executable declaration names it. A clean build of the base tree therefore produces no
+  `meta/.lake/build/bin/schema-module-gen` binary; the binary present in the current worktree is
+  built from the uncommitted `meta/Main.lean`.
+
+Detector-validity positive control (same `git show`/`git grep`/`git ls-tree` detector at the same
+base):
+
+- `git show f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb:codegen/Main.lean >/dev/null` → exit 0.
+- `git grep -n 'lean_exe' f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb -- codegen/lakefile.lean` →
+  `f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb:codegen/lakefile.lean:16:lean_exe codegen where`
+  (exit 0).
+- `git show f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb:GraphQL/Schema/SDL.lean >/dev/null` → exit 0.
+- `git show f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb:GraphQL/Schema/Introspection.lean >/dev/null`
+  → exit 0.
+- `git show f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb:meta/SchemaModule/Facts.lean >/dev/null`
+  → exit 0.
+- `git show f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb:tests/schema-module/SchemaModuleCheck/C1.lean >/dev/null`
+  → exit 0.
+
+Equivalent-exposure search under another name at the same base:
+
+- `git grep -n -i -E 'schema.?module.?gen|generate.?schema.?module|schema-module-gen|def moduleSource' f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb -- ':!ROADMAP.md'`
+  (exit 0) matches only `meta/lakefile.lean:14` description prose ("Validation-facts codec and
+  schema module generator for a pinned GraphQL schema.") and the check package's harness/lakefile;
+  there is no production schema-module emitter or template.
+- `git ls-tree -r --name-only f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb | grep -i -E 'generator|codec|schema-module'`
+  matches only `tests/schema-module/` check files; `meta/` holds only the validation-facts codec.
+- `codegen/Main.lean` usage is
+  `usage: codegen <schema.graphql> <operation.graphql> <operation-name> <output.lean> [scalar-mapping.json]`;
+  it generates an operation module from a schema and an operation, not a facts-carrying schema
+  module.
+- `GraphQL/Schema/SDL.lean:1677:def print (schema : Schema) : String` prints canonical SDL text,
+  not a Lean module.
+- The `meta/` package at the base carries only `SchemaModule.Facts` (the codec), not a generator
+  executable or generated-module template.
+
+The intended external boundary — the `schema-module-gen` executable process boundary and the
+emitted schema-module surface — is absent at the base under any name, so no assertion red is
+reconstructed and no staged cut is made. On the current worktree bytes (C2 uncommitted on top of
+`f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb`), all SM7–SM13 cases run green alongside C1's nine cases.
+
+### SM7 — help text is the pinned advertised CLI route
+
+Actor: a developer asking the generator for its command form.
+
+Boundary: `schema-module-gen --help` and `schema-module-gen -h`.
+
+Observable outcome: both invocations exit 0; stderr is empty; stdout contains the usage forms
+`schema-module-gen sdl <schema.graphql> <output.lean> <namespace>` and
+`schema-module-gen introspection <introspection.json> <output.lean> <namespace>` plus `--help`,
+`-h`, `GraphQL.Schema.SDL.parse`, and `GraphQL.Schema.Introspection.fromIntrospection`, with a
+positive control that the run printed non-empty stdout.
+
+Reachability: `new surface`.
+
+Base observation: at `f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb`, `meta/Main.lean` is absent
+(`git show` exits 128), `meta/lakefile.lean` has no `lean_exe`, and no production source names
+`schema-module-gen`; the same detector finds `codegen/Main.lean` and
+`codegen/lakefile.lean:16:lean_exe codegen where` as positive controls. The help route is absent
+under any name (see the C2 base observation above); no cut was staged.
+
+### SM8 — SDL generation and deterministic regeneration (no diff)
+
+Actor: a consumer generating a schema module from the tracked SDL fixture.
+
+Boundary: `schema-module-gen sdl fixtures/codegen/schema.graphql <out.lean> FixtureSchema`.
+
+Observable outcome: two invocations into temp files (`FixtureSchemaA.lean`, `FixtureSchemaB.lean`)
+both exit 0 and produce non-empty byte-identical outputs; a second namespace (`OtherNs`) from the
+same input produces a module equal to the first with the namespace substituted and distinct from
+it.
+
+Reachability: `new surface`.
+
+Base observation: at `f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb`, the generator executable and
+template are absent (`meta/Main.lean` missing; `meta/` lists only the codec package and
+`lean_lib SchemaModule`); no equivalent schema-module emitter exists — `codegen/` emits operation
+modules and `SDL.print` prints SDL. The positive control `git show ...:codegen/Main.lean` finds the
+operation generator at the same base.
+
+### SM9 — introspection generation and deterministic regeneration (no diff)
+
+Actor: a consumer generating a schema module from the tracked introspection JSON fixture.
+
+Boundary: `schema-module-gen introspection fixtures/schema/introspection/service-neutral.json
+<out.lean> ServiceNeutralSchema`.
+
+Observable outcome: two invocations into temp files both exit 0 and produce non-empty
+byte-identical modules; the module's `encoded` equals `SchemaModule.Facts.encodeFacts` of
+`GraphQL.Schema.Introspection.fromIntrospection` of the fixture, and differs from the SDL fixture
+module generated with the same namespace.
+
+Reachability: `new surface`.
+
+Base observation: at `f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb`, the CLI boundary is absent under
+any name (`meta/Main.lean` absent; no `lean_exe` in `meta/lakefile.lean`); the equivalent-exposure
+search matches only the check package's harness and no production emitter, while the positive
+control finds `GraphQL/Schema/Introspection.lean` and `GraphQL/Schema/SDL.lean` with the same
+detector.
+
+### SM10 — generated modules compile, expose `encoded`/`decode`/`schema`, and decode correctly
+
+Actor: a consumer Lean package importing a generated module.
+
+Boundary: `lean` compilation of the emitted module and a consumer program using its public
+constants.
+
+Observable outcome: for both the SDL-generated module (`FixtureSchema`, output of the tracked SDL
+fixture) and the introspection-generated module (`ServiceNeutralSchema`, output of the tracked
+introspection JSON): `Harness.compileLean` succeeds with no `maxRecDepth`/`maxHeartbeats` option;
+a consumer module importing the generated module and `SchemaModule.Facts` compiles and runs via
+`lean --run`; `encoded : String` is non-empty; `decode : Except String GraphQL.Schema.Schema`
+returns `.ok decoded`; `decodeFacts encoded` succeeds; `schema : GraphQL.Schema.Schema` has the
+expected roots (`FixtureSchema`: Query/Mutation; `ServiceNeutralSchema`: Query/Mutation/
+Subscription), `FixtureSchema.schema` contains `Event` and the SDL fixture type count,
+`ServiceNeutralSchema.schema` has 18 types, `encodeFacts schema = encoded`, and `decode` agrees
+with `schema`; the consumer prints `ok` and exits 0.
+
+Reachability: `new surface`.
+
+Base observation: at `f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb`, no generator executable or emitted
+template exists (`meta/` has only the codec package; no `lean_exe` declaration), so there is no
+generated module to compile; the detector's positive controls find `GraphQL/Schema/SDL.lean`,
+`GraphQL/Schema/Introspection.lean`, and `meta/SchemaModule/Facts.lean` at the same base.
+
+### SM11 — generated module imports only `SchemaModule.Facts` and its docstring documents public names, boundary, and M4 access shape
+
+Actor: a consumer/reader of a generated module.
+
+Boundary: the emitted source bytes' import lines and module docstring.
+
+Observable outcome: the emitted source declares at least one import, contains
+`import SchemaModule.Facts`, every `import ` line is exactly `import SchemaModule.Facts`, and no
+import names `Lean` or a `Lean.*` module; the source contains a non-empty `/-!` module docstring
+documenting `encoded : String`, `decode : Except String GraphQL.Schema.Schema`,
+`schema : GraphQL.Schema.Schema`, the codec calls `SchemaModule.Facts.decodeFacts` and
+`SchemaModule.Facts.decodeOrEmpty`, the boundary statement that descriptions and default-value
+contents are outside the validation-fact surface while default-value presence is preserved with
+the `some .null` placeholder, and the M4 access shape naming `evalConst`, `FixtureSchema.schema`,
+and `FixtureSchema.encoded` (checked after whitespace normalization with positive controls for
+each docstring section).
+
+Reachability: `new surface`.
+
+Base observation: at `f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb`, the generated-module template is
+absent along with the generator (`meta/Main.lean` missing; `meta/` lists only the codec); no
+production source emits a Lean schema module (see the equivalent-exposure search above), while
+`git show ...:meta/SchemaModule/Facts.lean` and `git show ...:GraphQL/Schema/SDL.lean` succeed as
+detector positive controls.
+
+### SM12 — namespace validation: valid dotted namespaces accepted, invalid ones refused
+
+Actor: a consumer supplying a namespace argument.
+
+Boundary: `schema-module-gen sdl <fixture> <out.lean> <namespace>` for valid and invalid namespace
+values.
+
+Observable outcome: valid dotted ASCII identifier namespaces (`My.Schema`, `A`) exit 0, write a
+non-empty module whose source contains `namespace <ns>` and `end <ns>`, and compile via
+`Harness.compileLean`; each invalid namespace (`""`, `.Foo`, `Foo.`, `Foo..Bar`, `1Foo`,
+`Foo-Bar`, `Foo.def`, `Foo.1Bar`) exits 1, prints exactly one stderr line starting `error: `
+(non-empty, no interior newline after trimming the trailing newline), and writes no output file.
+
+Reachability: `new surface`.
+
+Base observation: at `f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb`, no generator executable exists
+(`meta/Main.lean` absent; `meta/lakefile.lean` has only `lean_lib SchemaModule`); the search for
+any schema-module emitter under another name matches only check-package scaffolding, and the
+positive control `git grep -n 'lean_exe' ... -- codegen/lakefile.lean` finds the existing codegen
+executable. No cut was staged.
+
+### SM13 — refusal protocol for bad mode/arguments, missing input, and parse/conversion errors
+
+Actor: a consumer invoking the generator incorrectly or with malformed input.
+
+Boundary: process exit code, stderr shape, and output-file absence for refusals.
+
+Observable outcome: each refusal case exits 1, prints exactly one non-empty stderr line starting
+`error: ` with no interior newline after trimming the trailing newline, and leaves a fresh temp
+output path absent: no args; three args (`sdl <input> <out>`); five args (`sdl <input> <out> <ns>
+extra`); unknown mode `bogus <input> <out> <ns>`; unreadable input; SDL parse error (an unclosed `type
+Query` block); introspection JSON parse error (`{`); introspection conversion error (`{}`). A positive
+control invoking the valid fixture and a fresh output path exits 0 and writes a non-empty file.
+
+Reachability: `new surface`.
+
+Base observation: at `f033b1bcb014de7d19bc9d68b50cb5f7c9495aeb`, the generator executable boundary is
+absent under any name (`meta/Main.lean` absent, no `lean_exe` target, no production source naming
+`schema-module-gen`), so the refusal protocol has no pre-change observation; the same detector
+finds `codegen/Main.lean` and `codegen/lakefile.lean:16:lean_exe codegen where` as positive
+controls. No cut was staged; the contract is pinned green on the current worktree bytes.

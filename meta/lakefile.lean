@@ -22,3 +22,9 @@ require graphql from "../"
 @[default_target]
 lean_lib SchemaModule where
   globs := #[.one `SchemaModule, .submodules `SchemaModule]
+
+/-- The schema-module generator executable. Compiling does not run it. -/
+@[default_target]
+lean_exe «schema-module-gen» where
+  root := `Main
+  supportInterpreter := true

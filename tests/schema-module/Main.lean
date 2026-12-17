@@ -1,5 +1,6 @@
 import SchemaModuleCheck.Harness
 import SchemaModuleCheck.C1
+import SchemaModuleCheck.C2
 
 /-!
 # The schema-module check executable
@@ -23,5 +24,6 @@ nix develop "path:$PWD" -c ./tests/schema-module/.lake/build/bin/schema-module-c
 open SchemaModuleCheck
 
 def main : IO UInt32 := do
-  let cases ← SchemaModuleCheck.C1.cases
-  reportCases cases
+  let c1 ← SchemaModuleCheck.C1.cases
+  let c2 ← SchemaModuleCheck.C2.cases
+  reportCases (c1 ++ c2)
