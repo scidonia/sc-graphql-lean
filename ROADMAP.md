@@ -2155,6 +2155,128 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
         "the representative sample of generated modules compiles"
       ],
       "commit": "tests: refresh the codegen corpus conformance records"
+    },
+    {
+      "id": "M1",
+      "title": "Core parameterized operation bundle",
+      "outcome": "A pure core operation bundle in GraphQL.Protocol describes a parameterized operation: a Document, an optional operation name, and a typed variables encoder (Vars -> Except String Json); helpers compose it with GraphQL.Protocol.Http.Request and postRequest so a variables value becomes a request (absent optional members omitted, explicit nulls kept), and a document can be built from canonical text. The bundle is generic over the variables type so generated variables records need no new runtime import.",
+      "dependsOn": [
+        "L5"
+      ],
+      "consumes": [
+        "LANG",
+        "HTTP",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "GraphQL/Protocol/Operation.lean",
+        "tests/protocol/Check.lean"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a generic operation bundle over a typed variables encoder composes with GraphQL.Protocol.Http.Request and postRequest: the printed document, operation name, and encoded variables land in the POST body, absent optional members are omitted, explicit nulls preserved",
+        "a document built from canonical text prints the same text again, and unparsable text yields a typed error",
+        "an encoder refusal yields a typed error and no request",
+        "the existing protocol check remains green"
+      ],
+      "commit": "protocol: add a generic parameterized operation bundle"
+    },
+    {
+      "id": "M2",
+      "title": "Schema facts codec and schema-module generator",
+      "outcome": "A compact validation-facts encoding of a GraphQL schema and a Lean schema-module generator. The codec encodes and decodes the schema facts validation reads (roots, type kinds and names, interfaces, union members, fields, arguments, type references, enum values, input fields, directive definitions, and default-value presence), dropping descriptions and default-value contents. The generator emits a deterministic Lean module for a pinned schema given as SDL or as an introspection result (GraphQL.Schema.Introspection.fromIntrospection), exposing the encoded facts and the decoded Schema. The fixture schema module is checked in and compiles; its schema validates the fixture and GitHub operations identically to the SDL-parsed schema; the published GitHub schema module's generation, compile, decode, and validation costs are recorded.",
+      "dependsOn": [
+        "G5"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES",
+        "SCHEMA-SDL",
+        "VALID"
+      ],
+      "ownedPaths": [
+        "meta/",
+        "fixtures/schema-module/",
+        "tests/schema-module/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "the codec round-trips the tracked fixture schema and the tracked introspection fixture's schema; decoding the fixture facts reproduces the SDL-parsed schema's validation outcomes for a valid and an invalid operation",
+        "the generator emits a deterministic Lean module from the fixture SDL and from the introspection JSON; regeneration produces no diff, and the tracked fixture module compiles",
+        "the generator emits a module from the published GitHub schema; the module compiles and its decoded schema validates github_repository_issues.graphql and github_create_issue.graphql and rejects a synthetic bad field and a missing required argument; the generation, compile, decode and validation costs are recorded",
+        "the codec contract states that descriptions and default-value contents are outside the validation-fact surface",
+        "the generator command and the generated module's public names are documented"
+      ],
+      "commit": "schema: add a compact schema-facts codec and module generator"
+    },
+    {
+      "id": "M3",
+      "title": "Shared schema vocabulary and generated operation helpers",
+      "outcome": "Schema-level Lean value types are emitted once per schema instead of per operation: the presence and array helpers, enums (with a string-wrapper fallback for an enum exceeding the Lean inductive constructor limit), input-object structures with shared encoders, and mapped-scalar aliases; operation modules reference the shared types for variables and response decoders, so one schema type value is accepted across operations and no GqlPresence, enum or input-object definition is duplicated. Generated operations also include a positional variables builder (required arguments plain, defaulted or optional presence arguments defaulted) and an Operation binding over GraphQL.Protocol.Operation. For a large schema the emitted vocabulary can be limited to the types reachable from the selected operations, and the scalar-mapping configuration can name the import or module that provides a mapped Lean type. Existing generated fixtures and checks are migrated and green.",
+      "dependsOn": [
+        "M1",
+        "L6"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES",
+        "SCHEMA-SDL",
+        "VALID",
+        "RESP",
+        "HTTP",
+        "GEN"
+      ],
+      "ownedPaths": [
+        "codegen/",
+        "tests/codegen/",
+        "fixtures/codegen/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "the fixture schema's shared vocabulary module is generated once and referenced by multiple operation modules: the same enum and input-object values typecheck across two operations, and decoded responses use the shared enum types",
+        "the existing codegen fixtures and checks are migrated and pass (generated modules compile and all codegen checks are green); no duplicate GqlPresence, enum or input-object definition remains across generated operation modules",
+        "a schema with an enum exceeding 244 constructors emits a compiling string-wrapper enum; a GitHub-shaped reachability-limited generation emits only the reachable enum, input and scalar types and records its size and compile cost",
+        "a scalar mapping carrying an import or module for a mapped Lean type compiles the generated module that references it",
+        "a generated positional variables builder and the Operation binding produce a GraphQL.Protocol.Http.Request from typed arguments, omitting defaults and preserving present nulls"
+      ],
+      "commit": "codegen: share schema vocabulary and emit operation helpers"
+    },
+    {
+      "id": "M4",
+      "title": "Elaboration-time GraphQL quotation macro",
+      "outcome": "A Lean macro package above graphql and codegen provides the gql% quotation in two forms over a generated schema module. The term form parses a raw-string GraphQL document and validates it against the schema at elaboration time, elaborating to the validated Document (with the canonical printed text available). The command form validates, runs the generator for a named operation, and elaborates the generated declarations (response types, decoder, variables type and encoder, document, and shared-vocabulary references) into the invoking namespace. An invalid document fails elaboration with a diagnostic naming the GraphQL rule and a position mapped into the Lean source; generated declarations' diagnostics are remapped to the invoking source and generated-code linter noise is suppressed; the parsed schema is cached per schema constant within the elaboration process; the package builds and its checks cover valid term and command elaborations and compile-failure probes; a GitHub-scale operation validates and elaborates without parsing SDL at each expansion, with costs recorded.",
+      "dependsOn": [
+        "M2",
+        "M3"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES",
+        "SCHEMA-SDL",
+        "VALID",
+        "RESP",
+        "HTTP",
+        "GEN"
+      ],
+      "ownedPaths": [
+        "meta/",
+        "tests/macro/",
+        "fixtures/macro/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a fixture operation elaborates in the term form to the parsed document whose canonical printed text matches the printer; a fixture operation elaborates in the command form with usable generated declarations in the invoking namespace (including when the quotation sits inside another namespace)",
+        "compile-failure probes (unknown field, wrong argument type, bad enum value, parse error, schema error) fail elaboration with the expected rule and a position mapped to the Lean source; a duplicate expansion fails with a diagnostic mapped to the invoking source rather than the generated one",
+        "the schema-module codec supplies the schema; a second expansion of the same schema constant does not repeat the decode (cached per constant), and the GitHub schema is not SDL-parsed per expansion",
+        "the GitHub-scale fixture operation validates and elaborates within the recorded cost bound, with the measured schema access, validation, generation and elaboration times recorded",
+        "no linter warning from generated declarations leaks into the consumer build",
+        "the package builds and its check documents the macro usage"
+      ],
+      "commit": "meta: add the gql% elaboration-time quotation macro"
     }
   ]
 }
