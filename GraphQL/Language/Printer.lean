@@ -164,7 +164,8 @@ def printSelection (depth : Nat) (selection : Selection) : String :=
         ++ (match selectionSet with
             | some selections => " " ++ printSelectionSet depth selections
             | none => "")
-  | .fragmentSpread spread => "..." ++ spread.name ++ printDirectives spread.directives
+  | .fragmentSpread spread =>
+      "..." ++ spread.name ++ printArguments spread.arguments ++ printDirectives spread.directives
   | .inlineFragment typeCondition directives selectionSet =>
       "..."
         ++ (match typeCondition with
@@ -219,7 +220,12 @@ def printOperation (definition : OperationDefinition) : String :=
 
 /-- Print a fragment definition. -/
 def printFragment (definition : FragmentDefinition) : String :=
-  "fragment " ++ definition.name ++ " on " ++ definition.typeCondition
+  "fragment " ++ definition.name
+    ++ (match definition.parameters with
+        | [] => ""
+        | parameters =>
+            "(" ++ String.intercalate ", " (parameters.map printVariableDefinition) ++ ")")
+    ++ " on " ++ definition.typeCondition
     ++ printDirectives definition.directives
     ++ " " ++ printSelectionSet 0 definition.selectionSet
 

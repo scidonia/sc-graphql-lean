@@ -12,7 +12,11 @@ complete executable grammar: operation definitions (including the shorthand
 selection set), variable definitions with default values and directives,
 selection sets of fields, fragment spreads, and inline fragments, arguments,
 directives, every value form, and type references. Fragment definitions accept
-a fragment name other than `on`.
+a fragment name other than `on`. Under the draft fragment-arguments proposal
+(graphql-spec#1081), outside every released edition, a fragment definition
+accepts an optional parameter list between its name and `on`; the parameter
+grammar is the variable-definition grammar. A fragment spread accepts an
+optional argument list between the fragment name and its directives.
 
 Every parser function carries an explicit step budget, so totality does not
 depend on termination proofs. The budget handed to the parser is derived from
@@ -36,21 +40,23 @@ inductive LocationStep where
   | selectionSet
   /-- The selection at `index` in a selection set. -/
   | selection (index : Nat)
-  /-- The argument at `index` of a field or directive. -/
+  /-- The argument at `index` of a field, directive, or fragment spread. -/
   | argument (index : Nat)
-  /-- The directive at `index` of a definition, selection, or variable
-  definition. -/
+  /-- The directive at `index` of a definition, selection, variable definition,
+  or fragment parameter. -/
   | directive (index : Nat)
-  /-- The value of an argument or object field. A variable definition's default
-  is reached by `.defaultValue` directly. -/
+  /-- The value of an argument or object field. A variable or parameter
+  definition's default is reached by `.defaultValue` directly. -/
   | value
   /-- The variable definition at `index` of an operation. -/
   | variableDefinition (index : Nat)
-  /-- The declared type of a variable definition. -/
+  /-- The parameter at `index` of a fragment definition. -/
+  | parameter (index : Nat)
+  /-- The declared type of a variable or parameter definition. -/
   | typeRef
   /-- The type nested inside a list or non-null type. -/
   | innerType
-  /-- The default value of a variable definition. -/
+  /-- The default value of a variable or parameter definition. -/
   | defaultValue
   /-- The element at `index` of a list value. -/
   | listItem (index : Nat)
@@ -247,7 +253,8 @@ private def parseOperationDefinition :
           let (variableDefinitions, variablePositions, tokens₂) ←
             match tokens₁ with
             | token :: rest =>
-                if token.isPunctuator '(' then parseVariableDefinitions n capture rest
+                if token.isPunctuator '(' then
+                  parseVariableDefinitions (fun index => .variableDefinition index) n capture rest
                 else .ok ([], Capture.empty, tokens₁)
             | [] => .ok ([], Capture.empty, [])
           let (directives, directivePositions, tokens₃) ←
@@ -276,8 +283,16 @@ private def parseFragmentDefinition :
         | .name name =>
             if name = "on" then
               .error ⟨"'on' is not a valid fragment name", token.position⟩
-            else
-              match rest with
+            else do
+              let (parameters, parameterPositions, afterParameters) ←
+                match rest with
+                | token :: parameterRest =>
+                    if token.isPunctuator '(' then
+                      parseVariableDefinitions (fun index => .parameter index)
+                        n capture parameterRest
+                    else .ok ([], Capture.empty, rest)
+                | [] => .ok ([], Capture.empty, [])
+              match afterParameters with
               | onToken :: rest' =>
                   match onToken.kind with
                   | .name "on" =>
@@ -292,29 +307,34 @@ private def parseFragmentDefinition :
                               let positions :=
                                 if capture then
                                   Capture.node start
-                                    (Capture.append directivePositions
-                                      (.under .selectionSet selectionPositions))
+                                    (Capture.append parameterPositions
+                                      (Capture.append directivePositions
+                                        (.under .selectionSet selectionPositions)))
                                 else Capture.empty
-                              .ok (⟨name, typeName, directives, selectionSet⟩, positions, rest4)
+                              .ok (⟨name, parameters, typeName, directives, selectionSet⟩,
+                                positions, rest4)
                           | _ => .error (unexpectedToken typeToken "a type name after 'on'")
                       | [] => .error ⟨"expected a type name after 'on'", SourcePosition.start⟩
                   | _ => .error (unexpectedToken onToken "the 'on' keyword")
               | [] => .error ⟨"expected 'on' after the fragment name", SourcePosition.start⟩
         | _ => .error (unexpectedToken token "a fragment name")
 
-/-- Parse the variable definitions after their opening parenthesis. -/
-private def parseVariableDefinitions :
+/-- Parse a variable-definition or fragment-parameter list after its opening
+parenthesis. `step` builds the capture step for an entry at `index`: a
+`.variableDefinition` for an operation or a `.parameter` for a fragment. -/
+private def parseVariableDefinitions (step : Nat → LocationStep) :
     Nat → Bool → List Token → Except ParseError (ParseResult (List VariableDefinition))
   | 0, _, tokens => .error (parserBudgetError tokens)
   | n + 1, capture, tokens => do
       let (definition, definitionPositions, rest) ← parseVariableDefinition n capture tokens
       let positions :=
-        if capture then .under (.variableDefinition 0) definitionPositions else Capture.empty
-      parseVariableDefinitionsTail n capture rest [definition] positions
+        if capture then .under (step 0) definitionPositions else Capture.empty
+      parseVariableDefinitionsTail step n capture rest [definition] positions
         (if capture then 1 else 0)
 
-/-- Parse further variable definitions up to the closing parenthesis. -/
-private def parseVariableDefinitionsTail :
+/-- Parse further variable definitions or fragment parameters up to the closing
+parenthesis. -/
+private def parseVariableDefinitionsTail (step : Nat → LocationStep) :
     Nat → Bool → List Token → List VariableDefinition → Capture → Nat →
       Except ParseError (ParseResult (List VariableDefinition))
   | 0, _, _, _, _, _ => .error (parserBudgetError ([]))
@@ -328,9 +348,9 @@ private def parseVariableDefinitionsTail :
             parseVariableDefinition n capture tokens
           let positions' :=
             if capture then
-              Capture.append positions (.under (.variableDefinition index) definitionPositions)
+              Capture.append positions (.under (step index) definitionPositions)
             else positions
-          parseVariableDefinitionsTail n capture rest' (definition :: acc) positions'
+          parseVariableDefinitionsTail step n capture rest' (definition :: acc) positions'
             (if capture then index + 1 else index)
 
 /-- Parse one variable definition. -/
@@ -759,10 +779,14 @@ private def parseSelection :
                         | _ => .error (unexpectedToken typeToken "a type name after 'on'")
                     | [] => .error ⟨"expected a type name after 'on'", SourcePosition.start⟩
                 | .name fragmentName => do
+                    let (arguments, argumentPositions, afterArguments) ←
+                      parseArgumentsOptional n capture false rest'
                     let (directives, directivePositions, rest'') ←
-                      parseDirectives n capture false 0 rest'
-                    .ok (.fragmentSpread ⟨fragmentName, directives⟩,
-                      (if capture then Capture.node token.position directivePositions
+                      parseDirectives n capture false 0 afterArguments
+                    .ok (.fragmentSpread ⟨fragmentName, arguments, directives⟩,
+                      (if capture then
+                        Capture.node token.position
+                          (Capture.append argumentPositions directivePositions)
                        else Capture.empty),
                       rest'')
                 | .punctuator '@' => do
@@ -894,7 +918,9 @@ def parseFragmentDefinition :
 /-- Parse the variable definitions after their opening parenthesis. -/
 def parseVariableDefinitions :
     Nat → List Token → Except ParseError (List VariableDefinition × List Token) :=
-  fun n tokens => structuralResult (Parser.parseVariableDefinitions n false tokens)
+  fun n tokens =>
+    structuralResult
+      (Parser.parseVariableDefinitions (fun index => .variableDefinition index) n false tokens)
 
 /-- Parse further variable definitions up to the closing parenthesis. -/
 def parseVariableDefinitionsTail :
@@ -902,7 +928,8 @@ def parseVariableDefinitionsTail :
       Except ParseError (List VariableDefinition × List Token) :=
   fun n tokens acc =>
     structuralResult
-      (Parser.parseVariableDefinitionsTail n false tokens acc Capture.empty 0)
+      (Parser.parseVariableDefinitionsTail (fun index => .variableDefinition index)
+        n false tokens acc Capture.empty 0)
 
 /-- Parse one variable definition. -/
 def parseVariableDefinition :
