@@ -16,7 +16,7 @@ No mock or fake is used: the codec is pure and deterministic over tracked local 
 
 ## Focused commands
 
-From the repository root `/home/maren/.omp/agent/work-dag/sc-graphql-lean/M2`:
+From the repository root:
 
 ```
 nix develop "path:$PWD" -c lake build
@@ -29,8 +29,7 @@ nix develop "path:$PWD" -c ./tests/schema-module/.lake/build/bin/schema-module-c
 
 Nominated pre-item base revision: `62a0e8f2f3c1d5cce94b2a777a21914fb295bb89` (the C1 pre-item
 state; the C1 implementation sits in the worktree uncommitted). All base observation commands
-below ran in the worktree `/home/maren/.omp/agent/work-dag/sc-graphql-lean/M2` against that
-revision; no cut was staged.
+below ran in the item worktree against that revision; no cut was staged.
 
 Worktree state observed:
 
@@ -686,8 +685,8 @@ the same base. No cut was staged.
 ## C4 base observation (SM19–SM20)
 
 Nominated pre-item base revision: `ab3afe1cc05c7159f306332e66d523467cb269fa` (the C3 tip).
-All base observation commands below ran in the worktree
-`/home/maren/.omp/agent/work-dag/sc-graphql-lean/M2` against that revision; no cut was staged.
+All base observation commands below ran in the item worktree against that revision; no cut was
+staged.
 
 Worktree state observed at `ab3afe1cc05c7159f306332e66d523467cb269fa`:
 
