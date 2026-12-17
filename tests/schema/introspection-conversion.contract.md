@@ -76,3 +76,25 @@ references, a two-member union, and the four explicitly written built-in directi
 Both operands bind to their tracked file contents — the left side is the conversion of the JSON
 fixture's bytes, the right side is the parse of the SDL twin's bytes — asserted as
 parsed-structure equality, not token presence.
+
+### IC4
+
+Boundary action: the consumer holds the tracked fixture files at the repository root —
+`fixtures/schema/introspection/service-neutral.json` and
+`fixtures/schema/introspection/service-neutral.graphql` — converts the introspection result with
+`GraphQL.Schema.Introspection.fromIntrospection` and parses its SDL twin with
+`GraphQL.Schema.SDL.parse`, parses executable operations with
+`GraphQL.Language.Parser.parseLocated`, and validates each operation under both schemas with
+`GraphQL.Validation.validate`, exercised by `tests/schema/introspection/Check.lean` case
+`checkValidationAgreement` ("Validation agrees under the converted and SDL-parsed schemas"). The
+valid fixture operation exercises the fixture surface (a variable for the `@oneOf` input
+`ChoiceInput` hitting `lookup`, an object-literal variable default for `FilterInput` feeding
+`entries`, and nested `[Entry!]!` selections); the invalid operation selects the undeclared Query
+field `missingField`.
+
+Then: for the valid fixture operation, both validations return `.ok ()`; for the invalid
+operation, both return `.error` with exactly equal `ValidationError` payloads (`expectEq` — the
+error type derives `DecidableEq`). Both validations bind to the same located document and to their
+respective schema operands (conversion of the tracked JSON fixture, `SDL.parse` of the tracked SDL
+twin), and the assertion compares the full validation results, not their bare error-ness, on the
+refusal case.

@@ -1,5 +1,7 @@
 import GraphQL.Schema.Introspection
 import GraphQL.Schema.SDL
+import GraphQL.Language.Located
+import GraphQL.Validation
 import Lean.Data.Json
 
 /-!
@@ -8,7 +10,8 @@ import Lean.Data.Json
 Actor: a downstream Lean consumer decoding a GraphQL introspection result.
 
 Boundary: the public `GraphQL.Schema.Introspection.fromIntrospection` and its typed
-`IntrospectionError` diagnostics.
+`IntrospectionError` diagnostics, checked against `GraphQL.Schema.SDL.parse` and
+`GraphQL.Validation.validate`.
 
 The breadth case supplies one inline introspection document covering all six type kinds, fields
 and arguments, implemented interfaces, union members, enum values with and without a deprecation
@@ -18,17 +21,20 @@ references, and object-literal default values, and observes the converted `Schem
 hand-written expected model. The document-shape case observes the response-envelope and
 `__schema`-wrapper forms. The fixture-agreement case reads the tracked service-neutral
 introspection document and its SDL twin and observes the converted schema equal to the
-SDL-parsed one. The refusal cases observe the exact `IntrospectionError` constructor and JSON
-location for a missing `__schema`, a non-object document, an unknown type kind, an unresolved
-type reference, and an unparseable default-value string. The conversion is pure and
-deterministic; no clock or network is involved, and the only file reads are the two tracked
-local fixtures. Every case runs, and the process exits nonzero only after all of them have
-reported.
+SDL-parsed one. The validation-agreement case parses a valid and an invalid operation from the
+fixture's surface with `GraphQL.Language.parseLocated` and observes that
+`GraphQL.Validation.validate` accepts the valid operation under both schemas and reports the
+same refusal for the invalid one. The refusal cases observe the exact `IntrospectionError`
+constructor and JSON location for a missing `__schema`, a non-object document, an unknown type
+kind, an unresolved type reference, and an unparseable default-value string. The conversion is
+pure and deterministic; no clock or network is involved, and the only file reads are the two
+tracked local fixtures. Every case runs, and the process exits nonzero only after all of them
+have reported.
 -/
 
 open GraphQL.Schema
 open GraphQL.Schema.Introspection
-open GraphQL.Language (Directive TypeRef Value)
+open GraphQL.Language (Directive LocatedDocument TypeRef Value)
 open Lean (Json)
 
 /-! ## Shared helpers -/
@@ -385,9 +391,10 @@ private def checkDocumentShapes : Except String Unit := do
 
 /-! ## Fixture agreement -/
 
-/-- The consumer reads the tracked introspection document and SDL twin and observes their
-schemas are equal. -/
-private def checkServiceNeutralFixtures (jsonText sdlText : String) : Except String Unit := do
+/-- Convert the tracked introspection fixture and parse its SDL twin, reporting either refusal
+as the case's failure. -/
+private def convertAndParseFixtures (jsonText sdlText : String) :
+    Except String (Schema × Schema) := do
   let json ← parseJson "the tracked introspection fixture" jsonText
   let converted ←
     match fromIntrospection json with
@@ -400,7 +407,73 @@ private def checkServiceNeutralFixtures (jsonText sdlText : String) : Except Str
         .error s!"the tracked SDL twin was refused: {error.message} at line \
           {error.position.line}, column {error.position.column}"
     | .ok schema => .ok schema
+  .ok (converted, parsed)
+
+/-- The consumer reads the tracked introspection document and SDL twin and observes their
+schemas are equal. -/
+private def checkServiceNeutralFixtures (jsonText sdlText : String) : Except String Unit := do
+  let (converted, parsed) ← convertAndParseFixtures jsonText sdlText
   expectBEq "the introspection fixture's schema against its SDL twin" converted parsed
+
+/-! ## Validation agreement -/
+
+/-- A valid fixture operation exercising the fixture surface: a one-of selector argument, an
+object-literal variable default, a nested list return, and fields from the converted model. -/
+private def validFixtureOperation : String :=
+  r#"query LookupEntry(
+  $choice: ChoiceInput!
+  $filter: FilterInput = {term: "all", active: true}
+) {
+  lookup(choice: $choice) {
+    id
+    name
+    kind
+  }
+  entries(filter: $filter) {
+    id
+    createdAt
+    category { id name }
+  }
+}"#
+
+/-- An invalid fixture operation selecting a field the fixture schema does not declare. -/
+private def invalidFixtureOperation : String :=
+  r#"query InvalidQuery {
+  missingField
+}"#
+
+/-- Parse a located operation, reporting a parse failure as the case's failure. -/
+private def parseOperation (what source : String) : Except String LocatedDocument :=
+  match GraphQL.Language.parseLocated source with
+  | .error error =>
+      .error s!"{what}: parseLocated refused the operation: {error.message} at line \
+        {error.position.line}, column {error.position.column}"
+  | .ok located => .ok located
+
+/-- The consumer observes validation agrees under the converted and SDL-parsed schemas for a
+valid operation and for an invalid operation. -/
+private def checkValidationAgreement (jsonText sdlText : String) : Except String Unit := do
+  let (converted, parsed) ← convertAndParseFixtures jsonText sdlText
+  let validLocated ← parseOperation "the valid fixture operation" validFixtureOperation
+  match GraphQL.Validation.validate converted validLocated,
+      GraphQL.Validation.validate parsed validLocated with
+  | .ok (), .ok () => .ok ()
+  | .error error, _ =>
+      .error s!"the valid fixture operation was refused under the converted schema: \
+        {repr error}"
+  | _, .error error =>
+      .error s!"the valid fixture operation was refused under the SDL-parsed schema: \
+        {repr error}"
+  let invalidLocated ← parseOperation "the invalid fixture operation" invalidFixtureOperation
+  match GraphQL.Validation.validate converted invalidLocated,
+      GraphQL.Validation.validate parsed invalidLocated with
+  | .error convertedError, .error parsedError =>
+      expectEq "the invalid fixture operation's refusal under both schemas"
+        convertedError parsedError
+  | .ok (), _ =>
+      .error "the invalid fixture operation was accepted under the converted schema"
+  | _, .ok () =>
+      .error "the invalid fixture operation was accepted under the SDL-parsed schema"
 
 /-! ## Typed refusals -/
 
@@ -475,20 +548,23 @@ private def checkMalformedDefaultValue : Except String Unit := do
 def main : IO Unit := do
   let jsonFixture ← readFixture introspectionFixturePath
   let sdlFixture ← readFixture sdlFixturePath
-  let fixtureCase : Except String Unit :=
+  let fixtureCases : Except String Unit × Except String Unit :=
     match jsonFixture with
-    | .error message => .error message
+    | .error message => (.error message, .error message)
     | .ok jsonText =>
         match sdlFixture with
-        | .error message => .error message
-        | .ok sdlText => checkServiceNeutralFixtures jsonText sdlText
+        | .error message => (.error message, .error message)
+        | .ok sdlText =>
+            (checkServiceNeutralFixtures jsonText sdlText,
+             checkValidationAgreement jsonText sdlText)
   let checks : List (String × Except String Unit) :=
     [ ("An inline introspection document covering every carried surface converts to the expected
         schema", checkBroadConversion)
     , ("The envelope and wrapper document shapes convert to the same schema",
         checkDocumentShapes)
     , ("The tracked service-neutral introspection fixture agrees with its SDL twin",
-        fixtureCase)
+        fixtureCases.1)
+    , ("Validation agrees under the converted and SDL-parsed schemas", fixtureCases.2)
     , ("A document without __schema is refused as missingSchema", checkMissingSchema)
     , ("A non-object document is refused as notObject", checkNonObjectDocument)
     , ("An unknown type kind is refused as badTypeKind", checkUnknownTypeKind)
