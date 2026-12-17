@@ -19,6 +19,14 @@
  *        subscribe under the reused id
  *   ws8  acknowledge, report the finished-op subscribe, send its complete, report any text
  *        while draining to the close
+ *   ws9  acknowledge, report mux-a and mux-b subscribes, send next mux-a, next mux-b, next
+ *        mux-a, complete mux-a, complete mux-b, then drain to the close
+ *   ws10 acknowledge, report the bounded-op subscribe, send three nexts for it, then drain
+ *   ws11 acknowledge, report the pump-cancel-op subscribe and its complete, report the
+ *        pump-second-op subscribe, send one next for it, then drain
+ *   ws12 serve two sequential connections: each acknowledges, reports the resub-op subscribe,
+ *        sends one next for it (resub-1 on the first connection, resub-2 on the second), and
+ *        drains to the close
  *
  * Output rows: `PORT <port>`, `PROTOCOL <offered subprotocol>`, `TEXT <hex octets>`,
  * `CLOSE <code> <hex reason>`, and `ERROR <detail>` before a nonzero exit.
@@ -27,7 +35,7 @@
  * an ERROR rather than accepted. The accept value is derived from the parsed `Sec-WebSocket-Key`.
  *
  * Usage:
- *   peer <ws1|ws2|ws3|ws4|ws5|ws6|ws7|ws8>
+ *   peer <ws1|ws2|ws3|ws4|ws5|ws6|ws7|ws8|ws9|ws10|ws11|ws12>
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -325,6 +333,25 @@ static int send_frame(int fd, int opcode, const unsigned char *payload, size_t l
 
 static int send_text(int fd, const char *text) {
   return send_frame(fd, 0x1, (const unsigned char *)text, strlen(text));
+}
+
+static int send_next_payload(int fd, const char *id, const char *payload) {
+  char text[1024];
+  int written = snprintf(text, sizeof(text),
+                         "{\"type\":\"next\",\"id\":\"%s\",\"payload\":%s}", id, payload);
+  if (written <= 0 || (size_t)written >= sizeof(text)) {
+    return -1;
+  }
+  return send_text(fd, text);
+}
+
+static int send_complete_id(int fd, const char *id) {
+  char text[256];
+  int written = snprintf(text, sizeof(text), "{\"type\":\"complete\",\"id\":\"%s\"}", id);
+  if (written <= 0 || (size_t)written >= sizeof(text)) {
+    return -1;
+  }
+  return send_text(fd, text);
 }
 
 static int recv_frame(int fd, Frame *out) {
@@ -674,6 +701,161 @@ static int serve_ws8(int fd) {
   return drain_until_close(fd);
 }
 
+static int serve_ws9(int fd) {
+  if (next_text(fd) != 0) {
+    return -1;
+  }
+  if (send_text(fd, ack_message) != 0) {
+    return -1;
+  }
+  if (next_text(fd) != 0) {
+    return -1;
+  }
+  if (next_text(fd) != 0) {
+    return -1;
+  }
+  if (send_next_payload(fd, "mux-a", "{\"data\":{\"result\":\"mux-a-1\"}}") != 0) {
+    return -1;
+  }
+  if (send_next_payload(fd, "mux-b", "{\"data\":{\"result\":\"mux-b-1\"}}") != 0) {
+    return -1;
+  }
+  if (send_next_payload(fd, "mux-a", "{\"data\":{\"result\":\"mux-a-2\"}}") != 0) {
+    return -1;
+  }
+  if (send_complete_id(fd, "mux-a") != 0) {
+    return -1;
+  }
+  if (send_complete_id(fd, "mux-b") != 0) {
+    return -1;
+  }
+  return drain_until_close(fd);
+}
+
+static int serve_ws10(int fd) {
+  if (next_text(fd) != 0) {
+    return -1;
+  }
+  if (send_text(fd, ack_message) != 0) {
+    return -1;
+  }
+  if (next_text(fd) != 0) {
+    return -1;
+  }
+  if (send_next_payload(fd, "bounded-op", "{\"data\":{\"result\":\"bounded-1\"}}") != 0) {
+    return -1;
+  }
+  if (send_next_payload(fd, "bounded-op", "{\"data\":{\"result\":\"bounded-2\"}}") != 0) {
+    return -1;
+  }
+  if (send_next_payload(fd, "bounded-op", "{\"data\":{\"result\":\"bounded-3\"}}") != 0) {
+    return -1;
+  }
+  return drain_until_close(fd);
+}
+
+static int serve_ws11(int fd) {
+  if (next_text(fd) != 0) {
+    return -1;
+  }
+  if (send_text(fd, ack_message) != 0) {
+    return -1;
+  }
+  if (next_text(fd) != 0) {
+    return -1;
+  }
+  if (next_text(fd) != 0) {
+    return -1;
+  }
+  if (next_text(fd) != 0) {
+    return -1;
+  }
+  if (send_next_payload(fd, "pump-second-op", "{\"data\":{\"result\":\"second-1\"}}") != 0) {
+    return -1;
+  }
+  return drain_until_close(fd);
+}
+
+/* One connection of the ws12 script: upgrade, acknowledge, report the resub-op subscribe, send
+ * one next carrying `payload`, then drain to the close. */
+static int serve_ws12_connection(int listener, const char *payload) {
+  int fd;
+  do {
+    fd = accept(listener, NULL, NULL);
+  } while (fd < 0 && errno == EINTR);
+  if (fd < 0) {
+    fprintf(stderr, "peer: accept failed: %s\n", strerror(errno));
+    return 1;
+  }
+
+  unsigned char head[HEAD_CAP];
+  size_t head_length = 0;
+  if (read_head(fd, head, sizeof(head), &head_length) != 0) {
+    printf("ERROR the upgrade request head was not read\n");
+    fflush(stdout);
+    close(fd);
+    return 1;
+  }
+  char key[256];
+  if (header_value((const char *)head, "Sec-WebSocket-Key", key, sizeof(key)) != 0) {
+    printf("ERROR the upgrade request carries no Sec-WebSocket-Key\n");
+    fflush(stdout);
+    close(fd);
+    return 1;
+  }
+  char offered[256];
+  int has_protocol =
+      header_value((const char *)head, "Sec-WebSocket-Protocol", offered, sizeof(offered)) == 0;
+  printf("PROTOCOL %s\n", has_protocol ? offered : "<none>");
+  fflush(stdout);
+  char accept[64];
+  if (accept_key(key, accept, sizeof(accept)) != 0) {
+    printf("ERROR the accept value was not computed\n");
+    fflush(stdout);
+    close(fd);
+    return 1;
+  }
+  const char *selected = has_protocol ? offered : NULL;
+  if (send_upgrade(fd, accept, selected) != 0) {
+    fprintf(stderr, "peer: the upgrade response was not written\n");
+    close(fd);
+    return 1;
+  }
+
+  if (next_text(fd) != 0) {
+    close(fd);
+    return 1;
+  }
+  if (send_text(fd, ack_message) != 0) {
+    close(fd);
+    return 1;
+  }
+  if (next_text(fd) != 0) {
+    close(fd);
+    return 1;
+  }
+  if (send_next_payload(fd, "resub-op", payload) != 0) {
+    close(fd);
+    return 1;
+  }
+  int status = drain_until_close(fd);
+  close(fd);
+  return status;
+}
+
+static int serve_ws12_pair(int listener) {
+  if (serve_ws12_connection(listener, "{\"data\":{\"result\":\"resub-1\"}}") != 0) {
+    close(listener);
+    return 1;
+  }
+  if (serve_ws12_connection(listener, "{\"data\":{\"result\":\"resub-2\"}}") != 0) {
+    close(listener);
+    return 1;
+  }
+  close(listener);
+  return 0;
+}
+
 /* ------------------------------------------------------------------------------------------- */
 /* Entry point.                                                                                */
 /* ------------------------------------------------------------------------------------------- */
@@ -681,7 +863,7 @@ static int serve_ws8(int fd) {
 int main(int argc, char **argv) {
   const char *mode;
   if (argc != 2) {
-    fprintf(stderr, "usage: peer <ws1|ws2|ws3|ws4|ws5|ws6|ws7|ws8>\n");
+    fprintf(stderr, "usage: peer <ws1|ws2|ws3|ws4|ws5|ws6|ws7|ws8|ws9|ws10|ws11|ws12>\n");
     return 2;
   }
   mode = argv[1];
@@ -715,6 +897,10 @@ int main(int argc, char **argv) {
   }
   printf("PORT %d\n", (int)ntohs(address.sin_port));
   fflush(stdout);
+
+  if (strcmp(mode, "ws12") == 0) {
+    return serve_ws12_pair(listener);
+  }
 
   int fd;
   do {
@@ -782,6 +968,12 @@ int main(int argc, char **argv) {
     status = serve_ws7(fd);
   } else if (strcmp(mode, "ws8") == 0) {
     status = serve_ws8(fd);
+  } else if (strcmp(mode, "ws9") == 0) {
+    status = serve_ws9(fd);
+  } else if (strcmp(mode, "ws10") == 0) {
+    status = serve_ws10(fd);
+  } else if (strcmp(mode, "ws11") == 0) {
+    status = serve_ws11(fd);
   } else {
     printf("ERROR unknown script %s\n", mode);
     fflush(stdout);

@@ -1,4 +1,5 @@
 import GraphQL.Protocol.Ws
+import GraphQL.Protocol.Ws.Pull
 import TransportWsStd
 import Lean
 
@@ -39,10 +40,17 @@ The compiler startup retry, exercised with an injected first signal failure:
   transport-ws-check --compiler-startup-timeout-check
 The reaped status of a failed signal, exercised with a live child and an injected failure:
   transport-ws-check --compiler-reaped-child-check
+
+The pull-handle cases (`WS9`–`WS12`) drive the exported `TransportWsStd.PullHandle` surface: one
+caller-loop pump performs each single receive, subscriptions deliver through bounded queues and
+pure pulls, cancellation completes only the targeted operation, and a caller-triggered reconnect
+opens a fresh connection and resubscribes the active operations as fresh subscriptions without
+carrying queued results across.
 -/
 
 open Lean (Json)
 open GraphQL.Protocol.Ws
+open GraphQL.Protocol.Ws.Pull
 
 namespace TransportWsCheck
 
@@ -859,6 +867,107 @@ private def closeSession (session : TransportWsStd.Session) : IO Unit := do
   | .error error => throw (IO.userError s!"the session closes the connection: {error}")
   | .ok _ => pure ()
 
+/-! ## Pull handle operations -/
+
+/-- Open a pull handle on the peer's URL, observe the subprotocol offer and the initial
+`connection_init` row, and return the acknowledged handle. -/
+private def openVerifiedHandle (peer : Peer) : IO TransportWsStd.PullHandle := do
+  let handle ←
+    match ← TransportWsStd.PullHandle.open checkConfig
+        s!"ws://127.0.0.1:{peer.port}/graphql" with
+    | .error error => throw (IO.userError s!"the pull handle opens and acknowledges: {error}")
+    | .ok handle => pure handle
+  let protocolRow ← peer.nextLine
+  expectEq "the peer observes the graphql-transport-ws subprotocol offer"
+    s!"PROTOCOL {TransportWsStd.subprotocol}" protocolRow
+  expectText peer "the peer observes connection_init with no payload" (.connectionInit none)
+  pure handle
+
+private def pullSubscribe (handle : TransportWsStd.PullHandle) (id : String)
+    (payload : SubscribePayload) (capacity : Nat := defaultCapacity) :
+    IO TransportWsStd.PullHandle := do
+  match ← TransportWsStd.PullHandle.subscribe handle id payload capacity with
+  | .error error => throw (IO.userError s!"the pull handle subscribes {id}: {error}")
+  | .ok handle => pure handle
+
+private def cancelPull (handle : TransportWsStd.PullHandle) (id : String) :
+    IO TransportWsStd.PullHandle := do
+  match ← TransportWsStd.PullHandle.cancel handle id with
+  | .error error => throw (IO.userError s!"the pull handle cancels {id}: {error}")
+  | .ok handle => pure handle
+
+private def closePullHandle (handle : TransportWsStd.PullHandle) : IO Unit := do
+  match ← TransportWsStd.PullHandle.close handle with
+  | .error error => throw (IO.userError s!"the pull handle closes the connection: {error}")
+  | .ok _ => pure ()
+
+private def pumpOnce (handle : TransportWsStd.PullHandle) (detail : String) :
+    IO (TransportWsStd.PullHandle × TransportWsStd.PumpStep) := do
+  match ← TransportWsStd.PullHandle.pump handle with
+  | .error error => throw (IO.userError s!"{detail}: pump ended as {error}")
+  | .ok pair => pure pair
+
+private def expectPumpEnqueued (detail : String) (id : String)
+    (step : TransportWsStd.PumpStep) : IO Unit :=
+  match step with
+  | .message (.enqueued _ actual) => expectEq detail id actual
+  | _ => throw (IO.userError s!"{detail}: the pump did not report an enqueued result for {id}")
+
+private def expectPumpCompleted (detail : String) (id : String)
+    (step : TransportWsStd.PumpStep) : IO Unit :=
+  match step with
+  | .message (.completed _ actual) => expectEq detail id actual
+  | _ => throw (IO.userError s!"{detail}: the pump did not report completion for {id}")
+
+private def expectPumpOverflow (detail : String) (id : String)
+    (step : TransportWsStd.PumpStep) : IO Unit :=
+  match step with
+  | .message (.overflow _ actual) => expectEq detail id actual
+  | _ => throw (IO.userError s!"{detail}: the pump did not report overflow for {id}")
+
+private def pullDelivered (handle : TransportWsStd.PullHandle) (id : String) (detail : String)
+    (expected : Json) : IO TransportWsStd.PullHandle := do
+  let (handle, outcome) := TransportWsStd.PullHandle.pull handle id
+  match outcome with
+  | .delivered _ payload =>
+    unless expected == payload do
+      throw (IO.userError
+        s!"{detail}: expected {expected.compress}, got {payload.compress}")
+    pure handle
+  | _ => throw (IO.userError s!"{detail}: the pull did not deliver a queued result")
+
+private def pullCompleted (handle : TransportWsStd.PullHandle) (id : String) (detail : String) :
+    IO TransportWsStd.PullHandle := do
+  let (handle, outcome) := TransportWsStd.PullHandle.pull handle id
+  match outcome with
+  | .completed _ => pure handle
+  | _ => throw (IO.userError s!"{detail}: the pull did not report completion")
+
+private def pullOverflow (handle : TransportWsStd.PullHandle) (id : String) (detail : String) :
+    IO TransportWsStd.PullHandle := do
+  let (handle, outcome) := TransportWsStd.PullHandle.pull handle id
+  match outcome with
+  | .overflow _ => pure handle
+  | _ => throw (IO.userError s!"{detail}: the pull did not report overflow")
+
+private def pullCancelled (handle : TransportWsStd.PullHandle) (id : String) (detail : String) :
+    IO TransportWsStd.PullHandle := do
+  let (handle, outcome) := TransportWsStd.PullHandle.pull handle id
+  match outcome with
+  | .cancelled _ => pure handle
+  | _ => throw (IO.userError s!"{detail}: the pull did not report cancellation")
+
+private def pullIdle (handle : TransportWsStd.PullHandle) (id : String) (detail : String) :
+    IO TransportWsStd.PullHandle := do
+  let (handle, outcome) := TransportWsStd.PullHandle.pull handle id
+  match outcome with
+  | .idle _ => pure handle
+  | _ => throw (IO.userError s!"{detail}: the pull did not report the queue idle")
+
+private def expectCloseCode (peer : Peer) (code : Nat) : IO Unit := do
+  let row ← peer.nextLine
+  expectEq "the peer observes the close frame's code" s!"CLOSE {code}" row
+
 /-- Connect, observe the offered subprotocol, and complete the init/ack handshake on a fresh
 session. -/
 private def readySession (peer : Peer) : IO TransportWsStd.Session := do
@@ -898,6 +1007,27 @@ private def nextPayload : Json :=
 
 private def probePayload : Json :=
   Json.mkObj [("nonce", Json.str "liveness-7")]
+
+private def muxSubscribeOne : SubscribePayload :=
+  { query := "subscription MuxStreamA { muxA { id } }" }
+
+private def muxSubscribeTwo : SubscribePayload :=
+  { query := "subscription MuxStreamB { muxB { id } }" }
+
+private def boundedSubscribe : SubscribePayload :=
+  { query := "subscription BoundedStream { bounded { id } }" }
+
+private def cancelSubscribe : SubscribePayload :=
+  { query := "subscription CancelStream { cancelStream { id } }" }
+
+private def secondSubscribe : SubscribePayload :=
+  { query := "subscription SecondStream { secondStream { id } }" }
+
+private def resubSubscribe : SubscribePayload :=
+  { query := "subscription ResubStream { resubStream { id } }" }
+
+private def taggedResult (mark : String) : Json :=
+  Json.mkObj [("data", Json.mkObj [("result", Json.str mark)])]
 
 /-! ## Cases -/
 
@@ -1076,6 +1206,113 @@ private def caseWs8 : IO Unit :=
     | .ok _ => pure ()
     expectClose peer code reason
 
+/-- Two subscriptions share one pump: three results and two completions are received through
+five pump calls, then each subscription pulls its own results in order and its completion. -/
+private def caseWs9 : IO Unit :=
+  withPeer 60000 "WS9" "ws9" fun peer => do
+    let handle ← openVerifiedHandle peer
+    let handle ← pullSubscribe handle "mux-a" muxSubscribeOne
+    expectText peer "the peer observes the mux-a subscription"
+      (.subscribe "mux-a" muxSubscribeOne)
+    let handle ← pullSubscribe handle "mux-b" muxSubscribeTwo
+    expectText peer "the peer observes the mux-b subscription"
+      (.subscribe "mux-b" muxSubscribeTwo)
+    let (handle, first) ← pumpOnce handle "the first pumped message"
+    expectPumpEnqueued "the pump enqueues the first mux-a result" "mux-a" first
+    let (handle, second) ← pumpOnce handle "the second pumped message"
+    expectPumpEnqueued "the pump enqueues the mux-b result" "mux-b" second
+    let (handle, third) ← pumpOnce handle "the third pumped message"
+    expectPumpEnqueued "the pump enqueues the second mux-a result" "mux-a" third
+    let (handle, fourth) ← pumpOnce handle "the fourth pumped message"
+    expectPumpCompleted "the pump reports completion of mux-a" "mux-a" fourth
+    let (handle, fifth) ← pumpOnce handle "the fifth pumped message"
+    expectPumpCompleted "the pump reports completion of mux-b" "mux-b" fifth
+    let handle ← pullDelivered handle "mux-a" "mux-a pulls its first result"
+      (taggedResult "mux-a-1")
+    let handle ← pullDelivered handle "mux-a" "mux-a pulls its second result"
+      (taggedResult "mux-a-2")
+    let handle ← pullCompleted handle "mux-a" "mux-a pulls its completion"
+    let handle ← pullDelivered handle "mux-b" "mux-b pulls its result"
+      (taggedResult "mux-b-1")
+    let handle ← pullCompleted handle "mux-b" "mux-b pulls its completion"
+    closePullHandle handle
+
+/-- A subscription with capacity 2 receives three results: the two fitting results stay queued
+and drain in order, the third is dropped with the typed overflow outcome. -/
+private def caseWs10 : IO Unit :=
+  withPeer 60000 "WS10" "ws10" fun peer => do
+    let handle ← openVerifiedHandle peer
+    let handle ← pullSubscribe handle "bounded-op" boundedSubscribe (capacity := 2)
+    expectText peer "the peer observes the bounded-op subscription"
+      (.subscribe "bounded-op" boundedSubscribe)
+    let (handle, first) ← pumpOnce handle "the first pumped result"
+    expectPumpEnqueued "the first result fits the two-entry queue" "bounded-op" first
+    let (handle, second) ← pumpOnce handle "the second pumped result"
+    expectPumpEnqueued "the second result fits the two-entry queue" "bounded-op" second
+    let (handle, third) ← pumpOnce handle "the third pumped result"
+    expectPumpOverflow "the third result overflows the two-entry queue" "bounded-op" third
+    let handle ← pullDelivered handle "bounded-op" "the queue delivers its first result"
+      (taggedResult "bounded-1")
+    let handle ← pullDelivered handle "bounded-op" "the queue delivers its second result"
+      (taggedResult "bounded-2")
+    let handle ← pullOverflow handle "bounded-op" "the queue reports the dropped third result"
+    closePullHandle handle
+
+/-- Cancelling one subscription sends exactly one complete, reports the typed cancelled outcome,
+and leaves the connection usable for a second subscription that still delivers. -/
+private def caseWs11 : IO Unit :=
+  withPeer 60000 "WS11" "ws11" fun peer => do
+    let handle ← openVerifiedHandle peer
+    let handle ← pullSubscribe handle "pump-cancel-op" cancelSubscribe
+    expectText peer "the peer observes the pump-cancel-op subscription"
+      (.subscribe "pump-cancel-op" cancelSubscribe)
+    let handle ← cancelPull handle "pump-cancel-op"
+    expectText peer "the peer observes exactly one complete for the cancelled operation"
+      (.complete "pump-cancel-op")
+    let handle ← pullCancelled handle "pump-cancel-op"
+      "the cancelled operation reports the typed cancelled outcome"
+    let handle ← pullSubscribe handle "pump-second-op" secondSubscribe
+    expectText peer "the peer observes the pump-second-op subscription on the same connection"
+      (.subscribe "pump-second-op" secondSubscribe)
+    let (handle, step) ← pumpOnce handle "the pumped second operation result"
+    expectPumpEnqueued "the pump enqueues the second operation result" "pump-second-op" step
+    let handle ← pullDelivered handle "pump-second-op" "the second operation delivers its result"
+      (taggedResult "second-1")
+    closePullHandle handle
+
+/-- A caller-triggered reconnect closes the old carrier, opens a fresh connection, handshakes,
+and resubscribes the active operation as a fresh subscription; the result queued on the old
+connection does not cross, and the fresh subscription delivers a new result. -/
+private def caseWs12 : IO Unit :=
+  withPeer 60000 "WS12" "ws12" fun peer => do
+    let handle ← openVerifiedHandle peer
+    let handle ← pullSubscribe handle "resub-op" resubSubscribe
+    expectText peer "the first connection subscribes resub-op"
+      (.subscribe "resub-op" resubSubscribe)
+    let (handle, step) ← pumpOnce handle "the first connection's pumped result"
+    expectPumpEnqueued "the pump enqueues resub-1 on the first connection" "resub-op" step
+    let handle ←
+      match ← TransportWsStd.PullHandle.reconnect handle checkConfig
+          s!"ws://127.0.0.1:{peer.port}/graphql" with
+      | .error error => throw (IO.userError s!"the pull handle reconnects: {error}")
+      | .ok handle => pure handle
+    expectCloseCode peer 1000
+    let protocolRow ← peer.nextLine
+    expectEq "the second connection offers the graphql-transport-ws subprotocol"
+      s!"PROTOCOL {TransportWsStd.subprotocol}" protocolRow
+    expectText peer "the second connection sends connection_init with no payload"
+      (.connectionInit none)
+    expectText peer "the second connection resubscribes resub-op with its original payload"
+      (.subscribe "resub-op" resubSubscribe)
+    let (handle, step) ← pumpOnce handle "the new connection's pumped result"
+    expectPumpEnqueued "the pump enqueues resub-2 on the new connection" "resub-op" step
+    let handle ← pullDelivered handle "resub-op"
+      "the resubscribed operation delivers resub-2 and not resub-1" (taggedResult "resub-2")
+    let handle ← pullIdle handle "resub-op"
+      "no queued result from the old connection crosses the reconnect boundary"
+    closePullHandle handle
+    expectCloseCode peer 1000
+
 /-! ## Entry point -/
 
 private def cases : List (String × IO Unit) :=
@@ -1086,7 +1323,11 @@ private def cases : List (String × IO Unit) :=
   , ("WS5", caseWs5)
   , ("WS6", caseWs6)
   , ("WS7", caseWs7)
-  , ("WS8", caseWs8) ]
+  , ("WS8", caseWs8)
+  , ("WS9", caseWs9)
+  , ("WS10", caseWs10)
+  , ("WS11", caseWs11)
+  , ("WS12", caseWs12) ]
 
 private def caseNames : List String :=
   cases.map (fun entry : String × IO Unit => entry.1)
