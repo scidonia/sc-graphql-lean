@@ -11,7 +11,8 @@ Actor: a package consumer of the codegen executable, and a package consumer of t
 
 Boundary: the built `codegen/.lake/build/bin/codegen` executable, invoked through
 `IO.Process.output` from the repository root, and the generated public decoder, variable encoder,
-and document constant in `GeneratedUserCard`.
+and document constant in `GeneratedUserCard`. The fragment-argument case writes an embedded
+schema and operation into a temporary directory before invoking the CLI.
 
 Every case prints one result and the run exits nonzero when a case does not hold. Compile
 `fixtures/codegen/GeneratedUserCard.lean` into a directory on `LEAN_PATH` before running the
@@ -118,6 +119,37 @@ private def spreadNamed? (selections : List Selection) (name : String) :
     | .fragmentSpread spread =>
       if spread.name == name then some spread else none
     | _ => none
+
+/-- The direct, unaliased field selection named `name`, with its arguments and child selections. -/
+private def fieldSelection? (selections : List Selection) (name : String) :
+    Option (List Argument × List Selection) :=
+  selections.findSome? fun selection =>
+    match selection with
+    | .field alias fieldName arguments _ children =>
+      if alias.isNone && fieldName == name then some (arguments, children.getD []) else none
+    | _ => none
+
+/-- The value of the named argument in an argument list, when present. -/
+private def argumentValue? (arguments : List Argument) (name : String) : Option Value :=
+  (arguments.find? fun argument => argument.name == name).map fun argument => argument.value
+
+/-- The selection set of an unaliased inline fragment with the given type condition and no
+directives, when present. -/
+private def inlineFragmentChildren? (selections : List Selection) (typeCondition : String) :
+    Option (List Selection) :=
+  selections.findSome? fun selection =>
+    match selection with
+    | .inlineFragment (some condition) directives children =>
+      if condition == typeCondition && directives.isEmpty then some children else none
+    | _ => none
+
+/-- The named fragment definition in a parsed document, when present. -/
+private def fragmentNamed? (document : Document) (name : String) : Option FragmentDefinition :=
+  document.definitions.findSome? fun definition =>
+    match definition with
+    | .fragment fragment =>
+      if fragment.name == name then some fragment else none
+    | .operation _ => none
 
 /-- Actor: a package consumer invoking the built executable.
 Boundary: the codegen CLI over the tracked schema and `GetUserCard` operation fixtures, writing
@@ -404,6 +436,62 @@ private def checkUnboundParameterRefusal : IO (Except String Unit) := do
     ]
     pure (expectAll results)
 
+/-- Actor: a package consumer invoking the built executable.
+Boundary: the codegen CLI over an embedded interface schema and a `GetFragmentArguments` operation
+written into a temporary directory, and the emitted `gqlDocument` parsed with `parseLocated`. The
+operation spreads a parameterized fragment from an abstract interface selection, supplying a
+literal to the fragment parameter, and also spreads the same fragment from a concrete object
+selection, supplying an operation variable.
+Outcome: the abstract selection's emitted `... on Item` inline fragment resolves the field
+argument to the spread's literal (`items(flag: true)`), while the emitted `ItemItems` fragment
+definition keeps the parameter reference verbatim (`items(flag: $flagged)`). -/
+private def checkFragmentArgumentSubstitution : IO (Except String Unit) := do
+  let schemaText :=
+    "interface Node {\n  id: ID!\n  items(flag: Boolean!): [String!]!\n}\n\ntype Item implements Node {\n  id: ID!\n  items(flag: Boolean!): [String!]!\n}\n\ntype Query {\n  node: Node\n  item: Item\n}\n"
+  let operationText :=
+    "query GetFragmentArguments($flag: Boolean!) {\n  node {\n    ...ItemItems(flagged: true)\n  }\n  item {\n    ...ItemItems(flagged: $flag)\n  }\n}\n\nfragment ItemItems($flagged: Boolean!) on Item {\n  items(flag: $flagged)\n}\n"
+  IO.FS.withTempDir fun directory => do
+    let schema := directory / "fragment_argument_schema.graphql"
+    let operation := directory / "get_fragment_arguments.graphql"
+    let output := directory / "GetFragmentArguments.lean"
+    IO.FS.writeFile schema schemaText
+    IO.FS.writeFile operation operationText
+    let run ← runCodegen schema.toString operation.toString "GetFragmentArguments" output.toString
+    if run.exitCode != 0 then
+      return .error s!"the CLI exited {run.exitCode}, expected 0: {run.stderr}"
+    if !(← output.pathExists) then
+      return .error s!"the CLI exited 0 but wrote no {output}"
+    let moduleText ← IO.FS.readFile output
+    let emittedDocument ← match extractGqlDocument moduleText with
+      | .ok document => pure document
+      | .error message => return .error message
+    let located ← match parseLocated emittedDocument with
+      | .ok located => pure located
+      | .error error =>
+        return .error s!"the emitted gqlDocument failed to parse at {error.position.line}:{error.position.column}: {error.message}"
+    let operation? := operationNamed? located.document "GetFragmentArguments"
+    let nodeChildren? := operation?.bind fun definition =>
+      (fieldSelection? definition.selectionSet "node").map Prod.snd
+    let inlineChildren? := nodeChildren?.bind fun children =>
+      inlineFragmentChildren? children "Item"
+    let abstractArgument? := inlineChildren?.bind fun children =>
+      (fieldSelection? children "items").bind fun (arguments, _) =>
+        argumentValue? arguments "flag"
+    let concreteArgument? := (fragmentNamed? located.document "ItemItems").bind fun fragment =>
+      (fieldSelection? fragment.selectionSet "items").bind fun (arguments, _) =>
+        argumentValue? arguments "flag"
+    let results : List (Bool × String) := [
+      (match abstractArgument? with
+        | some value => value == .boolean true
+        | none => false,
+        s!"the emitted node Item inline fragment does not carry the resolved literal flag: true; got {repr abstractArgument?} in the emitted document: {emittedDocument}"),
+      (match concreteArgument? with
+        | some value => value == .variable "flagged"
+        | none => false,
+        s!"the emitted ItemItems fragment definition does not carry the parameter reference flag: $flagged verbatim; got {repr concreteArgument?} in the emitted document: {emittedDocument}")
+    ]
+    pure (expectAll results)
+
 def main : IO Unit := do
   let checks : List (String × IO (Except String Unit)) := [
     ("UC1 the parameterized operation emits its document and regenerates the tracked module through the public CLI",
@@ -414,7 +502,9 @@ def main : IO Unit := do
       pure checkUsersShape),
     ("UC4 variable defaults and presence encode distinctly", pure checkVariableEncoding),
     ("UC5 an unbound referenced fragment parameter is refused through the public CLI",
-      checkUnboundParameterRefusal)
+      checkUnboundParameterRefusal),
+    ("UC6 fragment arguments resolve into abstract inline fragments while fragment definitions keep the parameter reference verbatim",
+      checkFragmentArgumentSubstitution)
   ]
   let mut failures := 0
   for (scenario, check) in checks do
