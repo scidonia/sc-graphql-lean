@@ -20,14 +20,14 @@ isolated `git archive` copy to record the assertion red, then run green on the w
 ## Focused commands
 
 From the repository root of the worktree, after the root and codegen builds
-(`nix develop "path:/home/maren/.omp/agent/work-dag/sc-graphql-lean/G4" -c lake build` and
-`nix develop "path:/home/maren/.omp/agent/work-dag/sc-graphql-lean/G4" -c lake -d codegen build`):
+(`nix develop "path:$PWD" -c lake build` and
+`nix develop "path:$PWD" -c lake -d codegen build`):
 
-- Scenario check: `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:/home/maren/.omp/agent/work-dag/sc-graphql-lean/G4" -c lean --run tests/codegen/CheckDirectiveConditions.lean`
+- Scenario check: `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckDirectiveConditions.lean`
 
 The check writes the scratch operations, schemas derived from the tracked schema, generated
-modules, oleans, and assertion programs only into temporary directories. Repository:
-`/home/maren/.omp/agent/work-dag/sc-graphql-lean/G4`. Scenario and fixture paths:
+modules, oleans, and assertion programs only into temporary directories. Repository: the
+worktree root (repository root). Scenario and fixture paths:
 
 - Check file (drafted from this record): `tests/codegen/CheckDirectiveConditions.lean`
 - Tracked schema input: `fixtures/codegen/schema.graphql`

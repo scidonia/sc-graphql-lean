@@ -31,14 +31,14 @@ record the assertion red, then run green on the worktree after the abstract-emis
 ## Focused commands
 
 From the repository root of the worktree, after the root and codegen builds
-(`nix develop "path:/home/maren/.omp/agent/work-dag/sc-graphql-lean/G4" -c lake build` and
-`nix develop "path:/home/maren/.omp/agent/work-dag/sc-graphql-lean/G4" -c lake -d codegen build`):
+(`nix develop "path:$PWD" -c lake build` and
+`nix develop "path:$PWD" -c lake -d codegen build`):
 
-- Scenario check: `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:/home/maren/.omp/agent/work-dag/sc-graphql-lean/G4" -c lean --run tests/codegen/CheckDirectiveAbstract.lean`
+- Scenario check: `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckDirectiveAbstract.lean`
 
 The check writes the scratch schema, operation, generated module, olean, and assertion program
-only into temporary directories. Repository:
-`/home/maren/.omp/agent/work-dag/sc-graphql-lean/G4`. Scenario and fixture paths:
+only into temporary directories. Repository: the worktree root (repository root). Scenario and
+fixture paths:
 
 - Check file (drafted from this record): `tests/codegen/CheckDirectiveAbstract.lean`
 - Scratch schema and operation: embedded in the check and written into a temporary directory

@@ -20,17 +20,17 @@ red run, and the approved contract is pinned green on the final worktree bytes.
 ## Focused commands
 
 From the repository root of the worktree, after the root and codegen builds
-(`nix develop "path:/home/maren/.omp/agent/work-dag/sc-graphql-lean/G4" -c lake build` and
-`nix develop "path:/home/maren/.omp/agent/work-dag/sc-graphql-lean/G4" -c lake -d codegen build`):
+(`nix develop "path:$PWD" -c lake build` and
+`nix develop "path:$PWD" -c lake -d codegen build`):
 
 - Compile the tracked generated module into a temporary directory:
-  `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:/home/maren/.omp/agent/work-dag/sc-graphql-lean/G4" -c lean -o <dir>/GeneratedDirectives.olean fixtures/codegen/GeneratedDirectives.lean`
+  `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean -o <dir>/GeneratedDirectives.olean fixtures/codegen/GeneratedDirectives.lean`
 - Run the tracked pair check:
-  `LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean" nix develop "path:/home/maren/.omp/agent/work-dag/sc-graphql-lean/G4" -c lean --run tests/codegen/CheckDirectives.lean`
+  `LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckDirectives.lean`
 - Tracked-module enumeration and compile check:
-  `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:/home/maren/.omp/agent/work-dag/sc-graphql-lean/G4" -c lean --run tests/codegen/Check.lean`
+  `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/Check.lean`
 
-Repository: `/home/maren/.omp/agent/work-dag/sc-graphql-lean/G4`.
+Repository: the worktree root (repository root).
 
 ## Scenario
 
