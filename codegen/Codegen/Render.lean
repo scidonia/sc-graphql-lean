@@ -675,7 +675,7 @@ private def documentOperation (operation : TypedOperation) : OperationDefinition
       objectEntrySelections object (documentSelection fuel operation)
     | none => []
   { operationType := operationType
-    name := some operation.name
+    name := operation.declaredName
     variableDefinitions := operation.variables.toList.map fun input =>
       { name := input.name
         typeRef := inputTypeRef input.inputType

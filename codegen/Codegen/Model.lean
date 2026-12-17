@@ -4,9 +4,11 @@ import GraphQL.Schema.Type
 /-!
 # `Codegen.Model`
 
-The code-generation model: one selected query or mutation operation is normalized into an
-ordered tree of output shapes, a list of typed variables, and the operation data the document
-text is reconstructed from, and only then rendered as Lean source.
+The code-generation model: one selected query or mutation operation — a named operation chosen
+from a document that declares named operations, or the sole anonymous operation selected under a
+requested name — is normalized into an ordered tree of output shapes, a list of typed variables,
+and the operation data the document text is reconstructed from, and only then rendered as Lean
+source.
 
 The model keeps the facts the generated code needs:
 
@@ -35,7 +37,9 @@ The model keeps the facts the generated code needs:
   omitted non-required field so the server applies its declared default, and keeps a present
   null distinct from an absent member.
 
-The supported boundary is one named query or mutation, object selections, selections on
+The supported boundary is one selected query or mutation — a named operation chosen by name from
+a document that declares named operations, or the sole anonymous operation selected under a
+requested name — object selections, selections on
 abstract interface and union types, the built-in scalars `String`, `ID`, `Boolean`, `Int`, and
 `Float`, custom scalars the caller maps to a Lean type, decoder, and encoder, enums in output
 and variables carrying their declared values, nested nullable and list output, response aliases,
@@ -59,7 +63,8 @@ condition on that variable. A referenced unbound parameter is refused with a dia
 the fragment, the parameter, and the spread rather than being modelled approximately.
 
 Everything outside that boundary is refused with a diagnostic rather than modelled
-approximately: multiple or anonymous operations, subscriptions, recursive input objects,
+approximately: an ambiguous operation choice — several anonymous operations, or an anonymous
+operation alongside named operations — subscriptions, recursive input objects,
 unmapped custom scalars, directives on fragments or fragment spreads, directives other than a
 field-level variable-controlled `@include`/`@skip`, a referenced unbound fragment parameter, and
 a field selected both unconditionally and under a variable condition with different child
@@ -327,7 +332,8 @@ deriving Repr, BEq
 /-- A supported operation: its name, its root object id, its object shapes in dependency order,
 its input object definitions in dependency order, and its variables in declaration order. -/
 structure TypedOperation where
-  /-- The operation name. -/
+  /-- The requested operation name, used for the namespace, module header, and generated
+  identifiers. -/
   name : String
   /-- Whether the operation is a query or a mutation. -/
   operationType : OperationKind := .query
@@ -345,6 +351,8 @@ structure TypedOperation where
   /-- The fragment definitions the operation reaches, in source order, each spread by the
   emitted document. -/
   fragments : Array FragmentDefinition := #[]
+  /-- The operation's declared name in the source document, or `none` when it is anonymous. -/
+  declaredName : Option String := none
 deriving Repr, BEq
 
 /-! ## Merge state -/
@@ -1233,7 +1241,43 @@ private def reachedFragmentDefinitions (fragments : List FragmentDefinition)
   let reached := reachableFragmentNames fragments spreadNames []
   fragments.filter fun fragment => reached.contains fragment.name
 
-/-- Build the model of the named operation in a parsed document. -/
+/-- Whether a string is a GraphQL name: `[_A-Za-z][_0-9A-Za-z]*`, non-empty. -/
+private def isGraphQLName (value : String) : Bool :=
+  match value.toList with
+  | [] => false
+  | first :: rest =>
+    (first == '_' || ('a' <= first && first <= 'z') || ('A' <= first && first <= 'Z')) &&
+      rest.all fun char =>
+        char == '_' || ('a' <= char && char <= 'z') || ('A' <= char && char <= 'Z') ||
+          ('0' <= char && char <= '9')
+
+/-- Select the operation a parsed document supplies under a requested name: the sole operation
+when the document declares one (matching a declared name, or accepting an anonymous operation
+under a GraphQL requested name), or the named operation whose declared name equals the requested
+name when the document declares several named operations. An ambiguous anonymous choice is
+refused. -/
+private def selectOperation (operations : List OperationDefinition) (name : String) :
+    Except String OperationDefinition := do
+  match operations with
+  | [] => .error "the document declares no operation"
+  | [operation] =>
+    match operation.name with
+    | some operationName =>
+      ensure (operationName == name) s!"the operation is named {operationName}, not {name}"
+      .ok operation
+    | none => .ok operation
+  | _ =>
+    let anonymousCount := operations.countP fun operation => operation.name.isNone
+    if anonymousCount == operations.length then
+      .error "the document declares more than one anonymous operation; one anonymous operation alone is supported"
+    else if anonymousCount > 0 then
+      .error "the document declares an anonymous operation alongside named operations; one anonymous operation alone, or named operations selected by name, is supported"
+    else
+      match operations.find? (fun operation => operation.name == some name) with
+      | some operation => .ok operation
+      | none => .error s!"the document declares no operation named {name}"
+
+/-- Build the model of the selected operation in a parsed document. -/
 def buildOperation (schema : Schema) (document : Document) (name : String)
     (scalarMappings : List ScalarMapping := []) :
     Except String TypedOperation := do
@@ -1245,14 +1289,14 @@ def buildOperation (schema : Schema) (document : Document) (name : String)
     match definition with
     | .fragment fragment => some fragment
     | .operation _ => none
-  let operation ← match operations with
-    | [operation] => .ok operation
-    | [] => .error "the document declares no operation"
-    | _ => .error "the document declares more than one operation; one named operation is supported"
+  let operation ← selectOperation operations name
   let kind ← operationKind operation.operationType
   let operationName ← match operation.name with
     | some operationName => .ok operationName
-    | none => .error "the operation is anonymous; a named operation is supported"
+    | none =>
+      ensure (isGraphQLName name)
+        s!"the operation is anonymous; the requested operation name {name} is not a GraphQL name"
+      .ok name
   ensure (operationName == name) s!"the operation is named {operationName}, not {name}"
   ensure operation.directives.isEmpty
     "the operation carries a directive; operation-level directives are not supported"
@@ -1280,6 +1324,7 @@ def buildOperation (schema : Schema) (document : Document) (name : String)
         variables := variables.toArray
         inputObjects := inputState.inputObjects
         abstracts := state.abstracts
-        fragments := reachedFragments.toArray }
+        fragments := reachedFragments.toArray
+        declaredName := operation.name }
 
 end Codegen
