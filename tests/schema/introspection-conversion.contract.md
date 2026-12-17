@@ -1,0 +1,58 @@
+# Schema introspection conversion
+
+Boundary: one invocation of the conversion entry — `GraphQL.Schema.Introspection.fromIntrospection`
+(`Json → Except IntrospectionError Schema`) in `GraphQL/Schema/Introspection.lean`, exercised by
+`tests/schema/introspection/Check.lean`. The actor is a downstream Lean consumer decoding a GraphQL
+introspection result: it parses response text with `Json.parse` and passes the resulting value to
+the public entry point. The conversion accepts `{"data": {"__schema": …}}` and `{"__schema": …}`
+documents and produces the `Schema` model with types of all six kinds, fields and arguments,
+implemented interfaces, union members, enum values, input fields, directive definitions with their
+locations and repeatability, descriptions, deprecation, `specifiedByURL` and `isOneOf` attachments,
+root operation types, and default values. A malformed or unsupported document is refused with a
+typed `IntrospectionError` whose constructor names the refusal class and whose location and detail
+fields name the JSON location it failed at; the rendered `message` names that location too.
+
+## Focused commands
+
+- `nix develop "path:$PWD" -c lake build`
+- `nix develop "path:$PWD" -c lake env lean --run tests/schema/introspection/Check.lean`
+
+### IC1
+
+Boundary action: the consumer parses the broad inline introspection document with `Json.parse` and
+invokes `GraphQL.Schema.Introspection.fromIntrospection` once. The document carries all six type
+kinds — scalars `ID`, `String`, `Int`, `Boolean`, and `DateTime` with `specifiedByURL`; interface
+`Node`; object `Entry` implementing `Node`; union `SearchResult` with member `Entry`; enum `Mode`
+with a deprecated value carrying a reason and one without a reason; input object `Filter` with
+defaulted fields including an object literal; and input object `Choice` with `isOneOf` — together
+with fields and arguments, descriptions, root operation types `Query`, `Mutation`, and
+`Subscription`, nested list and non-null type references, and directive definitions `tag` (all 20
+locations, repeatable, one defaulted argument) and `local`. The consumer also parses two minimal
+documents with `Json.parse` and invokes `fromIntrospection` once on each: the
+`{"data": {"__schema": …}}` envelope and the `{"__schema": …}` wrapper around the same schema
+object.
+
+Then: the broad document converts to a `Schema` equal to the hand-written expected model
+(`expectBEq` whole-value equality over the converted `Schema`), and the envelope and the wrapper
+each convert to the same expected minimal `Schema` — both document shapes produce the identical
+schema value.
+
+### IC2
+
+Boundary action: the consumer parses each inline malformed or unsupported introspection document
+with `Json.parse` and invokes `GraphQL.Schema.Introspection.fromIntrospection` once: a document
+whose `data` object lacks `__schema` (`{"data": {}}`); the empty object `{}`; a bare schema object
+with no `__schema` wrapper but a top-level `types` list; the array document `[]`; a document
+declaring a type of kind `"WEIRD"`; a document whose object `Query` has field `widget` whose type
+reference names the undeclared type `Widget`; and a document whose input object `Filter` has field
+`term` with `defaultValue` `"["`.
+
+Then: each invocation returns `Except.error` matching the exact refusal constructor, JSON location,
+and detail — `missingSchema "data"` for the envelope document without `__schema`;
+`missingSchema "document"` for both the empty object and the bare schema object; `notObject
+"document"` for the array document; `badTypeKind "__schema.types[0].kind" "WEIRD"` for the unknown
+type kind; `unresolvedReference "__schema.types[0].fields[0].type" "Widget"` for the undeclared
+reference; and `malformedValue "__schema.types[0].inputFields[0].defaultValue" "["` for the
+unparseable default value. The rendered `message` for the empty-object `missingSchema` refusal is
+`"document: __schema is missing"`, and for the `notObject` refusal is
+`"document: expected a JSON object"`.

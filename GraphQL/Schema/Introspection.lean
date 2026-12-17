@@ -30,7 +30,7 @@ flag attaches nothing. A scalar's `specifiedByURL` attaches `@specifiedBy(url: â
 object's `isOneOf` attaches `@oneOf`. Directive definitions carry their name, description,
 arguments, repeatability flag, and locations, each location name mapped to its
 `GraphQL.Schema.DirectiveLocation`. A default value arrives as a GraphQL value-literal string
-and is lexed and parsed in constant context with `GraphQL.Language.Parser.parseValue`, requiring
+and is lexed and parsed in constant context with `GraphQL.Language.parseValue`, requiring
 the literal to consume its whole input; an absent or null default value stays `none`.
 
 The conversion materializes exactly the directive definitions the document writes and
