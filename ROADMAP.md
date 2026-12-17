@@ -163,8 +163,10 @@ adapter owns sockets, clocks, executors, and failure classes.
   classification, and the legacy-`application/json` fallback.
 - `GraphQL.Protocol.Sse`: the SSE subscription event payloads (`next`/`complete`/`error`), the
   `text/event-stream` framing, and the SSE-specific POST mapping.
-- `GraphQL.Protocol.Ws`: the `graphql-transport-ws` message codec and the connection/operation
-  state machine, with the subscription handle; no transport and no loop.
+- `GraphQL.Protocol.Ws`: the `graphql-transport-ws` message codec, the connection/operation
+  state machine, the subscription handle, and the pure queue and pull model behind it
+  (`GraphQL.Protocol.Ws.Pull`: a bounded queue per subscription, a typed overflow outcome, and
+  the active register a reconnect resubscribes from); no transport and no loop.
 - `GraphQL.Incremental`: the pure merge for `@defer` / `@stream` payloads, independent of any
   particular transport.
 
@@ -298,9 +300,11 @@ transport is the same thing one level up.
 
 For streaming, `Http.Session.StreamHandle` is the precedent: `streamId?`, `await`, `cancel`,
 `deadline`, and an `unprocessed?` predicate that binds evidence to the stream. The landed GraphQL
-subscription handle has the shape `next` and `close`, with cancellation and deadline left to the
-driver — so the
-caller drives it and the library never owns a thread, a timer, or an executor.
+subscription handle has the shape `subscribe`, `pump`, `pull`, `cancel`, `reconnect`, and
+`close`: the caller's loop pumps the connection's single receive and pulls each subscription's
+queued results, and a caller-triggered `reconnect` opens a fresh connection and resubscribes the
+active operations as fresh subscriptions. The library still never owns a thread, a timer, or an
+executor.
 
 ### 5.2 Streaming is the only genuinely loop-shaped protocol
 
@@ -320,7 +324,8 @@ message and fragment bounds, automatic pong replies to WebSocket control pings, 
 idempotent close handshake. The JSON message codec and the protocol state machine live in the pure
 `GraphQL.Protocol.Ws` core, and `packages/transport-ws-std` drives them over the `websocket-std`
 client and `packages/transport-ws-leanin` over the `websocket-leanin` client, each on a
-caller-owned loop; what remains is the queue-backed pull handle.
+caller-owned loop; the queue-backed pull handle is landed over both (`GraphQL.Protocol.Ws.Pull`,
+driven by `TransportWsStd.PullHandle` and `TransportWsLeanin.PullHandle`).
 
 Control-frame pings are answered inside the client and are not surfaced: the application-visible
 `Message` is text, binary, or close. That split is correct for this protocol. RFC 6455 requires
@@ -346,7 +351,8 @@ The right implementation is:
    protocol message, a local command, a terminal event, or an ACK-deadline expiry;
 2. a thin driver that renders each `send Message` effect through `sendText`, performs `close`,
    schedules the ACK deadline, and serializes its expiry with received messages;
-3. a pull handle for the application over a queue the driver fills.
+3. a pull handle for the application over a queue the driver fills (landed as
+   `GraphQL.Protocol.Ws.Pull` with the two adapters' pull handles).
 
 Keep the timer algebra narrow for v1: an ACK deadline tied to the current handshake, not generic
 timer registration or a heartbeat policy. The machine decides what expiry means; the driver owns
@@ -355,8 +361,10 @@ the clock.
 One receive owner per connection. The clients answer control pings only while a read is being
 pumped, so a pull handle alone provides neither idle liveness nor multiplexed progress: the
 driver must keep one receive outstanding and queue what it delivers. Do not promise independent
-progress for several subscriptions without that pump and an explicit queue policy; both are
-deferred.
+progress for several subscriptions without that pump and an explicit queue policy; the landed
+pull handle supplies both, with a queue capacity fixed per subscription at registration (default
+64), a typed overflow outcome that terminates the subscription after its queued results drain,
+and no blocking and no eviction of earlier results.
 
 Incremental delivery is the same shape: a stream of JSON payloads, each merged into the prior
 response tree. The merge is pure and testable; the read loop belongs to the adapter. Both cores are built as items T2 (WebSocket) and T2b (SSE/incremental) over that pure-merge shape;
@@ -704,15 +712,15 @@ Then, in order:
 | L5 | GraphQL-over-HTTP request/response mapping | L1, L4, `sc-http-lean` |
 | L6 | Code generation for operation types and decoders | L2, L3, L4 |
 | L7 | Pagination helper and connection types | L4 |
-| L8 | Streaming: `graphql-transport-ws` state machine and handle, with the `websocket-std` and `websocket-leanin` adapters landed (the queue-backed pull handle remains) | L1, L4, WebSocket transport |
+| L8 | Streaming: `graphql-transport-ws` state machine, handle, and queue-backed subscription pull handle, landed over the `websocket-std` and `websocket-leanin` adapters | L1, L4, WebSocket transport |
 | L9 | Incremental delivery merge (landed) and multipart reader | L4, streaming transport |
 
 L1–L7 are the library. A protocol-specific client is a separate repository on top of it, not a
 stage here. L8–L9 are optional.
 
-Deferred until there is demand: multiplexed queue policy, active-stream reconnect and
-resubscribe (the SSE adapter offers a caller-triggered fresh open carrying `Last-Event-ID`), the
-`multipart/mixed` reader, macros, pagination conventions, and the server WebSocket integration.
+Deferred until there is demand: resubscribe-on-reconnect for the SSE path (its caller-triggered
+fresh open carries `Last-Event-ID`), the `multipart/mixed` reader, macros, pagination
+conventions, and the server WebSocket integration.
 None is needed to settle the core contracts.
 
 If a server-side subscription path is wanted before the WebSocket server exists, SSE is the
