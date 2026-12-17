@@ -64,7 +64,9 @@ response shape or the generated decoder. A selection on an abstract interface or
 modelled as a common-field shape plus a concrete-specific shape for each selected concrete type,
 discriminated by an injected `__typename`; common fields contributed only inside a
 directive-bearing covering inline fragment or fragment spread are emitted inside that retained
-construct rather than as bare common selections. A query resolves its root through the schema's
+construct rather than as bare common selections, and directive-bearing constructs nested inside
+a narrowing selection of a concrete variant are emitted inside that variant's synthetic inline
+fragment from the variant's recorded entries. A query resolves its root through the schema's
 query root, a mutation through its mutation root, and a subscription through its subscription
 root.
 
@@ -940,6 +942,9 @@ private structure AbstractSelections where
   /-- Directives attached to each concrete variant's synthetic inline fragment, keyed by concrete
   GraphQL type name. -/
   variantDirectives : List (String × List Directive) := []
+  /-- Direct selection entries recorded for each concrete variant's specific object shape,
+  keyed by concrete GraphQL type name, in first-seen order. -/
+  variantEntries : List (String × Array SelectionEntry) := []
   /-- Response keys emitted directly as bare common fields, in first-seen order. -/
   bareKeys : List String := ["__typename"]
 
@@ -990,6 +995,20 @@ private def addVariantDirectives (accumulated : AbstractSelections) (typeName : 
       { accumulated with
         variantDirectives := accumulated.variantDirectives.map fun entry =>
           if entry.1 == typeName then (entry.1, merged) else entry }
+
+/-- Merge one concrete type's recorded selection entries into the variant entry list, keeping
+first-seen order across narrowing constructs of the same type. -/
+private def addVariantEntries (accumulated : AbstractSelections) (typeName : String)
+    (entries : Array SelectionEntry) : AbstractSelections :=
+  if entries.isEmpty then accumulated
+  else
+    match accumulated.variantEntries.find? (fun entry => entry.1 == typeName) with
+    | none => { accumulated with
+        variantEntries := accumulated.variantEntries ++ [(typeName, entries)] }
+    | some (_, existing) =>
+      { accumulated with
+        variantEntries := accumulated.variantEntries.map fun entry =>
+          if entry.1 == typeName then (entry.1, existing ++ entries) else entry }
 
 mutual
 
@@ -1158,10 +1177,11 @@ private partial def applyAbstractNarrowing (schema : Schema)
   | typeName :: rest => do
     let _ := suppressed
     let sourced := selectionSet.map fun selection =>
-      { selection := selection, direct := false }
-    let (_, fields) ←
+      { selection := selection, direct := true }
+    let (entries, fields) ←
       expandSelections schema fragments stack typeName env enclosing [] #[] sourced
     let accumulated ← addVariantFields accumulated typeName fields
+    let accumulated := addVariantEntries accumulated typeName entries
     let accumulated := addVariantDirectives accumulated typeName attachedDirectives
     applyAbstractNarrowing schema fragments stack env enclosing rest attachedDirectives
       suppressed selectionSet accumulated
@@ -1292,6 +1312,7 @@ private partial def buildObject (context : Context) (state : BuildState) (typeNa
 private partial def buildVariants (context : Context) (state : BuildState)
     (variants : List (String × List MergedField))
     (directivesByType : List (String × List Directive))
+    (entriesByType : List (String × Array SelectionEntry))
     (accumulated : Array OutputVariant) :
     Except String (BuildState × Array OutputVariant) :=
   match variants with
@@ -1301,17 +1322,21 @@ private partial def buildVariants (context : Context) (state : BuildState)
       !(field.key == "__typename" && field.fieldName == "__typename")
     let specific := if filtered.isEmpty then fields else filtered
     if specific.isEmpty then
-      buildVariants context state rest directivesByType accumulated
+      buildVariants context state rest directivesByType entriesByType accumulated
     else do
       let specificId := state.nextId
-      let (state, specificId) ← buildObjectAt context state typeName specificId #[] specific
+      let entries :=
+        match entriesByType.find? (fun entry => entry.1 == typeName) with
+        | some (_, entries) => entries
+        | none => #[]
+      let (state, specificId) ← buildObjectAt context state typeName specificId entries specific
       let directives :=
         match directivesByType.find? (fun entry => entry.1 == typeName) with
         | some (_, directives) => directives
         | none => []
       let accumulated :=
         accumulated.push { typeName := typeName, specificId := specificId, directives := directives }
-      buildVariants context state rest directivesByType accumulated
+      buildVariants context state rest directivesByType entriesByType accumulated
 
 /-- Build one abstract interface or union shape: inject unconditional `__typename` into the
 common selection, build the common object shape and each selected concrete variant shape, then
@@ -1330,13 +1355,13 @@ private partial def buildAbstract (context : Context) (state : BuildState) (type
   let normalized ← expandAbstractSelections context.schema context.fragments [] typeName {} .always
     false
     { common := [typenameField], variants := [], entries := #[], variantDirectives := [],
-      bareKeys := ["__typename"] }
+      variantEntries := [], bareKeys := ["__typename"] }
     rawSelections
   let stateAfterId := { state with nextId := abstractId + 1 }
   let (state, commonId) ← buildObjectAt context stateAfterId typeName stateAfterId.nextId
     normalized.entries normalized.common
   let (state, variants) ← buildVariants context state normalized.variants
-    normalized.variantDirectives #[]
+    normalized.variantDirectives normalized.variantEntries #[]
   let abstract : OutputAbstract :=
     { id := abstractId, commonId, variants, bareKeys := normalized.bareKeys }
   .ok ({ state with abstracts := state.abstracts.push abstract }, abstractId)

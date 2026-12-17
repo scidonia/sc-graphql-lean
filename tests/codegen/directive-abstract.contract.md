@@ -11,14 +11,15 @@ the generated `GeneratedAbstractDirectives` module. No scenario reaches a networ
 external system; mocks and fakes are not needed because the boundary is the built executable,
 the Lean compiler, and temporary directories only.
 
-The scenario is `red` at base revision
+Both scenarios are `red` at base revision
 `77f23b602a6f787b2f6a45d9e725da974b4bbef3` (item 1's committed tip, also item 2's
-pre-item-start revision): that revision accepts the operation and generates a module, but emits
-unconditional bare common copies of fields selected only inside directive-bearing covering
-inline fragments and covering spreads, omits the covering inline fragment from the emitted
-document, and emits the narrowing spread's synthetic variant inline fragment without the
-spread's directives. The scenario is drafted against the worktree and run against that base
-revision in an isolated
+pre-item-start revision): that revision accepts both operations and generates modules, but for
+ABSTR1 emits unconditional bare common copies of fields selected only inside directive-bearing
+covering inline fragments and covering spreads, omits the covering inline fragment from the
+emitted document, and emits the narrowing spread's synthetic variant inline fragment without the
+spread's directives; and for ABSTR2 drops nested directive-bearing inline fragments and spreads
+inside a narrowing abstract selection, emitting bare variant fields instead. Each scenario is
+drafted against the worktree and run against that base revision in an isolated
 `git archive 77f23b602a6f787b2f6a45d9e725da974b4bbef3 | tar -x` copy to record the assertion
 red, then run green on the worktree after the item-2 abstract-emission fix.
 
@@ -174,6 +175,89 @@ Expected failure: the parsed-document AST assertions (bare direct `label`/`id` s
 the missing/mismatched directive-bearing inline-fragment and variant assertions), while the CLI
 exit-status and decoder assertions pass.
 
+### ABSTR2 — directive-bearing constructs nested inside a narrowing abstract selection are emitted inside the variant with their directives and reach nested fragment definitions (C2)
+
+Actor: a package consumer invoking the built codegen executable and a package consumer of the
+generated `GeneratedAbstractNestedDirectives` module.
+
+Boundary: the codegen CLI over the same embedded `Node`/`AdminUser`/`GuestUser` interface schema
+as ABSTR1 and the scratch operation written to a temporary directory:
+
+```graphql
+query AbstractNestedDirectives($nested: Boolean!, $spread: Boolean!) {
+  node(id: "n1") {
+    ... on AdminUser {
+      ... on AdminUser @include(if: $nested) {
+        adminLevel
+      }
+      ...NestedLabel @include(if: $spread)
+    }
+  }
+}
+
+fragment NestedLabel on AdminUser {
+  label
+}
+```
+
+requested name `AbstractNestedDirectives`, output `GeneratedAbstractNestedDirectives.lean` in a
+fresh temporary directory; then the generated module compiled with `lean -o` and an embedded
+`lean --run` assertion program.
+
+Then:
+
+- The CLI exits 0 and writes the output file; the module declares the exact line
+  `namespace Generated_AbstractNestedDirectives`.
+- Parsing the module's `gqlDocument` with `GraphQL.Language.parseLocated` yields exactly one
+  operation definition named `some "AbstractNestedDirectives"` with variable definitions
+  `nested`, `spread`, each of non-null type `Boolean`.
+- The `node` selection's direct field selections (ignoring inline fragments and spreads) are
+  exactly `__typename` with no directives. It contains exactly one inline fragment with type
+  condition `some "AdminUser"` and an empty directive list (the narrowing variant). Inside that
+  `AdminUser` inline fragment:
+  - the direct field selections (ignoring inline fragments and spreads) are empty — no bare
+    `adminLevel` or `label` direct selection appears in the variant;
+  - there is exactly one nested inline fragment with type condition `some "AdminUser"` and
+    directives exactly `[include(if: $nested)]`, whose nested direct field selections are
+    exactly `adminLevel` with no directives;
+  - there is exactly one fragment spread named `NestedLabel` with no arguments and directives
+    exactly `[include(if: $spread)]`;
+  - there are no other inline fragments or spreads.
+- The document's fragment definitions are exactly one definition named `NestedLabel` whose
+  direct field selections are exactly `label` with no directives.
+- The assertion program's decode results over response envelopes parsed from JSON:
+  - decoding `{"data":{"node":{"__typename":"AdminUser","adminLevel":7,"label":"A"}}}`
+    yields a present `node` matching the `AdminUser` variant whose common object has
+    `gql___typename = "AdminUser"` and whose specific object has
+    `gql_adminLevel = .present 7` and `gql_label = .present (some "A")`;
+  - decoding `{"data":{"node":{"__typename":"AdminUser"}}}` yields a present `node` matching the
+    `AdminUser` variant with `gql_adminLevel = .omitted` and `gql_label = .omitted`;
+  - decoding `{"data":{"node":{"__typename":"AdminUser","label":null}}}` yields a present `node`
+    matching the `AdminUser` variant with `gql_label = .present none` and
+    `gql_adminLevel = .omitted`.
+  The assertion program exits 0 printing one `ok` line per assertion and the check exits 0.
+- The generated module compiles with `lean -o` and produces its olean.
+
+Relation binding: the nested inline fragment's `include(if: $nested)` binds to the nested
+`AdminUser` inline fragment construct inside the synthetic `AdminUser` variant and the spread's
+`include(if: $spread)` binds to the `NestedLabel` spread inside that variant; the variant's
+direct-field assertion binds the absence of bare nested field copies; the reached fragment
+definition list binds `NestedLabel` to the nested spread; the decoded `GqlPresence` states bind
+the variant's specific projections to present and omitted payloads.
+
+Reachability: `red`.
+
+Base observation: at `77f23b6` the same invocation exits 0 and writes the module, and its
+decoder presence assertions already hold, but the parsed `gqlDocument` fails the relation
+binding: nested constructs inside the narrowing `AdminUser` selection are expanded with
+`direct := false`, so the emitted variant emits bare `adminLevel` and `label` fields, contains no nested
+`AdminUser` inline fragment carrying `include(if: $nested)`, contains no `NestedLabel` spread
+carrying `include(if: $spread)`, and no `NestedLabel` fragment definition is reached.
+
+Expected failure: the parsed-document AST assertions (nested directive-bearing inline
+fragment/spread and fragment definition presence, and absence of bare variant field copies),
+while the CLI exit-status and decoder assertions pass.
+
 ## Approval and pinning
 
 The scenario check is drafted from this record into
@@ -183,5 +267,5 @@ mechanics) is re-run after each repair; a change to actor, boundary, observable 
 reachability, expected failure, or relation binding is a decision revision to this record. The
 check is run against an isolated
 `git archive 77f23b602a6f787b2f6a45d9e725da974b4bbef3 | tar -x` copy to record the assertion
-red, and against the fixed worktree to record the green run; the approved bytes are staged before
-the item-2 fix commit.
+reds, and against the fixed worktree to record the green runs; the approved bytes are staged
+before the item-2 fix commit.

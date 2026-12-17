@@ -24,7 +24,9 @@ ride on its emitted field, a narrowing inline fragment's directives attach to it
 variant inline fragment, and a directive-bearing source spread or covering inline fragment on an
 abstract parent is retained alongside the normalized common and variant selections; common
 fields contributed only inside those directive-bearing covering selections are emitted inside
-the retained constructs rather than as bare common fields. Every
+the retained constructs rather than as bare common fields, and a concrete variant emits its
+recorded selection entries so directive-bearing constructs nested inside a narrowing selection
+keep their directives inside the variant. Every
 declaration is scoped to a namespace named after the requested operation name, and every response
 key and variable name is emitted as a structure field through `fieldLabel`, which puts the
 `gql_` category prefix in front of the unchanged GraphQL spelling and so cannot collide with a
@@ -651,8 +653,9 @@ and the selection set of the object or abstract shape it names. An object shape 
 recorded field, spread, and inline-fragment entries in order. An abstract shape's selection set
 is the common object's bare fields filtered to the shape's emitted-common key set (preserving
 field order, with the discriminator always emitted), any retained direct selection entries, and
-one inline fragment per selected concrete variant. The fuel bounds the selection tree by the
-model's shape count, so the recursion is structural over the fuel. -/
+one inline fragment per selected concrete variant, whose selection set is the variant object's
+recorded entries when it has any and its merged fields otherwise. The fuel bounds the selection
+tree by the model's shape count, so the recursion is structural over the fuel. -/
 private partial def documentFieldSelection (fuel : Nat) (operation : TypedOperation)
     (field : OutputField) (directives : List Directive) : Selection :=
   let alias := if field.key == field.fieldName then none else some field.key
@@ -680,7 +683,7 @@ private partial def documentFieldSelection (fuel : Nat) (operation : TypedOperat
             let variants := abstract.variants.toList.map fun variant =>
               let specific :=
                 match operation.objects.find? (fun object => object.id == variant.specificId) with
-                | some object => object.fields.toList.map (documentSelection fuel operation)
+                | some object => objectEntrySelections fuel operation object
                 | none => []
               .inlineFragment (some variant.typeName) variant.directives specific
             some (common ++ variants)
