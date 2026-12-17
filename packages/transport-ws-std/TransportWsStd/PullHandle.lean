@@ -80,17 +80,41 @@ inductive PumpStep where
   | ended
 deriving BEq
 
-/-- One queued subscription handle: the session it receives through and the pump state that holds
-its subscriptions and queues. The constructor and both fields are private, so a caller reaches the
-handle only through the operations and observes the connection through `connection`. -/
-structure PullHandle where
-  private mk ::
-  /-- The session this handle receives and sends through. -/
-  private session : Session
-  /-- The pure pump and queue state for the subscriptions on this connection. -/
-  private state : Pump
+/-- The handle's private implementation: the session it receives through and the pump state. -/
+private structure Impl where
+  session : Session
+  state : Pump
+
+/-- The private specification of the handle type and the conversions between it and its
+implementation. The public `PullHandle` is the specification's type, so a caller sees no
+constructor, projection, or eliminator over the implementation. -/
+private structure Spec where
+  ty : Type
+  ofImpl : Impl → ty
+  toImpl : ty → Impl
+
+private def specImpl : Spec where
+  ty := Impl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+
+/-- A live queue-backed subscription pull handle over one `graphql-transport-ws` session.
+
+  The value is opaque: it carries the session and the pump state, and a caller can neither build
+  one nor reach the session behind it. Every effect it can perform is one of the operations below,
+  each returning the handle the caller continues from, and `connection` is the only read-only
+  observation of the connection state. -/
+def PullHandle : Type := spec.ty
 
 namespace PullHandle
+
+/-- The private implementation of a handle. -/
+private def impl (handle : PullHandle) : Impl := spec.toImpl handle
+
+/-- Build a handle from its implementation. -/
+private def ofImpl (impl : Impl) : PullHandle := spec.ofImpl impl
 
 /-- Receive until the peer's `connection_ack`, answering protocol pings through
 `Session.receive` as they arrive. A closed or ended carrier and a message that is not the
@@ -123,19 +147,20 @@ ended carrier while waiting for the acknowledgement is reported as the refusal
 def «open» (config : Config) (url : String) : IO (Except Error PullHandle) := do
   match ← openSession config url with
   | .error error => pure (.error error)
-  | .ok session => pure (.ok { session := session, state := {} })
+  | .ok session => pure (.ok (ofImpl { session := session, state := {} }))
 
 /-- Subscribe operation `id` with `payload` and register it in the pump with a queue capacity,
 defaulting to `Pull.defaultCapacity` (64). A subscribe the session refuses is the typed error and
 nothing is written. -/
 def subscribe (handle : PullHandle) (id : String) (payload : SubscribePayload)
     (capacity : Nat := defaultCapacity) : IO (Except Error PullHandle) := do
-  match ← Session.subscribe handle.session id payload with
+  let current := impl handle
+  match ← Session.subscribe current.session id payload with
   | .error error => pure (.error error)
   | .ok (session, _handle) =>
-    pure (.ok
+    pure (.ok (ofImpl
       { session := session
-        state := Pump.register handle.state id payload capacity })
+        state := Pump.register current.state id payload capacity }))
 
 /-- Perform exactly one `Session.receive` and apply it to the pump.
 
@@ -146,30 +171,32 @@ connection is closed by the session. A decode, refused, binary, or transport err
 unchanged. This is the connection's single receive owner: the caller's loop calls `pump`
 sequentially, and `pull` never receives. -/
 def pump (handle : PullHandle) : IO (Except Error (PullHandle × PumpStep)) := do
-  match ← Session.receive handle.session with
+  let current := impl handle
+  match ← Session.receive current.session with
   | .error error => pure (.error error)
   | .ok (session, .message message) =>
-    let outcome := Pump.deliver handle.state message
+    let outcome := Pump.deliver current.state message
     pure (.ok
-      ({ handle with
-        session := session
-        state := DeliverOutcome.pump outcome }, .message outcome))
+      (ofImpl
+        { session := session
+          state := DeliverOutcome.pump outcome }, .message outcome))
   | .ok (session, .closed code reason) =>
     pure (.ok
-      ({ handle with
-        session := session
-        state := Pump.observeConnectionClosed handle.state }, .closed code reason))
+      (ofImpl
+        { session := session
+          state := Pump.observeConnectionClosed current.state }, .closed code reason))
   | .ok (session, .ended) =>
     pure (.ok
-      ({ handle with
-        session := session
-        state := Pump.observeConnectionClosed handle.state }, .ended))
+      (ofImpl
+        { session := session
+          state := Pump.observeConnectionClosed current.state }, .ended))
 
 /-- Pull one queued result or status outcome for `id`. This is pure: it performs no receive and
 changes nothing except removing one queued result from the pump's queue. -/
 def pull (handle : PullHandle) (id : String) : PullHandle × PullOutcome :=
-  let outcome := Pump.pull handle.state id
-  ({ handle with state := PullOutcome.pump outcome }, outcome)
+  let current := impl handle
+  let outcome := Pump.pull current.state id
+  (ofImpl { current with state := PullOutcome.pump outcome }, outcome)
 
 /-- Whether the pump's lifecycle for `id` is active. -/
 private def isActive (pump : Pump) (id : String) : Bool :=
@@ -183,14 +210,16 @@ unregistered or already-terminal id is a no-op that returns the handle unchanged
 completion already processed by the pump never triggers a duplicate `complete` and the terminal
 outcome stays observable through `pull`. -/
 def cancel (handle : PullHandle) (id : String) : IO (Except Error PullHandle) := do
-  if isActive handle.state id then
-    match ← Session.cancel handle.session (SubscriptionHandle.start id) with
+  let current := impl handle
+  if isActive current.state id then
+    match ← Session.cancel current.session (SubscriptionHandle.start id) with
     | .error error => pure (.error error)
     | .ok (session, _) =>
       pure (.ok
-        { handle with
-          session := session
-          state := Pump.cancel handle.state id })
+        (ofImpl
+          { current with
+            session := session
+            state := Pump.cancel current.state id }))
   else
     pure (.ok handle)
 
@@ -221,35 +250,38 @@ not cross the reconnect boundary, and the new pump starts with only the active r
 Each fresh registration takes the default queue capacity. -/
 def reconnect (handle : PullHandle) (config : Config) (url : String) :
     IO (Except Error PullHandle) := do
-  match handle.session.connection.phase with
+  let current := impl handle
+  match (Session.connection current.session).phase with
   | .closed => pure ()
   | _ =>
-    match ← Session.close handle.session (some 1000) "" with
+    match ← Session.close current.session (some 1000) "" with
     | .ok _ => pure ()
     | .error _ => pure ()
-  let registrations := Pump.activeRegister handle.state
+  let registrations := Pump.activeRegister current.state
   match ← openSession config url with
   | .error error => pure (.error error)
   | .ok session =>
     match ← resubscribe session {} registrations with
     | .error error => pure (.error error)
-    | .ok (session, pump) => pure (.ok { session := session, state := pump })
+    | .ok (session, pump) => pure (.ok (ofImpl { session := session, state := pump }))
 
 /-- Close the connection with the transport's close handshake and record the connection end in
 the pump. The session's close budget and typed failure semantics apply unchanged. -/
 def close (handle : PullHandle) (code : Option Nat := some 1000) (reason : String := "") :
     IO (Except Error PullHandle) := do
-  match ← Session.close handle.session code reason with
+  let current := impl handle
+  match ← Session.close current.session code reason with
   | .error error => pure (.error error)
   | .ok session =>
     pure (.ok
-      { handle with
-        session := session
-        state := Pump.observeConnectionClosed handle.state })
+      (ofImpl
+        { current with
+          session := session
+          state := Pump.observeConnectionClosed current.state }))
 
 /-- The read-only protocol connection state of this handle, for observation. -/
 def connection (handle : PullHandle) : Connection :=
-  handle.session.connection
+  Session.connection (impl handle).session
 
 end PullHandle
 
