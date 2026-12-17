@@ -32,7 +32,14 @@ own carrier loop; the carrier controls `connect` is given govern the reads the s
 makes. A failure keeps its type: the
 transport's own class below `.connect`, `.send`, or `.receive`, and the core's `DecodeError` and
 `Refusal` unchanged.
+
+`TransportWsLeanin.PullHandle` builds the queue-backed pull handle over a session: one pump call
+owns the connection's single receive, each subscription's results wait in a bounded queue, and a
+caller-triggered reconnect opens a fresh connection and resubscribes the active operations as
+fresh subscriptions. Its module documentation states the queue, pump, cancellation, and reconnect
+policy.
 -/
 import TransportWsLeanin.Config
 import TransportWsLeanin.Error
 import TransportWsLeanin.Session
+import TransportWsLeanin.PullHandle
