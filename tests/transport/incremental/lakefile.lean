@@ -14,7 +14,7 @@ bridge wrapped by that carrier needs at link time.
 -/
 
 package «transport-incremental-check» where
-  version := v!"0.2.0"
+  version := v!"0.3.0"
   description := "Loopback evidence for the GraphQL multipart incremental reader over the LeanIn carrier."
   license := "Apache-2.0"
   fixedToolchain := true

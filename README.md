@@ -17,7 +17,7 @@ SSE and incremental-delivery core over the LeanIn carrier (`transport-leanin`),
 requests, subscriptions as service handles), and the code generator is its own package. A client for a particular service belongs in its own
 repository.
 
-Status: v0.2.0. The layer order, the deferred work, and the open decisions are in [ROADMAP.md](ROADMAP.md).
+Status: v0.3.0. The layer order, the deferred work, and the open decisions are in [ROADMAP.md](ROADMAP.md).
 
 ## Build
 

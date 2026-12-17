@@ -14,7 +14,7 @@ link time.
 -/
 
 package «transport-ws» where
-  version := v!"0.2.0"
+  version := v!"0.3.0"
   description := "Loopback evidence for the graphql-transport-ws adapter."
   license := "Apache-2.0"
   fixedToolchain := true
