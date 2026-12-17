@@ -10,23 +10,24 @@ one inductive, open decoder, and closed encoder per used enum, then each input o
 with its presence-aware encoder in dependency order, then each object and abstract selection
 shape with its decoder in dependency order, then the variables structure and its encoder, then
 the response entry point, then the `gqlDocument` document text. The document reconstructs the
-operation definition from the root shape's selection entries — field entries carrying their
-preserved directives, named fragment spreads with their supplied arguments and preserved
-directives, and recursive inline-fragment entries with their type conditions, preserved
-directives, and nested selections — followed by the fragment definitions the operation's
-spreads reach, each carrying its declared parameters. Resolved literal `@include`/`@skip`
-directives are not emitted, and variable-controlled conditions are preserved on the selection
-they belong to. An abstract selection shape renders a `GqlAbstract_<id>` sum discriminated by
-`__typename`, with one variant per selected concrete type plus an `other` fallback carrying the
-common object's typename and common fields; a field's preserved directives ride on its emitted
-field, a narrowing inline fragment's directives attach to its synthetic variant inline fragment,
-and a directive-bearing source spread on an abstract parent is retained alongside the normalized
-common and variant selections. Every declaration is scoped to a namespace named after the
-requested operation name, and every response key and variable name is emitted as a structure
-field through `fieldLabel`, which puts the `gql_` category prefix in front of the unchanged
-GraphQL spelling and so cannot collide with a Lean keyword or another generated name. A response
-key inside the JSON it addresses is emitted through `stringLiteral`, so the key never becomes
-source syntax.
+operation definition with its preserved operation directives and selection entries — field
+entries carrying their preserved directives, named fragment spreads with their supplied arguments
+and preserved directives, and recursive inline-fragment entries with their type conditions,
+preserved directives, and nested selections — followed by the fragment definitions the
+operation's spreads reach, each emitted from its parsed definition with its declared parameters
+and preserved directives. Resolved literal `@include`/`@skip` directives are not emitted, while
+declared or custom directives and variable-controlled conditions are preserved on the construct
+they belong to in source order. An abstract selection shape renders a `GqlAbstract_<id>` sum
+discriminated by `__typename`, with one variant per selected concrete type plus an `other`
+fallback carrying the common object's typename and common fields; a field's preserved directives
+ride on its emitted field, a narrowing inline fragment's directives attach to its synthetic
+variant inline fragment, and a directive-bearing source spread or covering inline fragment on an
+abstract parent is retained alongside the normalized common and variant selections. Every
+declaration is scoped to a namespace named after the requested operation name, and every response
+key and variable name is emitted as a structure field through `fieldLabel`, which puts the
+`gql_` category prefix in front of the unchanged GraphQL spelling and so cannot collide with a
+Lean keyword or another generated name. A response key inside the JSON it addresses is emitted
+through `stringLiteral`, so the key never becomes source syntax.
 
 Nothing in the emitted text depends on the input paths, the output path, a clock, or a hash map,
 so the same model renders the same bytes every time.
@@ -628,8 +629,9 @@ private partial def entrySelections (fuel : Nat) (operation : TypedOperation)
       some (.fragmentSpread
         { name := fragmentName, arguments := arguments, directives := directives })
     | .inlineFragment typeCondition directives nested =>
-      some (.inlineFragment typeCondition directives
-        (entrySelections fuel operation object nested.toList))
+      let nestedSelections := entrySelections fuel operation object nested.toList
+      if nestedSelections.isEmpty then none
+      else some (.inlineFragment typeCondition directives nestedSelections)
 
 /-- The selections an object shape reconstructs: its recorded selection entries in order, or
 its merged fields when no entries were recorded. A shape without recorded entries falls back to
@@ -689,7 +691,8 @@ private partial def documentSelection (fuel : Nat) (operation : TypedOperation)
 end
 
 /-- The operation definition the model reconstructs: its kind, name, variable definitions with
-their GraphQL types and defaults, and the root object's selection entries. -/
+their GraphQL types and defaults, preserved operation directives, and the root object's
+selection entries. -/
 private def documentOperation (operation : TypedOperation) : OperationDefinition :=
   let operationType : OperationType := match operation.operationType with
     | .query => .query
@@ -708,7 +711,7 @@ private def documentOperation (operation : TypedOperation) : OperationDefinition
         typeRef := inputTypeRef input.inputType
         defaultValue := input.defaultValue
         directives := [] }
-    directives := []
+    directives := operation.directives
     selectionSet := rootSelections }
 
 /-- The operation document text the generated module carries, reconstructed from the model

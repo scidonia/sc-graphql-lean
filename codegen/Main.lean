@@ -11,10 +11,13 @@ The command reads a pinned SDL document and an executable document, selects one 
 or subscription operation — by name from a document that declares named operations, or the sole
 anonymous operation under the requested name — checks the whole document with
 `GraphQL.Validation.validate`, and writes the
-generated Lean module for that operation to the output path. An optional fifth argument names a JSON
-scalar-mapping spec: an array of objects with exactly the members `name`, `leanType`,
-`decoder`, and `encoder`. A failure prints one diagnostic and exits nonzero; nothing is written
-on failure.
+generated Lean module for that operation to the output path. Directive definitions, placements,
+repeatability, and argument legality are checked by validation; the model processes
+`@include`/`@skip` conditions on selections, preserves declared or custom directives, and refuses
+`@defer`/`@stream` and unsupported directive placements with one diagnostic. An optional fifth
+argument names a JSON scalar-mapping spec: an array of objects with exactly the members `name`,
+`leanType`, `decoder`, and `encoder`. A failure prints one diagnostic and exits nonzero; nothing
+is written on failure.
 -/
 
 namespace Codegen

@@ -22,8 +22,9 @@ The model keeps the facts the generated code needs:
   written, and recursive inline-fragment entries carrying their type condition, preserved
   directives, and nested entries, so the renderer can reconstruct the operation's selection
   structure rather than only its expanded fields;
-* the operation records the fragment definitions its emitted spread entries reach, so the
-  rendered document carries the parameterized fragment definitions alongside the operation;
+* the operation records its own preserved directives and the fragment definitions its emitted
+  spread entries reach, so the rendered document carries the operation directives and the
+  parameterized fragment definitions alongside the operation;
 * an output shape records the built-in scalar kind, a mapped custom scalar, an enum with its
   declared value list, the id of a nested object shape, the id of an abstract shape, a list
   element, or nullability, so the renderer can emit `Option`/`Array` types and decoders without
@@ -49,18 +50,20 @@ and variables carrying their declared values, nested nullable and list output, r
 inline fragments on compatible types, named fragments on compatible types anywhere in a
 selection, parameterized named fragments with argument-bearing spreads (the draft
 fragment-arguments proposal, graphql-spec#1081), list and nested variable types over those
-scalar leaves, input objects as variables and nested inside input objects, and `@include`/`@skip` conditions on
-fields, inline fragments, and fragment spreads. A condition's Boolean literal resolves at
-generation time: an excluded selection is dropped from the shape and the emitted direct
-selection, and an included selection becomes unconditional with the literal directive removed
-from direct emission. Multiple condition directives on one occurrence combine into a conjunction,
-and occurrences of one response key merge into a disjunction with an unconditional occurrence
-absorbing. A condition on an inline fragment or fragment spread propagates to the fields it
-selects, so those fields become conditional in the generated decoder. A selection on an abstract
-interface or union type is modelled as a common-field shape plus a concrete-specific shape for
-each selected concrete type, discriminated by an injected `__typename`. A query resolves its root
-through the schema's query root, a mutation through its mutation root, and a subscription through
-its subscription root.
+scalar leaves, input objects as variables and nested inside input objects, `@include`/`@skip` conditions on
+fields, inline fragments, and fragment spreads, and declared or custom directives on operations,
+fragment definitions, fields, fragment spreads, and inline fragments. A condition's Boolean
+literal resolves at generation time: an excluded selection is dropped from the shape and the
+emitted direct selection, and an included selection becomes unconditional with the literal
+directive removed from direct emission. Multiple condition directives on one occurrence combine
+into a conjunction, and occurrences of one response key merge into a disjunction with an
+unconditional occurrence absorbing. A condition on an inline fragment or fragment spread
+propagates to the fields it selects, so those fields become conditional in the generated decoder.
+Declared or custom directives are preserved verbatim in source order and do not alter the
+response shape or the generated decoder. A selection on an abstract interface or union type is
+modelled as a common-field shape plus a concrete-specific shape for each selected concrete type,
+discriminated by an injected `__typename`. A query resolves its root through the schema's query
+root, a mutation through its mutation root, and a subscription through its subscription root.
 
 A spread site binds its target fragment's parameters: a supplied literal stays a literal, a
 supplied operation variable stays a variable reference, a nested spread forwarding an outer
@@ -76,11 +79,12 @@ modelled approximately.
 
 Everything outside that boundary is refused with a diagnostic rather than modelled
 approximately: an ambiguous operation choice — several anonymous operations, or an anonymous
-operation alongside named operations — recursive input objects,
-unmapped custom scalars, directives on operations, fragment definitions, or variable
-definitions, directives other than `@include`/`@skip` on selections, a referenced unbound
-fragment parameter, and a field selected under different presence conditions with different child
-selections.
+operation alongside named operations — recursive input objects, unmapped custom scalars,
+directives on variable definitions (including fragment parameters), `@include`/`@skip` on an
+operation or fragment definition as unsupported placements, `@defer` and `@stream` at any
+executable location as shape-changing directives, condition arguments other than one `if` bound
+to a Boolean literal or variable reference, a referenced unbound fragment parameter, and a field
+selected under different presence conditions with different child selections.
 
 Every generated field and variable projection carries a `gql_` category prefix in front of its
 unchanged GraphQL spelling, so the generated name is injective and cannot coincide with a Lean
@@ -383,6 +387,8 @@ structure TypedOperation where
   /-- The fragment definitions the operation reaches, in source order, each spread by the
   emitted document. -/
   fragments : Array FragmentDefinition := #[]
+  /-- The operation's own preserved directives, in source order. -/
+  directives : List Directive := []
   /-- The operation's declared name in the source document, or `none` when it is anonymous. -/
   declaredName : Option String := none
 deriving Repr, BEq
@@ -704,17 +710,75 @@ private def bindParameters (env : ParameterEnvironment) (spread : FragmentSpread
   let bindings ← bindParametersGo env spread fragment.parameters []
   .ok { fragmentName := fragment.name, spreadName := spread.name, bindings }
 
-/-- Resolve one condition directive in its parameter environment: a parameter bound to an
-operation variable or a variable reference stays a variable-controlled atom, a Boolean literal
-written or bound evaluates at generation time, and an unbound parameter is refused. The result
-records the atom terms, the directives preserved for emission (variable conditions only, in
-source order), and whether a literal excluded the occurrence. -/
+/-- The diagnostic for `@defer` or `@stream`, naming the directive and calling it
+shape-changing. -/
+private def shapeChangingMessage (name : String) : String :=
+  s!"@{name} is a shape-changing directive and is not supported"
+
+/-- Refuse `@defer` and `@stream` anywhere in a directive list. -/
+private def ensureNoShapeChangingDirectives (directives : List Directive) :
+    Except String Unit :=
+  match directives.find? (fun directive =>
+    directive.name == "defer" || directive.name == "stream") with
+  | some directive => .error (shapeChangingMessage directive.name)
+  | none => .ok ()
+
+/-- Refuse `@defer` and `@stream` anywhere in a selection tree, including fields, fragment
+spreads, inline fragments, and their nested selection sets. -/
+private partial def ensureNoShapeChangingSelections :
+    List Selection → Except String Unit
+  | [] => .ok ()
+  | selection :: rest => do
+    match selection with
+    | .field _ _ _ directives children => do
+      ensureNoShapeChangingDirectives directives
+      match children with
+      | none => pure ()
+      | some nested => ensureNoShapeChangingSelections nested
+    | .fragmentSpread spread => ensureNoShapeChangingDirectives spread.directives
+    | .inlineFragment _ directives nested => do
+      ensureNoShapeChangingDirectives directives
+      ensureNoShapeChangingSelections nested
+    ensureNoShapeChangingSelections rest
+
+/-- Resolve directives at an operation or fragment-definition placement: `@defer`/`@stream`
+are shape-changing refusals, `@include`/`@skip` are unsupported at that placement, and every
+other directive is preserved verbatim in source order. -/
+private partial def resolveDefinitionDirectives (placement : String) :
+    List Directive → List Directive → Except String (List Directive)
+  | [], preserved => .ok preserved.reverse
+  | directive :: rest, preserved =>
+    if directive.name == "defer" || directive.name == "stream" then
+      .error (shapeChangingMessage directive.name)
+    else if directive.name == "include" || directive.name == "skip" then
+      .error s!"@{directive.name} is not supported at the {placement} placement"
+    else resolveDefinitionDirectives placement rest (directive :: preserved)
+
+/-- Refuse directives on a variable definition (an operation variable or a fragment parameter):
+`@defer`/`@stream` keep the shape-changing refusal, and any other directive keeps the existing
+variable-definition refusal. -/
+private def checkVariableDefinitionDirectives (name : String)
+    (directives : List Directive) : Except String Unit := do
+  ensureNoShapeChangingDirectives directives
+  ensure directives.isEmpty
+    s!"variable ${name} carries a directive; directives on variable definitions are not supported"
+
+/-- Resolve one occurrence's directives in its parameter environment: condition directives
+contribute atoms or literal decisions (`@include`/`@skip`), `@defer`/`@stream` are shape-changing
+refusals, and all other directives are preserved verbatim in source order without altering the
+condition. A parameter bound to an operation variable or a variable reference stays a
+variable-controlled atom, a Boolean literal written or bound evaluates at generation time, and
+an unbound parameter is refused. The result records the atom terms, the directives preserved for
+emission (custom and variable-condition directives, in source order), and whether a literal
+excluded the occurrence. -/
 private partial def resolveConditionDirectives (label : String) (env : ParameterEnvironment) :
     List Directive → List PresenceCondition → List Directive → Bool →
     Except String (List PresenceCondition × List Directive × Bool)
   | [], terms, preserved, excluded => .ok (terms, preserved, excluded)
   | directive :: rest, terms, preserved, excluded =>
-    if directive.name == "include" || directive.name == "skip" then
+    if directive.name == "defer" || directive.name == "stream" then
+      .error (shapeChangingMessage directive.name)
+    else if directive.name == "include" || directive.name == "skip" then
       match directive.arguments with
       | [argument] =>
         if argument.name == "if" then
@@ -752,7 +816,7 @@ private partial def resolveConditionDirectives (label : String) (env : Parameter
       | _ =>
         .error s!"directive @{directive.name} on {label} must carry exactly one `if` argument"
     else
-      .error s!"directive @{directive.name} on {label} is not supported; only a variable-controlled @include or @skip is supported"
+      resolveConditionDirectives label env rest terms (preserved ++ [directive]) excluded
 
 /-- Resolve one occurrence's directives in its parameter environment. A literal-excluded
 occurrence yields `none`; otherwise the result is the conjunction of its variable conditions and
@@ -806,9 +870,6 @@ private partial def expandSelections (schema : Schema) (fragments : List Fragmen
             children := sourcedChildren }
         expandSelections schema fragments stack parentType env enclosing accumulated entries rest
     | .inlineFragment typeCondition directives selectionSet => do
-      ensure (directives.all fun directive =>
-        directive.name == "include" || directive.name == "skip")
-        "an inline fragment carries a directive; directives on an inline fragment are not supported"
       let condition := typeCondition.getD parentType
       let (condition?, preserved) ← resolvePresenceCondition condition env directives
       match condition? with
@@ -832,9 +893,6 @@ private partial def expandSelections (schema : Schema) (fragments : List Fragmen
         else
           expandSelections schema fragments stack parentType env enclosing accumulated entries rest
     | .fragmentSpread spread => do
-      ensure (spread.directives.all fun directive =>
-        directive.name == "include" || directive.name == "skip")
-        s!"fragment spread {spread.name} carries a directive; directives on a spread are not supported"
       let (condition?, preserved) ←
         resolvePresenceCondition spread.name env spread.directives
       match condition? with
@@ -844,8 +902,6 @@ private partial def expandSelections (schema : Schema) (fragments : List Fragmen
         ensure (!stack.contains spread.name)
           s!"fragment {spread.name} is spread recursively; a fragment cycle is not supported"
         let fragment ← resolveFragment fragments spread.name
-        ensure fragment.directives.isEmpty
-          s!"fragment {fragment.name} carries a directive; directives on a fragment definition are not supported"
         ensure (isCompositeTypeName schema fragment.typeCondition)
           s!"fragment {fragment.name} has a non-composite type condition {fragment.typeCondition}"
         if typeSatisfies schema parentType fragment.typeCondition then do
@@ -955,9 +1011,6 @@ private partial def expandAbstractSelections (schema : Schema)
         expandAbstractSelections schema fragments stack parentType env enclosing
           { accumulated with common } rest
     | .inlineFragment typeCondition directives selectionSet => do
-      ensure (directives.all fun directive =>
-        directive.name == "include" || directive.name == "skip")
-        "an inline fragment carries a directive; directives on an inline fragment are not supported"
       let condition := typeCondition.getD parentType
       let (condition?, preserved) ← resolvePresenceCondition condition env directives
       match condition? with
@@ -966,13 +1019,19 @@ private partial def expandAbstractSelections (schema : Schema)
       | some ownCondition => do
         ensure (isCompositeTypeName schema condition)
           s!"inline fragment type condition {condition} is not a declared composite type"
+        let coversParent := conditionCoversParent schema parentType condition
         let accumulated ← applyAbstractFragment schema fragments stack parentType env condition
           (conditionConjunction [enclosing, ownCondition]) preserved selectionSet accumulated
+        let accumulated ←
+          if !coversParent || preserved.isEmpty then .ok accumulated
+          else do
+            let nestedEntries ← abstractEntrySelections schema parentType env selectionSet
+            if nestedEntries.isEmpty then .ok accumulated
+            else .ok { accumulated with
+              entries := accumulated.entries.push
+                (.inlineFragment typeCondition preserved nestedEntries) }
         expandAbstractSelections schema fragments stack parentType env enclosing accumulated rest
     | .fragmentSpread spread => do
-      ensure (spread.directives.all fun directive =>
-        directive.name == "include" || directive.name == "skip")
-        s!"fragment spread {spread.name} carries a directive; directives on a spread are not supported"
       let (condition?, preserved) ←
         resolvePresenceCondition spread.name env spread.directives
       match condition? with
@@ -982,8 +1041,6 @@ private partial def expandAbstractSelections (schema : Schema)
         ensure (!stack.contains spread.name)
           s!"fragment {spread.name} is spread recursively; a fragment cycle is not supported"
         let fragment ← resolveFragment fragments spread.name
-        ensure fragment.directives.isEmpty
-          s!"fragment {fragment.name} carries a directive; directives on a fragment definition are not supported"
         ensure (isCompositeTypeName schema fragment.typeCondition)
           s!"fragment {fragment.name} has a non-composite type condition {fragment.typeCondition}"
         let fragmentEnv ← bindParameters env spread fragment
@@ -1016,6 +1073,45 @@ private partial def applyAbstractFragment (schema : Schema)
       s!"a fragment on {typeCondition} selects no concrete type of {parentType}"
     applyAbstractNarrowing schema fragments stack env enclosing matching attachedDirectives
       selectionSet accumulated
+
+/-- Collect the direct selection entries a covering inline fragment over an abstract parent
+preserves when it carries directives, so its retained inline-fragment entry has concrete nested
+selections. Narrowing inline fragments stay normalized into synthetic variants and their
+directives ride those variants. -/
+private partial def abstractEntrySelections (schema : Schema) (parentType : String)
+    (env : ParameterEnvironment) (selections : List Selection) :
+    Except String (Array SelectionEntry) :=
+  match selections with
+  | [] => .ok #[]
+  | selection :: rest => do
+    let head : Option SelectionEntry ← match selection with
+      | .field alias name _ directives _ => do
+        let key := alias.getD name
+        let (condition?, preserved) ← resolvePresenceCondition key env directives
+        match condition? with
+        | none => pure none
+        | some _ => pure (some (.field key preserved))
+      | .fragmentSpread spread => do
+        let (condition?, preserved) ←
+          resolvePresenceCondition spread.name env spread.directives
+        match condition? with
+        | none => pure none
+        | some _ => pure (some (.spread spread.name spread.arguments preserved))
+      | .inlineFragment typeCondition directives selectionSet => do
+        let condition := typeCondition.getD parentType
+        let (condition?, preserved) ← resolvePresenceCondition condition env directives
+        match condition? with
+        | none => pure none
+        | some _ =>
+          if conditionCoversParent schema parentType condition then do
+            let nested ← abstractEntrySelections schema parentType env selectionSet
+            if nested.isEmpty then pure none
+            else pure (some (.inlineFragment typeCondition preserved nested))
+          else pure none
+    let tail ← abstractEntrySelections schema parentType env rest
+    match head with
+    | some entry => .ok (#[entry] ++ tail)
+    | none => .ok tail
 
 /-- Expand one narrowing fragment's selection set under each concrete type it matches, merging
 the resulting fields into that concrete type's variant and attaching any inline-fragment
@@ -1347,8 +1443,7 @@ end
 supported boundary. -/
 private def buildVariable (context : Context) (state : InputState)
     (definition : VariableDefinition) : Except String (InputState × InputVariable) := do
-  ensure definition.directives.isEmpty
-    s!"variable ${definition.name} carries a directive; directives on variable definitions are not supported"
+  checkVariableDefinitionDirectives definition.name definition.directives
   let (state, inputType) ← buildInputType context state definition.typeRef
   let required := match definition.typeRef with
     | .nonNull _ => definition.defaultValue.isNone
@@ -1471,11 +1566,17 @@ def buildOperation (schema : Schema) (document : Document) (name : String)
       ensure (isGraphQLName name)
         s!"the operation is anonymous; the requested operation name {name} is not a GraphQL name"
       .ok name
-  ensure operation.directives.isEmpty
-    "the operation carries a directive; operation-level directives are not supported"
+  let operationDirectives ←
+    resolveDefinitionDirectives "operation" operation.directives []
   let fragmentNames := fragments.map (fun fragment => fragment.name)
   ensure (fragmentNames.eraseDups.length == fragmentNames.length)
     "the document declares a fragment name more than once"
+  ensureNoShapeChangingSelections operation.selectionSet
+  for fragment in fragments do
+    let _ ← resolveDefinitionDirectives "fragment definition" fragment.directives []
+    ensureNoShapeChangingSelections fragment.selectionSet
+    for parameter in fragment.parameters do
+      checkVariableDefinitionDirectives parameter.name parameter.directives
   let context : Context := { schema, fragments, scalarMappings }
   let (inputState, variables) ←
     buildVariables context {} operation.variableDefinitions []
@@ -1499,6 +1600,7 @@ def buildOperation (schema : Schema) (document : Document) (name : String)
         inputObjects := inputState.inputObjects
         abstracts := state.abstracts
         fragments := reachedFragments.toArray
+        directives := operationDirectives
         declaredName := operation.name }
 
 end Codegen
