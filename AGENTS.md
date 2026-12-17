@@ -18,6 +18,10 @@
   `Http.Session`, `Http.Engine`, or transport adapter; naming the pure HTTP core does not imply
   a transport.
 - A transport adapter or a code generator is its own package. The core does not depend on either.
+- The schema-module package (`meta/`, package `schema-module`) is its own package: the
+  validation-facts schema codec library (`SchemaModule.Facts`, with no Lean meta dependency) and
+  the `schema-module-gen` executable. Its generated fixture modules live under
+  `fixtures/schema-module/` and its check package is `tests/schema-module/`.
 - `ROADMAP.md` records the layer order and the work items.
 
 ## Checks
@@ -92,6 +96,13 @@
   `tests/transport/incremental/.lake/build/bin/transport-incremental-check` from the repository
   root or from the package directory; each case compiles the tracked
   `fixtures/transport/incremental/peer.c` with `cc` and starts it on `127.0.0.1`.
+- The schema-module check is a tenth exception: `tests/schema-module` is its own Lake package
+  whose default target is the `schema-module-check` executable. Build the root library and the
+  `meta` package first (`nix develop "path:$PWD" -c lake build` and `lake -d meta build`), build
+  the check package with `nix develop "path:$PWD" -c lake -d tests/schema-module build`, then run
+  `nix develop "path:$PWD" -c ./tests/schema-module/.lake/build/bin/schema-module-check` from the
+  repository root; the check reads tracked fixtures by relative path, invokes
+  `meta/.lake/build/bin/schema-module-gen` and `lean`, and bounds its spawned processes at 120 s.
 - A check names the actor, the boundary, and the observable outcome. It exits nonzero on a
   mismatch and prints one result per case.
 - A public route is proved by an executed check over its public entry point. A build or a type
