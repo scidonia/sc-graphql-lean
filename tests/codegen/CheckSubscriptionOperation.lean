@@ -8,12 +8,16 @@ Actor: a package consumer invoking the built codegen executable, and a package c
 generated `OnEventAdded` module.
 
 Boundary: the built `codegen/.lake/build/bin/codegen` executable, invoked through
-`IO.Process.output` from the repository root over a subscription schema derived from the tracked
-`fixtures/codegen/schema.graphql` and a scratch subscription operation written into a temporary
-directory, writing `GeneratedOnEventAdded.lean` to a fresh temporary output path; the generated
-module's namespace declaration line and its emitted `gqlDocument` text, parsed with
-`GraphQL.Language.parseLocated`; and the generated module compiled with `lean -o` and exercised by
-an embedded assertion program run through `lean --run`.
+`IO.Process.output` from the repository root with its `vocabulary` and `operation` subcommands
+over a subscription schema derived from the tracked `fixtures/codegen/schema.graphql` and a
+scratch subscription operation written into a temporary directory, writing a companion
+`GeneratedSubscriptionSchema` vocabulary module (generated with
+`fixtures/codegen/scalar-mapping.json` and compiled before the operation module) and
+`GeneratedOnEventAdded.lean` to fresh temporary output paths; the generated module's namespace
+declaration line and its emitted `gqlDocument` text, parsed with
+`GraphQL.Language.parseLocated`; and the generated module compiled with `lean -o` and exercised
+by an embedded assertion program importing and opening `GeneratedSubscriptionSchema` and run
+through `lean --run`.
 
 Every case prints one result and the run exits nonzero when a case does not hold. Build the
 executable before running the check. The check writes only into a temporary directory and
@@ -23,6 +27,8 @@ reaches no network, clock, or external service.
 open GraphQL.Language
 
 private def schemaFixture : String := "fixtures/codegen/schema.graphql"
+private def scalarMappingFixture : String := "fixtures/codegen/scalar-mapping.json"
+private def vocabularyModule : String := "GeneratedSubscriptionSchema"
 private def codegenExecutable : String := "./codegen/.lake/build/bin/codegen"
 private def subscriptionOperationText : String :=
   "subscription OnEventAdded($status: EventStatus!) { eventAdded(status: $status) { id status title } }"
@@ -32,11 +38,19 @@ private def expect (condition : Bool) (message : String) : Except String Unit :=
   if condition then .ok () else .error message
 
 /-- Run the built executable with the repository root as its working directory. -/
-private def runCodegen (schema operation operationName output : String) :
+private def runCodegen (schema operation operationName output vocabularyModule : String) :
     IO IO.Process.Output :=
   IO.Process.output {
     cmd := codegenExecutable
-    args := #[schema, operation, operationName, output]
+    args := #["operation", schema, operation, operationName, output, vocabularyModule]
+    cwd := some "."
+  }
+
+/-- Run the built executable's vocabulary subcommand with a scalar-mapping spec. -/
+private def runVocabulary (schema output : String) : IO IO.Process.Output :=
+  IO.Process.output {
+    cmd := codegenExecutable
+    args := #["vocabulary", schema, output, vocabularyModule, "--mapping", scalarMappingFixture]
     cwd := some "."
   }
 
@@ -145,14 +159,14 @@ private def runAssertionProgram (directory program : System.FilePath) :
     env := #[("LEAN_PATH", some leanPath)]
   }
 
-/-- The spelling of one `GqlEnum_EventStatus` constructor, read from the emitted module's own
-inductive declaration. -/
+/-- The spelling of one `GqlEnum_EventStatus` constructor, read from the emitted vocabulary
+module's own inductive declaration. -/
 private def enumConstructor (moduleText value : String) : Except String String := do
   let lines := moduleText.splitOn "\n"
   let header := "inductive GqlEnum_EventStatus where"
   let index ← match lines.findIdx? (fun line => line.trimAscii.toString == header) with
     | some index => pure index
-    | none => throw "the emitted module declares no GqlEnum_EventStatus inductive"
+    | none => throw "the emitted vocabulary module declares no GqlEnum_EventStatus inductive"
   let block := (lines.drop (index + 1)).takeWhile fun line =>
     line.trimAscii.toString.startsWith "| "
   let constructors := block.map fun line =>
@@ -171,9 +185,11 @@ private def enumConstructor (moduleText value : String) : Except String String :
 private def assertionProgram (live scheduled : String) : String :=
   String.intercalate "\n" [
     "import GeneratedOnEventAdded",
+    s!"import {vocabularyModule}",
     "open Lean (Json)",
     "open GraphQL.Response",
     "open Generated_OnEventAdded",
+    s!"open {vocabularyModule}",
     "",
     "private def expect (condition : Bool) (message : String) : Except String Unit :=",
     "  if condition then .ok () else .error message",
@@ -259,6 +275,7 @@ private def checkSubscriptionGeneration : IO (Except String Unit) := do
       IO.FS.writeFile schema schemaText
       IO.FS.writeFile operation subscriptionOperationText
       let run ← runCodegen schema.toString operation.toString "OnEventAdded" output.toString
+        vocabularyModule
       let wroteOutput ← output.pathExists
       let moduleText ← if wroteOutput then IO.FS.readFile output else pure ""
       pure do
@@ -303,19 +320,35 @@ private def checkSubscriptionRoundTrip : IO (Except String Unit) := do
       let output := directory / "GeneratedOnEventAdded.lean"
       IO.FS.writeFile schema schemaText
       IO.FS.writeFile operation subscriptionOperationText
+      let vocabularyOutput := directory / "GeneratedSubscriptionSchema.lean"
+      let vocabularyRun ← runVocabulary schema.toString vocabularyOutput.toString
+      if vocabularyRun.exitCode != 0 then
+        return .error s!"the vocabulary generation exited {vocabularyRun.exitCode}, expected 0: {vocabularyRun.stderr}"
+      let wroteVocabulary ← vocabularyOutput.pathExists
+      if !wroteVocabulary then
+        return .error s!"the vocabulary CLI exited 0 but wrote no {vocabularyOutput}"
       let run ← runCodegen schema.toString operation.toString "OnEventAdded" output.toString
+        vocabularyModule
       if run.exitCode != 0 then
         return .error s!"the subscription operation exited {run.exitCode}, expected 0: {run.stderr}"
       let wroteOutput ← output.pathExists
       if !wroteOutput then
         return .error s!"the CLI exited 0 but wrote no {output}"
       let moduleText ← IO.FS.readFile output
-      let live ← match enumConstructor moduleText "LIVE" with
+      let vocabularyText ← IO.FS.readFile vocabularyOutput
+      let live ← match enumConstructor vocabularyText "LIVE" with
         | .error message => return .error message
         | .ok token => pure token
-      let scheduled ← match enumConstructor moduleText "SCHEDULED" with
+      let scheduled ← match enumConstructor vocabularyText "SCHEDULED" with
         | .error message => return .error message
         | .ok token => pure token
+      let vocabularyOlean := directory / "GeneratedSubscriptionSchema.olean"
+      let vocabularyCompile ← compileModule directory vocabularyOutput vocabularyOlean
+      if vocabularyCompile.exitCode != 0 then
+        return .error s!"the vocabulary module did not compile (exit {vocabularyCompile.exitCode}): {vocabularyCompile.stderr}"
+      let vocabularyOleanExists ← vocabularyOlean.pathExists
+      if !vocabularyOleanExists then
+        return .error s!"the vocabulary module compiled with exit 0 but produced no {vocabularyOlean}"
       let olean := directory / "GeneratedOnEventAdded.olean"
       let compileRun ← compileModule directory output olean
       if compileRun.exitCode != 0 then

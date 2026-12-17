@@ -8,10 +8,11 @@ generated `GeneratedAbstractDirectives` module.
 
 Boundary: the built `codegen/.lake/build/bin/codegen` executable, invoked through
 `IO.Process.output` from the repository root over an embedded interface schema and operation
-written into a temporary directory, writing a generated module to a fresh temporary output path;
+written into a temporary directory, writing a companion `GeneratedVocabulary` vocabulary module
+(compiled before the operation module) and a generated module to fresh temporary output paths;
 the emitted module's `gqlDocument` constant parsed with `GraphQL.Language.parseLocated`; and the
-generated module compiled with `lean -o` and exercised by an embedded assertion program run
-through `lean --run`.
+generated module compiled with `lean -o` and exercised by an embedded assertion program importing
+and opening `GeneratedVocabulary` and run through `lean --run`.
 
 Every case prints one result and the run exits nonzero when a case does not hold. Build the
 executable before running the check. The check writes only into temporary directories and reaches
@@ -20,6 +21,7 @@ no network, clock, or external service.
 
 open GraphQL.Language
 
+private def vocabularyModule : String := "GeneratedVocabulary"
 private def codegenExecutable : String := "./codegen/.lake/build/bin/codegen"
 
 private def abstractDirectivesSchemaText : String :=
@@ -224,11 +226,19 @@ private def collect (checks : List (Except String Unit)) : Except String Unit :=
   | _ => .error (String.intercalate "; " errors)
 
 /-- Run the built executable with the repository root as its working directory. -/
-private def runCodegen (schema operation operationName output : String) :
+private def runCodegen (schema operation operationName output vocabularyModule : String) :
     IO IO.Process.Output :=
   IO.Process.output {
     cmd := codegenExecutable
-    args := #[schema, operation, operationName, output]
+    args := #["operation", schema, operation, operationName, output, vocabularyModule]
+    cwd := some "."
+  }
+
+/-- Run the built executable's vocabulary subcommand. -/
+private def runVocabulary (schema output : String) : IO IO.Process.Output :=
+  IO.Process.output {
+    cmd := codegenExecutable
+    args := #["vocabulary", schema, output, vocabularyModule]
     cwd := some "."
   }
 
@@ -473,13 +483,35 @@ private def runAssertionProgram (directory program : System.FilePath) :
     env := #[("LEAN_PATH", some leanPath)]
   }
 
+/-- Generate the companion shared vocabulary module for a case schema and compile it before the
+operation module. -/
+private def generateAndCompileVocabulary (directory schema : System.FilePath) :
+    IO (Except String Unit) := do
+  let source := directory / "GeneratedVocabulary.lean"
+  let run ← runVocabulary schema.toString source.toString
+  if run.exitCode != 0 then
+    return .error s!"the vocabulary generation exited {run.exitCode}, expected 0: {run.stderr}"
+  let wroteSource ← source.pathExists
+  if !wroteSource then
+    return .error s!"the vocabulary CLI exited 0 but wrote no {source}"
+  let olean := directory / "GeneratedVocabulary.olean"
+  let compileRun ← compileModule directory source olean
+  if compileRun.exitCode != 0 then
+    return .error s!"the vocabulary module did not compile (exit {compileRun.exitCode}): {compileRun.stderr}"
+  let oleanExists ← olean.pathExists
+  if !oleanExists then
+    return .error s!"the vocabulary module compiled with exit 0 but produced no {olean}"
+  pure (.ok ())
+
 /-! ## Embedded assertion program -/
 
 private def assertionPreludeFor (moduleName namespaceName : String) : List String :=
   [ s!"import {moduleName}"
+  , s!"import {vocabularyModule}"
   , "open Lean (Json)"
   , "open GraphQL.Response"
   , s!"open {namespaceName}"
+  , s!"open {vocabularyModule}"
   , ""
   , "private def expect (condition : Bool) (message : String) : Except String Unit :="
   , "  if condition then .ok () else .error message"
@@ -528,9 +560,11 @@ private def assertionPrelude : List String :=
 type: module import, namespaces, and helpers without the presence helpers. -/
 private def plainAssertionPreludeFor (moduleName namespaceName : String) : List String :=
   [ s!"import {moduleName}"
+  , s!"import {vocabularyModule}"
   , "open Lean (Json)"
   , "open GraphQL.Response"
   , s!"open {namespaceName}"
+  , s!"open {vocabularyModule}"
   , ""
   , "private def expect (condition : Bool) (message : String) : Except String Unit :="
   , "  if condition then .ok () else .error message"
@@ -1405,7 +1439,11 @@ private def checkAbstractDirectives : IO (Except String Unit) := do
     let output := directory / "GeneratedAbstractDirectives.lean"
     IO.FS.writeFile schema abstractDirectivesSchemaText
     IO.FS.writeFile operation abstractDirectivesOperationText
+    match ← generateAndCompileVocabulary directory schema with
+    | .error message => return .error message
+    | .ok () => pure ()
     let run ← runCodegen schema.toString operation.toString "AbstractDirectives" output.toString
+      vocabularyModule
     if run.exitCode != 0 then
       return .error s!"the AbstractDirectives operation exited {run.exitCode}, expected 0: {run.stderr}"
     let wroteOutput ← output.pathExists
@@ -1447,7 +1485,11 @@ private def checkAbstractNestedDirectives : IO (Except String Unit) := do
     let output := directory / "GeneratedAbstractNestedDirectives.lean"
     IO.FS.writeFile schema abstractDirectivesSchemaText
     IO.FS.writeFile operation nestedAbstractDirectivesOperationText
+    match ← generateAndCompileVocabulary directory schema with
+    | .error message => return .error message
+    | .ok () => pure ()
     let run ← runCodegen schema.toString operation.toString "AbstractNestedDirectives" output.toString
+      vocabularyModule
     if run.exitCode != 0 then
       return .error s!"the AbstractNestedDirectives operation exited {run.exitCode}, expected 0: {run.stderr}"
     let wroteOutput ← output.pathExists
@@ -1490,7 +1532,11 @@ private def checkAbstractRepeatedFields : IO (Except String Unit) := do
     let output := directory / "GeneratedAbstractRepeatedFields.lean"
     IO.FS.writeFile schema abstractRepeatedFieldsSchemaText
     IO.FS.writeFile operation abstractRepeatedFieldsOperationText
+    match ← generateAndCompileVocabulary directory schema with
+    | .error message => return .error message
+    | .ok () => pure ()
     let run ← runCodegen schema.toString operation.toString "AbstractRepeatedFields" output.toString
+      vocabularyModule
     if run.exitCode != 0 then
       return .error s!"the AbstractRepeatedFields operation exited {run.exitCode}, expected 0: {run.stderr}"
     let wroteOutput ← output.pathExists
@@ -1533,7 +1579,11 @@ private def checkAbstractCoveringNesting : IO (Except String Unit) := do
     let output := directory / "GeneratedAbstractCoveringNesting.lean"
     IO.FS.writeFile schema abstractCoveringNestingSchemaText
     IO.FS.writeFile operation abstractCoveringNestingOperationText
+    match ← generateAndCompileVocabulary directory schema with
+    | .error message => return .error message
+    | .ok () => pure ()
     let run ← runCodegen schema.toString operation.toString "AbstractCoveringNesting" output.toString
+      vocabularyModule
     if run.exitCode != 0 then
       return .error s!"the AbstractCoveringNesting operation exited {run.exitCode}, expected 0: {run.stderr}"
     let wroteOutput ← output.pathExists
@@ -1571,7 +1621,11 @@ private def runAbstractSubcase (operationText operationName outputFileName _name
     let output := directory / outputFileName
     IO.FS.writeFile schema abstractDirectivesSchemaText
     IO.FS.writeFile operation operationText
+    match ← generateAndCompileVocabulary directory schema with
+    | .error message => return .error message
+    | .ok () => pure ()
     let run ← runCodegen schema.toString operation.toString operationName output.toString
+      vocabularyModule
     if run.exitCode != 0 then
       return .error s!"the {operationName} operation exited {run.exitCode}, expected 0: {run.stderr}"
     let wroteOutput ← output.pathExists

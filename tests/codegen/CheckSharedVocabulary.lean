@@ -1,0 +1,934 @@
+import Lean.Data.Json
+
+/-!
+# Shared schema vocabulary behavior checks
+
+Actor: a package consumer of the built `codegen/.lake/build/bin/codegen` executable, its
+generated shared vocabulary and operation modules, and a maintainer regenerating the tracked
+fixtures.
+
+Boundary: the built CLI's `vocabulary` and `operation` subcommands invoked through bounded
+process runs from the repository root, the generated module sources, the compiled modules on a
+temporary `LEAN_PATH` directory, and embedded Lean consumer programs run through `lean --run`.
+Each case writes only into temporary directories, reads tracked fixture inputs relative to the
+repository root, and reaches no network, clock, or external service.
+-/
+
+private def codegenExecutable : String := "./codegen/.lake/build/bin/codegen"
+private def schemaFixture : String := "fixtures/codegen/schema.graphql"
+private def scalarMappingFixture : String := "fixtures/codegen/scalar-mapping.json"
+private def githubSchemaFixture : String := "fixtures/codegen/github-schema.graphql"
+private def githubMappingFixture : String := "fixtures/codegen/github-scalars.json"
+private def githubRepositoryOperationFixture : String :=
+  "fixtures/codegen/github_repository_issues.graphql"
+private def githubCreateOperationFixture : String :=
+  "fixtures/codegen/github_create_issue.graphql"
+
+private partial def awaitPromise {α : Type} (promise : IO.Promise α) (deadline : Nat) :
+    IO Bool := do
+  if ← promise.isResolved then
+    return true
+  if (← IO.monoMsNow) >= deadline then
+    return false
+  IO.sleep 20
+  awaitPromise promise deadline
+
+/-- Run a child process with a bounded wait, capturing its exit code, stdout, and stderr. -/
+private def runBounded (cmd : String) (args : Array String) (cwd : Option String)
+    (env : Array (String × Option String)) (timeoutMs : Nat) :
+    IO (Except String (UInt32 × String × String)) := do
+  try
+    let stdio : IO.Process.StdioConfig := {
+      stdin := .null
+      stdout := .piped
+      stderr := .piped
+    }
+    let child ← IO.Process.spawn {
+      toStdioConfig := stdio
+      cmd := cmd
+      args := args
+      cwd := cwd
+      env := env
+    }
+    let stdoutTask ← IO.asTask child.stdout.readToEnd
+    let stderrTask ← IO.asTask child.stderr.readToEnd
+    let promise ← IO.Promise.new (α := Except String (UInt32 × String × String))
+    let _ ← IO.asTask do
+      try
+        let code ← child.wait
+        let out := match stdoutTask.get with
+          | .ok text => text
+          | .error _ => ""
+        let err := match stderrTask.get with
+          | .ok text => text
+          | .error _ => ""
+        promise.resolve (.ok (code, out, err))
+      catch error =>
+        promise.resolve (.error s!"process failed: {error}")
+    let deadline := (← IO.monoMsNow) + timeoutMs
+    let resolved ← awaitPromise promise deadline
+    if resolved then
+      match (promise.result?).get with
+      | some (.ok (code, out, err)) => pure (.ok (code, out, err))
+      | some (.error message) => pure (.error message)
+      | none => pure (.error "process produced no result")
+    else
+      let _ ← try child.kill; pure (Except.ok ()) catch error => pure (.error error.toString)
+      pure (.error s!"process timed out after {timeoutMs / 1000} s")
+  catch error =>
+    pure (.error s!"could not spawn {cmd}: {error}")
+
+/-- Run the built codegen executable from the repository root. -/
+private def runCli (args : Array String) (timeoutMs : Nat := 120000) :
+    IO (Except String (UInt32 × String × String)) :=
+  runBounded codegenExecutable args (some ".") #[] timeoutMs
+
+/-- The `LEAN_PATH` for a spawned `lean` child: the temporary directory, the repository root
+build, and the inherited `LEAN_PATH` entries. -/
+private def leanPathWith (directory : System.FilePath) : IO String := do
+  let current ← IO.currentDir
+  let rootBuild := (current.join ".lake/build/lib/lean").toString
+  let inherited ← IO.getEnv "LEAN_PATH"
+  let inheritedParts :=
+    match inherited with
+    | some value => value.splitOn ":"
+    | none => []
+  let parts := [directory.toString, rootBuild] ++ inheritedParts
+  pure (String.intercalate ":" (parts.filter fun part => !part.isEmpty))
+
+/-- Run the Lean compiler in `directory` with `directory` and the root build on `LEAN_PATH`. -/
+private def runLean (directory : System.FilePath) (args : Array String)
+    (timeoutMs : Nat := 120000) : IO (Except String (UInt32 × String × String)) := do
+  let leanPath ← leanPathWith directory
+  runBounded "lean" args (some directory.toString) #[("LEAN_PATH", some leanPath)] timeoutMs
+
+/-- Compile one Lean source into an olean, failing on a nonzero exit or a missing olean. -/
+private def compileSource (directory : System.FilePath) (source olean : System.FilePath) :
+    IO (Except String Unit) := do
+  match ← runLean directory #["-o", olean.toString, source.toString] with
+  | .error message => pure (.error s!"could not run lean on {source}: {message}")
+  | .ok (code, out, err) =>
+    if code != 0 then
+      pure (.error s!"{source} did not compile (exit {code}): {String.trimAscii (out ++ err)}")
+    else
+      if ← olean.pathExists then
+        pure (.ok ())
+      else
+        pure (.error s!"{source} compiled with exit 0 but produced no {olean}")
+
+/-- Compile a source whose root directory differs from the directory holding the oleans and the
+other modules on `LEAN_PATH`. -/
+private def compileSourceIn (sourceDir directory : System.FilePath)
+    (source olean : System.FilePath) : IO (Except String Unit) := do
+  let leanPath ← leanPathWith directory
+  match ← runBounded "lean" #["-o", olean.toString, source.toString]
+      (some sourceDir.toString) #[("LEAN_PATH", some leanPath)] 120000 with
+  | .error message => pure (.error s!"could not run lean on {source}: {message}")
+  | .ok (code, out, err) =>
+    if code != 0 then
+      pure (.error s!"{source} did not compile (exit {code}): {String.trimAscii (out ++ err)}")
+    else
+      if ← olean.pathExists then
+        pure (.ok ())
+      else
+        pure (.error s!"{source} compiled with exit 0 but produced no {olean}")
+
+private def expect (condition : Bool) (message : String) : Except String Unit :=
+  if condition then .ok () else .error message
+
+private def collect (checks : List (Except String Unit)) : Except String Unit :=
+  let errors := checks.filterMap fun check =>
+    match check with
+    | .ok () => none
+    | .error message => some message
+  match errors with
+  | [] => .ok ()
+  | _ => .error (String.intercalate "; " errors)
+
+private def expectZero (label : String) :
+    Except String (UInt32 × String × String) → Except String Unit
+  | .error message => .error s!"{label}: {message}"
+  | .ok (code, out, err) =>
+    if code == 0 then .ok ()
+    else .error s!"{label} exited {code}: {err}{out}"
+
+private def hasLine (source line : String) : Bool :=
+  (source.splitOn "\n").contains line
+
+private def hasPrefixLine (source marker : String) : Bool :=
+  (source.splitOn "\n").any fun line => line.startsWith marker
+
+private def countPrefixLines (source marker : String) : Nat :=
+  ((source.splitOn "\n").filter fun line => line.startsWith marker).length
+
+private def sharedDeclarationPrefixes : List String :=
+  [ "inductive GqlPresence"
+  , "def GqlDecodePresent"
+  , "def GqlDecodeArray"
+  , "def GqlEncodeArray"
+  , "def GqlDecodeFloat"
+  , "def GqlEncodeFloat"
+  , "abbrev GqlScalar_"
+  , "def GqlDecodeScalar_"
+  , "def GqlEncodeScalar_"
+  , "inductive GqlEnum_"
+  , "def GqlDecodeEnum_"
+  , "def GqlEncodeEnum_"
+  , "structure GqlInput_"
+  , "def GqlEncodeInput_" ]
+
+private def sharedDeclarationLines (source : String) : List String :=
+  (source.splitOn "\n").filter fun line =>
+    sharedDeclarationPrefixes.any fun marker => line.startsWith marker
+
+private def declarationKey (line : String) : String :=
+  let parts := (line.splitOn " ").filter fun part => !part.isEmpty
+  match parts with
+  | kind :: name :: _ => kind ++ " " ++ name
+  | _ => line
+
+private def duplicateDeclarationKeys (source : String) : List String :=
+  let keys := (sharedDeclarationLines source).map declarationKey
+  let rec loop (seen : List String) : List String → List String
+    | [] => []
+    | key :: rest =>
+      if seen.contains key then key :: loop seen rest else loop (key :: seen) rest
+  let duplicates := loop [] keys
+  duplicates.foldl (fun kept key => if kept.contains key then kept else kept ++ [key]) []
+
+/-! ## SV1: shared vocabulary across two operations -/
+
+private def sharedConsumerProgram : String :=
+  String.intercalate "\n" [
+    "import GeneratedVocabulary",
+    "import GeneratedFilteredEvents",
+    "import GeneratedAddEvent",
+    "",
+    "open Lean (Json)",
+    "open GraphQL.Response",
+    "open GeneratedVocabulary",
+    "open Generated_GetFilteredEvents",
+    "open Generated_AddEvent",
+    "",
+    "private def expect (condition : Bool) (message : String) : Except String Unit :=",
+    "  if condition then .ok () else .error message",
+    "",
+    "private def expectSome {α : Type} (value : Option α) (message : String) : Except String α :=",
+    "  match value with",
+    "  | some value => .ok value",
+    "  | none => .error message",
+    "",
+    "private def objectMember? (json : Json) (name : String) : Option Json :=",
+    "  (json.getObjVal? name).toOption",
+    "",
+    "private def parseJson (label text : String) : Except String Json :=",
+    "  match Json.parse text with",
+    "  | .ok json => .ok json",
+    "  | .error message => .error s!\"{label} is not valid JSON: {message}\"",
+    "",
+    "private def sharedWindow : GqlInput_EventWindow := {",
+    "  gql_startsAt := \"2026-01-01T08:00:00Z\"",
+    "  gql_endsAt := .present (some \"2026-01-01T10:00:00Z\")",
+    "}",
+    "",
+    "private def sharedStatus : GqlEnum_EventStatus := .«LIVE»",
+    "",
+    "private def sharedFilter : GqlInput_EventFilter := {",
+    "  gql_status := sharedStatus",
+    "  gql_tags := .present (some #[\"general\"])",
+    "  gql_windows := #[sharedWindow]",
+    "  gql_statuses := .present (some #[sharedStatus])",
+    "  gql_limit := .present 25",
+    "  gql_note := .present none",
+    "  gql_when := .present (some \"2026-03-01T10:00:00Z\")",
+    "}",
+    "",
+    "private def filteredVariables : GqlVariables_GetFilteredEvents := {",
+    "  gql_filter := sharedFilter",
+    "  gql_alt := .present (some sharedWindow)",
+    "}",
+    "",
+    "private def addVariables : GqlVariables_AddEvent := {",
+    "  gql_input := sharedWindow",
+    "  gql_title := \"Standup\"",
+    "}",
+    "",
+    "private def encodedFiltered : Except String Json := do",
+    "  let encoded ← GqlEncodeVariables_GetFilteredEvents filteredVariables",
+    "  parseJson \"the encoded filtered variables\" encoded.compress",
+    "",
+    "private def encodedFilter : Except String Json := do",
+    "  let json ← encodedFiltered",
+    "  let filterValue ← expectSome (objectMember? json \"filter\")",
+    "    \"the encoded variables omit filter\"",
+    "  pure filterValue",
+    "",
+    "private def encodedAdd : Except String Json := do",
+    "  let encoded ← GqlEncodeVariables_AddEvent addVariables",
+    "  parseJson \"the encoded add variables\" encoded.compress",
+    "",
+    "private def checkFilteredStatus : Except String Unit := do",
+    "  let filterValue ← encodedFilter",
+    "  let statusValue ← expectSome (objectMember? filterValue \"status\")",
+    "    \"the encoded filter omits status\"",
+    "  let shared : GqlEnum_EventStatus := sharedStatus",
+    "  expect (statusValue == Json.str \"LIVE\" && shared == .«LIVE»)",
+    "    s!\"the encoded filter status was {statusValue.compress}, expected LIVE\"",
+    "",
+    "private def checkFilteredWindows : Except String Unit := do",
+    "  let filterValue ← encodedFilter",
+    "  let windowsValue ← expectSome (objectMember? filterValue \"windows\")",
+    "    \"the encoded filter omits windows\"",
+    "  let expectedWindows ← parseJson \"the expected windows\"",
+    "    \"[{\\\"startsAt\\\":\\\"2026-01-01T08:00:00Z\\\",\\\"endsAt\\\":\\\"2026-01-01T10:00:00Z\\\"}]\"",
+    "  expect (windowsValue == expectedWindows)",
+    "    s!\"the encoded windows was {windowsValue.compress}, expected the nested shared window object\"",
+    "",
+    "private def checkFilteredAlt : Except String Unit := do",
+    "  let json ← encodedFiltered",
+    "  let altValue ← expectSome (objectMember? json \"alt\")",
+    "    \"an explicitly supplied alt produced no alt member\"",
+    "  let expectedAlt ← parseJson \"the expected alt\"",
+    "    \"{\\\"startsAt\\\":\\\"2026-01-01T08:00:00Z\\\",\\\"endsAt\\\":\\\"2026-01-01T10:00:00Z\\\"}\"",
+    "  expect (altValue == expectedAlt)",
+    "    s!\"the encoded alt was {altValue.compress}, expected the nested shared window object\"",
+    "",
+    "private def checkFilteredPresence : Except String Unit := do",
+    "  let filterValue ← encodedFilter",
+    "  let statusesValue ← expectSome (objectMember? filterValue \"statuses\")",
+    "    \"the encoded filter omits statuses\"",
+    "  let expectedStatuses ← parseJson \"the expected statuses\" \"[\\\"LIVE\\\"]\"",
+    "  let _ ← expect (statusesValue == expectedStatuses)",
+    "    s!\"the encoded statuses was {statusesValue.compress}, expected [LIVE]\"",
+    "  let noteValue ← expectSome (objectMember? filterValue \"note\")",
+    "    \"an explicitly present null note produced no note member\"",
+    "  let _ ← expect (noteValue == Json.null)",
+    "    s!\"the encoded note was {noteValue.compress}, expected null\"",
+    "  let whenValue ← expectSome (objectMember? filterValue \"when\")",
+    "    \"a supplied when produced no when member\"",
+    "  expect (whenValue == Json.str \"2026-03-01T10:00:00Z\")",
+    "    s!\"the encoded when was {whenValue.compress}, expected 2026-03-01T10:00:00Z\"",
+    "",
+    "private def checkAddEncoding : Except String Unit := do",
+    "  let json ← encodedAdd",
+    "  let inputValue ← expectSome (objectMember? json \"input\")",
+    "    \"the encoded variables omit input\"",
+    "  let expectedInput ← parseJson \"the expected input\"",
+    "    \"{\\\"startsAt\\\":\\\"2026-01-01T08:00:00Z\\\",\\\"endsAt\\\":\\\"2026-01-01T10:00:00Z\\\"}\"",
+    "  let _ ← expect (inputValue == expectedInput)",
+    "    s!\"the encoded input was {inputValue.compress}, expected the nested shared window object\"",
+    "  let titleValue ← expectSome (objectMember? json \"title\")",
+    "    \"the encoded variables omit title\"",
+    "  expect (titleValue == Json.str \"Standup\")",
+    "    s!\"the encoded title was {titleValue.compress}, expected Standup\"",
+    "",
+    "private def filteredResponse : Except String",
+    "    (Response Generated_GetFilteredEvents.GqlObject_0) := do",
+    "  let json ← parseJson \"the filtered response envelope\"",
+    "    \"{\\\"data\\\":{\\\"filterEvents\\\":[{\\\"id\\\":\\\"event-1\\\",\\\"status\\\":\\\"LIVE\\\"}]}}\"",
+    "  match GqlDecode_GetFilteredEvents json with",
+    "  | .error error => throw s!\"decode failed at {repr error.path}: {error.message}\"",
+    "  | .ok response => pure response",
+    "",
+    "private def checkFilteredDecode : Except String Unit := do",
+    "  let response ← filteredResponse",
+    "  let root ← match response.data with",
+    "    | .value root => pure root",
+    "    | .absent => throw \"response data is absent, expected a present value\"",
+    "    | .null => throw \"response data is null, expected a present value\"",
+    "  let events ← expectSome root.gql_filterEvents",
+    "    \"filterEvents decoded to null, expected an array\"",
+    "  let first ← expectSome events[0]? \"filterEvents has no element 0\"",
+    "  let _ ← expect (first.gql_id == \"event-1\")",
+    "    s!\"the decoded id was {first.gql_id}, expected event-1\"",
+    "  let decodedStatus : GqlEnum_EventStatus := first.gql_status",
+    "  expect (decodedStatus == sharedStatus)",
+    "    s!\"the decoded status was {repr decodedStatus}, expected shared LIVE\"",
+    "",
+    "private def addResponse : Except String",
+    "    (Response Generated_AddEvent.GqlObject_0) := do",
+    "  let json ← parseJson \"the add response envelope\"",
+    "    \"{\\\"data\\\":{\\\"createEvent\\\":{\\\"id\\\":\\\"event-2\\\",\\\"title\\\":\\\"Standup\\\",\\\"startsAt\\\":\\\"2026-01-01T08:00:00Z\\\",\\\"status\\\":\\\"LIVE\\\",\\\"tags\\\":[\\\"LIVE\\\",\\\"SCHEDULED\\\"]}}}\"",
+    "  match GqlDecode_AddEvent json with",
+    "  | .error error => throw s!\"decode failed at {repr error.path}: {error.message}\"",
+    "  | .ok response => pure response",
+    "",
+    "private def checkAddDecodeStatus : Except String Unit := do",
+    "  let response ← addResponse",
+    "  let root ← match response.data with",
+    "    | .value root => pure root",
+    "    | .absent => throw \"response data is absent, expected a present value\"",
+    "    | .null => throw \"response data is null, expected a present value\"",
+    "  let event ← expectSome root.gql_createEvent",
+    "    \"createEvent decoded to null, expected an object\"",
+    "  let decodedStatus : GqlEnum_EventStatus := event.gql_status",
+    "  expect (decodedStatus == sharedStatus)",
+    "    s!\"the decoded status was {repr decodedStatus}, expected shared LIVE\"",
+    "",
+    "private def checkAddDecodeTags : Except String Unit := do",
+    "  let response ← addResponse",
+    "  let root ← match response.data with",
+    "    | .value root => pure root",
+    "    | .absent => throw \"response data is absent, expected a present value\"",
+    "    | .null => throw \"response data is null, expected a present value\"",
+    "  let event ← expectSome root.gql_createEvent",
+    "    \"createEvent decoded to null, expected an object\"",
+    "  let tags ← expectSome event.gql_tags",
+    "    \"createEvent tags decoded to null, expected an array\"",
+    "  let expectedTags : Array GqlEnum_EventStatus := #[sharedStatus, .«SCHEDULED»]",
+    "  expect (tags == expectedTags)",
+    "    s!\"the decoded tags were {repr tags}, expected shared LIVE and SCHEDULED\"",
+    "",
+    "def main : IO Unit := do",
+    "  let checks : List (String × Except String Unit) := [",
+    "    (\"the shared enum and input values encode the GetFilteredEvents status\", checkFilteredStatus),",
+    "    (\"the shared input value encodes the GetFilteredEvents nested windows\", checkFilteredWindows),",
+    "    (\"the shared input value encodes the GetFilteredEvents alt window\", checkFilteredAlt),",
+    "    (\"the shared filter fields encode presence and mapped scalar values\", checkFilteredPresence),",
+    "    (\"the shared input value encodes the AddEvent input object\", checkAddEncoding),",
+    "    (\"the GetFilteredEvents response decodes to the shared enum type\", checkFilteredDecode),",
+    "    (\"the AddEvent response decodes its status to the shared enum type\", checkAddDecodeStatus),",
+    "    (\"the AddEvent response decodes its enum list to shared enum values\", checkAddDecodeTags)",
+    "  ]",
+    "  let mut failures := 0",
+    "  for (label, result) in checks do",
+    "    match result with",
+    "    | .ok () => IO.println s!\"ok   {label}\"",
+    "    | .error message =>",
+    "      failures := failures + 1",
+    "      IO.println s!\"FAIL {label}: {message}\"",
+    "  if failures == 0 then",
+    "    IO.println \"all shared-vocabulary assertions passed\"",
+    "  else",
+    "    IO.Process.exit 1"
+  ]
+
+private def checkSharedVocabulary : IO (Except String Unit) := do
+  IO.FS.withTempDir fun directory => do
+    let vocabularyPath := directory / "GeneratedVocabulary.lean"
+    let filteredPath := directory / "GeneratedFilteredEvents.lean"
+    let addPath := directory / "GeneratedAddEvent.lean"
+    let vocabularyResult ← runCli #[
+      "vocabulary",
+      schemaFixture,
+      vocabularyPath.toString,
+      "GeneratedVocabulary",
+      "--mapping", scalarMappingFixture,
+      "--operation", "fixtures/codegen/create_event_filter.graphql:GetFilteredEvents",
+      "--operation", "fixtures/codegen/add_event.graphql:AddEvent"]
+    match expectZero "the shared vocabulary generation" vocabularyResult with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let vocabularyWrote ← vocabularyPath.pathExists
+    if !vocabularyWrote then
+      return .error s!"the vocabulary CLI exited 0 but wrote no {vocabularyPath}"
+    let filteredResult ← runCli #[
+      "operation",
+      schemaFixture,
+      "fixtures/codegen/create_event_filter.graphql",
+      "GetFilteredEvents",
+      filteredPath.toString,
+      "GeneratedVocabulary",
+      scalarMappingFixture]
+    match expectZero "the GetFilteredEvents generation" filteredResult with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let filteredWrote ← filteredPath.pathExists
+    if !filteredWrote then
+      return .error s!"the GetFilteredEvents CLI exited 0 but wrote no {filteredPath}"
+    let addResult ← runCli #[
+      "operation",
+      schemaFixture,
+      "fixtures/codegen/add_event.graphql",
+      "AddEvent",
+      addPath.toString,
+      "GeneratedVocabulary",
+      scalarMappingFixture]
+    match expectZero "the AddEvent generation" addResult with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let addWrote ← addPath.pathExists
+    if !addWrote then
+      return .error s!"the AddEvent CLI exited 0 but wrote no {addPath}"
+    let vocabularySource ← IO.FS.readFile vocabularyPath
+    let filteredSource ← IO.FS.readFile filteredPath
+    let addSource ← IO.FS.readFile addPath
+    let expectedDeclarations : List (String × String) := [
+      ("inductive GqlPresence", "GqlPresence"),
+      ("def GqlDecodePresent", "GqlDecodePresent"),
+      ("def GqlDecodeArray", "GqlDecodeArray"),
+      ("def GqlEncodeArray", "GqlEncodeArray"),
+      ("def GqlDecodeFloat", "GqlDecodeFloat"),
+      ("def GqlEncodeFloat", "GqlEncodeFloat"),
+      ("abbrev GqlScalar_DateTime", "GqlScalar_DateTime"),
+      ("inductive GqlEnum_EventStatus", "GqlEnum_EventStatus"),
+      ("def GqlDecodeEnum_EventStatus", "GqlDecodeEnum_EventStatus"),
+      ("def GqlEncodeEnum_EventStatus", "GqlEncodeEnum_EventStatus"),
+      ("structure GqlInput_EventWindow", "GqlInput_EventWindow"),
+      ("def GqlEncodeInput_EventWindow", "GqlEncodeInput_EventWindow"),
+      ("structure GqlInput_EventFilter", "GqlInput_EventFilter"),
+      ("def GqlEncodeInput_EventFilter", "GqlEncodeInput_EventFilter")
+    ]
+    let sourceChecks : List (Except String Unit) :=
+      [expect (hasLine filteredSource "import GeneratedVocabulary")
+          "the GetFilteredEvents module does not import GeneratedVocabulary",
+        expect (hasLine filteredSource "open GeneratedVocabulary")
+          "the GetFilteredEvents module does not open GeneratedVocabulary",
+        expect (hasLine addSource "import GeneratedVocabulary")
+          "the AddEvent module does not import GeneratedVocabulary",
+        expect (hasLine addSource "open GeneratedVocabulary")
+          "the AddEvent module does not open GeneratedVocabulary",
+        expect ((sharedDeclarationLines vocabularySource).length > 0)
+          "the vocabulary module declares no shared definitions",
+        expect ((sharedDeclarationLines filteredSource).isEmpty)
+          s!"the GetFilteredEvents module declares shared definitions: {repr (sharedDeclarationLines filteredSource)}",
+        expect ((sharedDeclarationLines addSource).isEmpty)
+          s!"the AddEvent module declares shared definitions: {repr (sharedDeclarationLines addSource)}"] ++
+      expectedDeclarations.map fun (marker, name) =>
+        expect (countPrefixLines vocabularySource marker == 1)
+          s!"the vocabulary module declares {name} {countPrefixLines vocabularySource marker} times, expected once"
+    match collect sourceChecks with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let vocabularyOlean := directory / "GeneratedVocabulary.olean"
+    match ← compileSource directory vocabularyPath vocabularyOlean with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let filteredOlean := directory / "GeneratedFilteredEvents.olean"
+    match ← compileSource directory filteredPath filteredOlean with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let addOlean := directory / "GeneratedAddEvent.olean"
+    match ← compileSource directory addPath addOlean with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let consumer := directory / "UseShared.lean"
+    IO.FS.writeFile consumer sharedConsumerProgram
+    match ← runLean directory #["--run", consumer.toString] with
+    | .error message => return .error s!"the shared-vocabulary consumer failed: {message}"
+    | .ok (code, out, err) =>
+      if code != 0 then
+        return .error s!"the shared-vocabulary consumer exited {code}: {out}{err}"
+      let okLines := (out.splitOn "\n").filter fun line => line.startsWith "ok "
+      match expect (okLines.length == 8)
+          s!"the shared-vocabulary consumer printed {okLines.length} ok results, expected 8: {out}{err}" with
+      | .error message => return .error message
+      | .ok () => pure (.ok ())
+
+/-! ## SV2: GitHub reachability-limited vocabulary and cost line -/
+
+private def checkGitHubReachabilityVocabulary : IO (Except String Unit) := do
+  IO.FS.withTempDir fun directory => do
+    let output := directory / "GeneratedGitHubVocab.lean"
+    let generationStart ← IO.monoMsNow
+    let genResult ← runCli #[
+      "vocabulary",
+      githubSchemaFixture,
+      output.toString,
+      "GeneratedGitHubVocab",
+      "--mapping", githubMappingFixture,
+      "--operation", s!"{githubRepositoryOperationFixture}:RepositoryIssues",
+      "--operation", s!"{githubCreateOperationFixture}:CreateIssue"]
+    let generationEnd ← IO.monoMsNow
+    let generationMs := generationEnd - generationStart
+    match expectZero "the GitHub vocabulary generation" genResult with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let wroteOutput ← output.pathExists
+    if !wroteOutput then
+      return .error s!"the GitHub vocabulary CLI exited 0 but wrote no {output}"
+    let source ← IO.FS.readFile output
+    let bytes ← IO.FS.readBinFile output
+    let positiveTokens : List String := [
+      "GqlEnum_IssueEventConfidenceLevel",
+      "GqlEnum_IssueOrderField",
+      "GqlEnum_OrderDirection",
+      "GqlEnum_SearchType",
+      "GqlInput_AgentAssignmentInput",
+      "GqlInput_IssueFieldCreateOrUpdateInput",
+      "GqlInput_CreateIssueInput",
+      "GqlInput_IssueOrder",
+      "abbrev GqlScalar_DateTime",
+      "abbrev GqlScalar_URI"
+    ]
+    let negativeTokens : List String := [
+      "GqlInput_IssueFilters",
+      "GqlEnum_SponsorsCountryOrRegionCode",
+      "GqlScalar_GitObjectID"
+    ]
+    let sourceChecks : List (Except String Unit) :=
+      positiveTokens.map (fun token => expect (source.contains token)
+          s!"the reachable definition {token} is absent from the generated vocabulary") ++
+      negativeTokens.map (fun token => expect (!(source.contains token))
+          s!"the unreachable definition {token} is present in the generated vocabulary")
+    match collect sourceChecks with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let enumCount := countPrefixLines source "inductive GqlEnum_"
+    let inputCount := countPrefixLines source "structure GqlInput_"
+    let scalarCount := countPrefixLines source "abbrev GqlScalar_"
+    let olean := directory / "GeneratedGitHubVocab.olean"
+    let compileStart ← IO.monoMsNow
+    let compileResult ← compileSource directory output olean
+    let compileEnd ← IO.monoMsNow
+    let compileMs := compileEnd - compileStart
+    match compileResult with
+    | .error message => return .error message
+    | .ok () => pure ()
+    IO.println s!"SV2 vocabulary cost: bytes={bytes.size} enums={enumCount} inputs={inputCount} scalars={scalarCount} generation_ms={generationMs} compile_ms={compileMs}"
+    pure (.ok ())
+
+/-! ## SV3: unmapped input-referenced scalar refusal and mapped control -/
+
+private def checkRefusalDiagnostic (label : String) (output : System.FilePath)
+    (run : Except String (UInt32 × String × String)) (wroteOutput : Bool) :
+    Except String Unit := do
+  match run with
+  | .error message => throw s!"{label}: {message}"
+  | .ok (code, _out, err) =>
+    let _ ← expect (code != 0) s!"{label} exited 0, expected nonzero"
+    let _ ← expect (!wroteOutput) s!"{label} wrote {output}"
+    let lines := (err.splitOn "\n").filter fun line => !line.trimAscii.toString.isEmpty
+    let _ ← expect (lines.length == 1)
+      s!"{label} printed {lines.length} nonempty diagnostic lines, expected exactly one: {err}"
+    let diagnostic := (lines[0]?).getD ""
+    let _ ← expect (diagnostic.contains "error:")
+      s!"{label} diagnostic was not an error line: {err}"
+    let _ ← expect (diagnostic.contains "CustomScalar")
+      s!"{label} diagnostic did not name CustomScalar: {err}"
+    expect (diagnostic.contains "not mapped")
+      s!"{label} diagnostic did not report the unmapped scalar: {err}"
+
+private def checkUnmappedScalarRefusal : IO (Except String Unit) := do
+  let schemaText :=
+    "scalar CustomScalar\ninput ProbeInput { value: CustomScalar! }\ntype Query { probe(input: ProbeInput!): String }"
+  let operationText := "query Probe($input: ProbeInput!) { probe(input: $input) }"
+  let emptyMappingText := "[]"
+  let mappedMappingText :=
+    "[{\"name\":\"CustomScalar\",\"leanType\":\"String\",\"decoder\":\"asString\",\"encoder\":\"fun gqlValue => .ok (Json.str gqlValue)\"}]"
+  IO.FS.withTempDir fun directory => do
+    let schema := directory / "schema.graphql"
+    let operation := directory / "operation.graphql"
+    let emptyMapping := directory / "empty-mapping.json"
+    let mappedMapping := directory / "mapped-mapping.json"
+    let wideOutput := directory / "RefusedSchemaWide.lean"
+    let reachOutput := directory / "RefusedReachable.lean"
+    let controlOutput := directory / "ProbeSchema.lean"
+    IO.FS.writeFile schema schemaText
+    IO.FS.writeFile operation operationText
+    IO.FS.writeFile emptyMapping emptyMappingText
+    IO.FS.writeFile mappedMapping mappedMappingText
+    let wideResult ← runCli #[
+      "vocabulary", schema.toString, wideOutput.toString, "ProbeSchema",
+      "--mapping", emptyMapping.toString]
+    let wideWrote ← wideOutput.pathExists
+    match checkRefusalDiagnostic "the schema-wide refusal" wideOutput wideResult wideWrote with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let reachResult ← runCli #[
+      "vocabulary", schema.toString, reachOutput.toString, "ProbeSchema",
+      "--mapping", emptyMapping.toString,
+      "--operation", s!"{operation.toString}:Probe"]
+    let reachWrote ← reachOutput.pathExists
+    match checkRefusalDiagnostic "the reachability refusal" reachOutput reachResult reachWrote with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let controlResult ← runCli #[
+      "vocabulary", schema.toString, controlOutput.toString, "ProbeSchema",
+      "--mapping", mappedMapping.toString]
+    match expectZero "the mapped control generation" controlResult with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let controlWrote ← controlOutput.pathExists
+    if !controlWrote then
+      return .error s!"the mapped control exited 0 but wrote no {controlOutput}"
+    let controlSource ← IO.FS.readFile controlOutput
+    let sourceChecks : List (Except String Unit) := [
+      expect (hasPrefixLine controlSource "abbrev GqlScalar_CustomScalar := String")
+        "the mapped control vocabulary does not declare abbrev GqlScalar_CustomScalar := String",
+      expect (hasPrefixLine controlSource "structure GqlInput_ProbeInput")
+        "the mapped control vocabulary does not declare structure GqlInput_ProbeInput"
+    ]
+    match collect sourceChecks with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let controlOlean := directory / "ProbeSchema.olean"
+    match ← compileSource directory controlOutput controlOlean with
+    | .error message => return .error message
+    | .ok () => pure (.ok ())
+
+/-! ## SV4: tracked fixtures regenerate byte-identically and share the vocabulary -/
+
+private def inlineAbstractSchemaText : String :=
+  "interface Node {\n  id: ID!\n  label: String\n}\n\ntype AdminUser implements Node {\n  id: ID!\n  label: String\n  adminLevel: Int!\n}\n\ntype GuestUser implements Node {\n  id: ID!\n  label: String\n  guestSince: String\n}\n\ntype Event implements Node {\n  id: ID!\n  label: String\n  title: String!\n  score: Int\n}\n\nunion SearchResult = AdminUser | Event\n\ntype Query {\n  node(id: ID!): Node\n  search(query: String!): SearchResult\n}\n"
+
+private def inlineAbstractOperationText : String :=
+  "query GetAbstractTypes($id: ID!, $query: String!) {\n  node(id: $id) {\n    id\n    label\n    ...NodeFields\n    ... on AdminUser { adminLevel }\n    ... on GuestUser { guestSince }\n  }\n  search(query: $query) {\n    ...NodeFields\n    ... on Event { title }\n    ...AdminCard\n  }\n}\n\nfragment NodeFields on Node {\n  id\n}\n\nfragment AdminCard on AdminUser {\n  adminLevel\n}\n"
+
+private def vocabularyFixtureNames : List String :=
+  [ "GeneratedSchema.lean"
+  , "GeneratedGitHubSchema.lean"
+  , "GeneratedDirectivesSchema.lean"
+  , "GeneratedSubscriptionSchema.lean"
+  , "GeneratedAbstractSchema.lean" ]
+
+private def operationFixtureNames : List String :=
+  [ "Generated.lean"
+  , "GeneratedEvent.lean"
+  , "GeneratedTournament.lean"
+  , "GeneratedListOps.lean"
+  , "GeneratedFilteredEvents.lean"
+  , "GeneratedAddEvent.lean"
+  , "GeneratedUserCard.lean"
+  , "GeneratedAnonymousEvent.lean"
+  , "GeneratedSelectedOperation.lean"
+  , "GeneratedRepositoryIssues.lean"
+  , "GeneratedCreateIssue.lean"
+  , "GeneratedDirectives.lean"
+  , "GeneratedEventAdded.lean"
+  , "GeneratedAbstractTypes.lean" ]
+
+private structure RegenEntry where
+  trackedName : String
+  subcommand : String
+  args : Array String
+
+private def regenEntries (outDir workDir : System.FilePath) : List RegenEntry :=
+  let out := fun (name : String) => (outDir / name).toString
+  let abstractSchema := (workDir / "abstract_schema.graphql").toString
+  let abstractOperation := (workDir / "get_abstract_types.graphql").toString
+  [
+    { trackedName := "GeneratedSchema.lean", subcommand := "vocabulary",
+      args := #["fixtures/codegen/schema.graphql", out "GeneratedSchema.lean", "GeneratedSchema",
+        "--mapping", "fixtures/codegen/scalar-mapping.json"] },
+    { trackedName := "GeneratedGitHubSchema.lean", subcommand := "vocabulary",
+      args := #["fixtures/codegen/github-schema.graphql", out "GeneratedGitHubSchema.lean",
+        "GeneratedGitHubSchema", "--mapping", "fixtures/codegen/github-scalars.json",
+        "--operation", "fixtures/codegen/github_repository_issues.graphql:RepositoryIssues",
+        "--operation", "fixtures/codegen/github_create_issue.graphql:CreateIssue"] },
+    { trackedName := "GeneratedDirectivesSchema.lean", subcommand := "vocabulary",
+      args := #["fixtures/codegen/directives_schema.graphql", out "GeneratedDirectivesSchema.lean",
+        "GeneratedDirectivesSchema", "--mapping", "fixtures/codegen/scalar-mapping.json"] },
+    { trackedName := "GeneratedSubscriptionSchema.lean", subcommand := "vocabulary",
+      args := #["fixtures/codegen/subscription_schema.graphql",
+        out "GeneratedSubscriptionSchema.lean", "GeneratedSubscriptionSchema"] },
+    { trackedName := "GeneratedAbstractSchema.lean", subcommand := "vocabulary",
+      args := #[abstractSchema, out "GeneratedAbstractSchema.lean", "GeneratedAbstractSchema"] },
+    { trackedName := "Generated.lean", subcommand := "operation",
+      args := #["fixtures/codegen/schema.graphql", "fixtures/codegen/get_user.graphql",
+        "GetUser", out "Generated.lean", "GeneratedSchema"] },
+    { trackedName := "GeneratedEvent.lean", subcommand := "operation",
+      args := #["fixtures/codegen/schema.graphql", "fixtures/codegen/get_event.graphql",
+        "GetEvent", out "GeneratedEvent.lean", "GeneratedSchema",
+        "fixtures/codegen/scalar-mapping.json"] },
+    { trackedName := "GeneratedTournament.lean", subcommand := "operation",
+      args := #["fixtures/codegen/schema.graphql", "fixtures/codegen/get_tournament.graphql",
+        "GetTournament", out "GeneratedTournament.lean", "GeneratedSchema",
+        "fixtures/codegen/scalar-mapping.json"] },
+    { trackedName := "GeneratedListOps.lean", subcommand := "operation",
+      args := #["fixtures/codegen/schema.graphql", "fixtures/codegen/get_events_by_list.graphql",
+        "GetEventsByList", out "GeneratedListOps.lean", "GeneratedSchema",
+        "fixtures/codegen/scalar-mapping.json"] },
+    { trackedName := "GeneratedFilteredEvents.lean", subcommand := "operation",
+      args := #["fixtures/codegen/schema.graphql", "fixtures/codegen/create_event_filter.graphql",
+        "GetFilteredEvents", out "GeneratedFilteredEvents.lean", "GeneratedSchema",
+        "fixtures/codegen/scalar-mapping.json"] },
+    { trackedName := "GeneratedAddEvent.lean", subcommand := "operation",
+      args := #["fixtures/codegen/schema.graphql", "fixtures/codegen/add_event.graphql",
+        "AddEvent", out "GeneratedAddEvent.lean", "GeneratedSchema",
+        "fixtures/codegen/scalar-mapping.json"] },
+    { trackedName := "GeneratedUserCard.lean", subcommand := "operation",
+      args := #["fixtures/codegen/schema.graphql", "fixtures/codegen/get_user_card.graphql",
+        "GetUserCard", out "GeneratedUserCard.lean", "GeneratedSchema",
+        "fixtures/codegen/scalar-mapping.json"] },
+    { trackedName := "GeneratedAnonymousEvent.lean", subcommand := "operation",
+      args := #["fixtures/codegen/schema.graphql", "fixtures/codegen/anonymous_event.graphql",
+        "AnonymousEvent", out "GeneratedAnonymousEvent.lean", "GeneratedSchema",
+        "fixtures/codegen/scalar-mapping.json"] },
+    { trackedName := "GeneratedSelectedOperation.lean", subcommand := "operation",
+      args := #["fixtures/codegen/schema.graphql", "fixtures/codegen/multi_operation.graphql",
+        "SelectedOperation", out "GeneratedSelectedOperation.lean", "GeneratedSchema",
+        "fixtures/codegen/scalar-mapping.json"] },
+    { trackedName := "GeneratedRepositoryIssues.lean", subcommand := "operation",
+      args := #["fixtures/codegen/github-schema.graphql",
+        "fixtures/codegen/github_repository_issues.graphql", "RepositoryIssues",
+        out "GeneratedRepositoryIssues.lean", "GeneratedGitHubSchema",
+        "fixtures/codegen/github-scalars.json"] },
+    { trackedName := "GeneratedCreateIssue.lean", subcommand := "operation",
+      args := #["fixtures/codegen/github-schema.graphql",
+        "fixtures/codegen/github_create_issue.graphql", "CreateIssue",
+        out "GeneratedCreateIssue.lean", "GeneratedGitHubSchema",
+        "fixtures/codegen/github-scalars.json"] },
+    { trackedName := "GeneratedDirectives.lean", subcommand := "operation",
+      args := #["fixtures/codegen/directives_schema.graphql", "fixtures/codegen/directives.graphql",
+        "Directives", out "GeneratedDirectives.lean", "GeneratedDirectivesSchema"] },
+    { trackedName := "GeneratedEventAdded.lean", subcommand := "operation",
+      args := #["fixtures/codegen/subscription_schema.graphql", "fixtures/codegen/event_added.graphql",
+        "EventAdded", out "GeneratedEventAdded.lean", "GeneratedSubscriptionSchema"] },
+    { trackedName := "GeneratedAbstractTypes.lean", subcommand := "operation",
+      args := #[abstractSchema, abstractOperation, "GetAbstractTypes",
+        out "GeneratedAbstractTypes.lean", "GeneratedAbstractSchema"] }
+  ]
+
+private def runRegenInto (outDir : System.FilePath) :
+    IO (Except String (List (String × ByteArray))) := do
+  IO.FS.writeFile (outDir / "abstract_schema.graphql") inlineAbstractSchemaText
+  IO.FS.writeFile (outDir / "get_abstract_types.graphql") inlineAbstractOperationText
+  let mut collected : List (String × ByteArray) := []
+  for entry in regenEntries outDir outDir do
+    let cliArgs := #[entry.subcommand] ++ entry.args
+    let result ← runCli cliArgs
+    match expectZero s!"regenerating {entry.trackedName}" result with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let outputPath := outDir / entry.trackedName
+    let wrote ← outputPath.pathExists
+    if !wrote then
+      return .error s!"regenerating {entry.trackedName} exited 0 but wrote no {outputPath}"
+    let bytes ← IO.FS.readBinFile outputPath
+    collected := collected ++ [(entry.trackedName, bytes)]
+  pure (.ok collected)
+
+private def expectedVocabularyModule : String → String
+  | name =>
+    if name == "GeneratedRepositoryIssues.lean" || name == "GeneratedCreateIssue.lean" then
+      "GeneratedGitHubSchema"
+    else if name == "GeneratedDirectives.lean" then
+      "GeneratedDirectivesSchema"
+    else if name == "GeneratedEventAdded.lean" then
+      "GeneratedSubscriptionSchema"
+    else if name == "GeneratedAbstractTypes.lean" then
+      "GeneratedAbstractSchema"
+    else
+      "GeneratedSchema"
+
+private def checkTrackedRegeneration : IO (Except String Unit) := do
+  let repoRoot ← IO.currentDir
+  let fixtureDirectory := repoRoot / "fixtures/codegen"
+  IO.FS.withTempDir fun firstDir => do
+    IO.FS.withTempDir fun secondDir => do
+      match ← runRegenInto firstDir with
+      | .error message => return .error message
+      | .ok first =>
+        match ← runRegenInto secondDir with
+        | .error message => return .error message
+        | .ok second =>
+          let mut checks : List (Except String Unit) := []
+          if first.length != 19 || second.length != 19 then
+            checks := checks ++ [.error s!"regeneration produced {first.length} and {second.length} modules, expected 19"]
+          for (name, firstBytes) in first do
+            match second.find? (fun entry => entry.1 == name) with
+            | none =>
+              checks := checks ++ [.error s!"the second regeneration wrote no {name}"]
+            | some (_, secondBytes) =>
+              checks := checks ++ [expect (firstBytes == secondBytes)
+                s!"the two regenerations of {name} differ ({firstBytes.size} and {secondBytes.size} bytes)"]
+            let trackedPath := fixtureDirectory / name
+            if ← trackedPath.pathExists then
+              let trackedBytes ← IO.FS.readBinFile trackedPath
+              checks := checks ++ [expect (firstBytes == trackedBytes)
+                s!"the regenerated {name} differs from the tracked {trackedPath} ({firstBytes.size} and {trackedBytes.size} bytes)"]
+            else
+              checks := checks ++ [.error s!"the tracked fixture {trackedPath} is absent"]
+          match collect checks with
+          | .error message => return .error message
+          | .ok () => pure ()
+          IO.FS.withTempDir fun oleanDir => do
+            let mut compileChecks : List (Except String Unit) := []
+            for name in vocabularyFixtureNames do
+              let olean := oleanDir / (name.replace ".lean" ".olean")
+              match ← compileSourceIn firstDir oleanDir (firstDir / name) olean with
+              | .error message => compileChecks := compileChecks ++ [.error message]
+              | .ok () => compileChecks := compileChecks ++ [.ok ()]
+            for name in operationFixtureNames do
+              let olean := oleanDir / (name.replace ".lean" ".olean")
+              match ← compileSourceIn firstDir oleanDir (firstDir / name) olean with
+              | .error message => compileChecks := compileChecks ++ [.error message]
+              | .ok () => compileChecks := compileChecks ++ [.ok ()]
+            match collect compileChecks with
+            | .error message => return .error message
+            | .ok () => pure ()
+            let mut sourceChecks : List (Except String Unit) := []
+            for name in vocabularyFixtureNames do
+              let source ← IO.FS.readFile (fixtureDirectory / name)
+              sourceChecks := sourceChecks ++ [
+                expect (!(sharedDeclarationLines source).isEmpty)
+                  s!"the vocabulary module {name} declares no shared definitions",
+                expect (duplicateDeclarationKeys source).isEmpty
+                  s!"the vocabulary module {name} duplicates shared definitions {repr (duplicateDeclarationKeys source)}",
+                expect (countPrefixLines source "inductive GqlPresence" == 1)
+                  s!"the vocabulary module {name} declares GqlPresence {countPrefixLines source "inductive GqlPresence"} times",
+                expect (countPrefixLines source "def GqlDecodePresent" == 1)
+                  s!"the vocabulary module {name} declares GqlDecodePresent {countPrefixLines source "def GqlDecodePresent"} times",
+                expect (countPrefixLines source "def GqlDecodeArray" == 1)
+                  s!"the vocabulary module {name} declares GqlDecodeArray {countPrefixLines source "def GqlDecodeArray"} times",
+                expect (countPrefixLines source "def GqlEncodeArray" == 1)
+                  s!"the vocabulary module {name} declares GqlEncodeArray {countPrefixLines source "def GqlEncodeArray"} times",
+                expect (countPrefixLines source "def GqlDecodeFloat" == 1)
+                  s!"the vocabulary module {name} declares GqlDecodeFloat {countPrefixLines source "def GqlDecodeFloat"} times",
+                expect (countPrefixLines source "def GqlEncodeFloat" == 1)
+                  s!"the vocabulary module {name} declares GqlEncodeFloat {countPrefixLines source "def GqlEncodeFloat"} times"]
+            for name in operationFixtureNames do
+              let source ← IO.FS.readFile (fixtureDirectory / name)
+              let vocabularyModule := expectedVocabularyModule name
+              sourceChecks := sourceChecks ++ [
+                expect ((sharedDeclarationLines source).isEmpty)
+                  s!"the operation module {name} declares shared definitions {repr (sharedDeclarationLines source)}",
+                expect (hasLine source s!"import {vocabularyModule}")
+                  s!"the operation module {name} does not import {vocabularyModule}",
+                expect (hasLine source s!"open {vocabularyModule}")
+                  s!"the operation module {name} does not open {vocabularyModule}"]
+            let filteredSource ← IO.FS.readFile (fixtureDirectory / "GeneratedFilteredEvents.lean")
+            let addSource ← IO.FS.readFile (fixtureDirectory / "GeneratedAddEvent.lean")
+            let tournamentSource ← IO.FS.readFile (fixtureDirectory / "GeneratedTournament.lean")
+            let eventSource ← IO.FS.readFile (fixtureDirectory / "GeneratedEvent.lean")
+            let userCardSource ← IO.FS.readFile (fixtureDirectory / "GeneratedUserCard.lean")
+            sourceChecks := sourceChecks ++ [
+              expect (filteredSource.contains "GqlInput_EventFilter")
+                "the tracked GetFilteredEvents module does not reference GqlInput_EventFilter",
+              expect (filteredSource.contains "GqlInput_EventWindow")
+                "the tracked GetFilteredEvents module does not reference GqlInput_EventWindow",
+              expect (filteredSource.contains "GqlEnum_EventStatus")
+                "the tracked GetFilteredEvents module does not reference GqlEnum_EventStatus",
+              expect (addSource.contains "GqlInput_EventWindow")
+                "the tracked AddEvent module does not reference GqlInput_EventWindow",
+              expect (addSource.contains "GqlEnum_EventStatus")
+                "the tracked AddEvent module does not reference GqlEnum_EventStatus",
+              expect (tournamentSource.contains "GqlEnum_EventStatus")
+                "the tracked GetTournament module does not reference GqlEnum_EventStatus",
+              expect (eventSource.contains "GqlScalar_DateTime")
+                "the tracked GetEvent module does not reference GqlScalar_DateTime",
+              expect (userCardSource.contains "GqlPresence")
+                "the tracked GetUserCard module does not reference GqlPresence"]
+            let eventSchemaImports :=
+              (operationFixtureNames.filter fun name =>
+                expectedVocabularyModule name == "GeneratedSchema").length
+            sourceChecks := sourceChecks ++ [
+              expect (eventSchemaImports >= 2)
+                s!"only {eventSchemaImports} operation modules use the shared GeneratedSchema vocabulary"]
+            match collect sourceChecks with
+            | .error message => return .error message
+            | .ok () => pure (.ok ())
+
+def main : IO Unit := do
+  let checks : List (String × IO (Except String Unit)) := [
+    ("SV1 shared vocabulary across two operations", checkSharedVocabulary),
+    ("SV2 GitHub reachability-limited vocabulary and cost line",
+      checkGitHubReachabilityVocabulary),
+    ("SV3 unmapped input-referenced scalar refusal and mapped control",
+      checkUnmappedScalarRefusal),
+    ("SV4 tracked fixtures regenerate byte-identically and share the vocabulary",
+      checkTrackedRegeneration)
+  ]
+  let mut failures := 0
+  for (scenario, check) in checks do
+    match ← check with
+    | .ok () => IO.println s!"ok   {scenario}"
+    | .error message =>
+      failures := failures + 1
+      IO.println s!"FAIL {scenario}: {message}"
+  if failures == 0 then
+    IO.println "all shared-vocabulary checks passed"
+  else
+    IO.println s!"{failures} shared-vocabulary check(s) failed"
+    IO.Process.exit 1

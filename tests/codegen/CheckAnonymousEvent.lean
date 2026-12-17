@@ -1,4 +1,5 @@
 import GeneratedAnonymousEvent
+import GeneratedSchema
 import GraphQL.Language
 import GraphQL.Response
 
@@ -10,10 +11,11 @@ Actor: a package consumer of the generated `AnonymousEvent` module.
 Boundary: the generated public document constant `Generated_AnonymousEvent.gqlDocument`,
 decoder `Generated_AnonymousEvent.GqlDecode_AnonymousEvent`, and the tracked
 `fixtures/codegen/GeneratedAnonymousEvent.lean` module compiled from the tracked
-`fixtures/codegen/anonymous_event.graphql` anonymous operation; the document constant is parsed
-with `GraphQL.Language.parseLocated`.
+`fixtures/codegen/anonymous_event.graphql` anonymous operation against the shared vocabulary
+`GeneratedSchema`; the document constant is parsed with `GraphQL.Language.parseLocated`.
 
 Every case prints one result and the run exits nonzero when a case does not hold. Compile
+`fixtures/codegen/GeneratedSchema.lean` and then
 `fixtures/codegen/GeneratedAnonymousEvent.lean` into a directory on `LEAN_PATH` before running
 the check; no case reaches a network, clock, or external service.
 -/
@@ -21,6 +23,7 @@ the check; no case reaches a network, clock, or external service.
 open Lean (Json)
 open GraphQL.Language
 open GraphQL.Response
+open GeneratedSchema
 open Generated_AnonymousEvent
 
 private def generatedFixture : String := "fixtures/codegen/GeneratedAnonymousEvent.lean"

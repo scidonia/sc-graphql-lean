@@ -1,4 +1,5 @@
 import GeneratedAbstractTypes
+import GeneratedAbstractSchema
 import GraphQL.Language
 import GraphQL.Schema
 import GraphQL.Validation
@@ -10,10 +11,11 @@ Actor: a package consumer of the codegen executable, and a package consumer of t
 `GetAbstractTypes` module.
 
 Boundary: the built `codegen/.lake/build/bin/codegen` executable, invoked through
-`IO.Process.output` from the repository root over an embedded interface/union schema and
-operation written into a temporary directory, and the generated public `GqlDecode_GetAbstractTypes`
-decoder and `gqlDocument` constant compiled onto `LEAN_PATH`, together with the public GraphQL
-language, schema, and validation library.
+`IO.Process.output` from the repository root with the `operation` subcommand over an embedded
+interface/union schema and operation written into a temporary directory, and the generated public
+`GqlDecode_GetAbstractTypes` decoder and `gqlDocument` constant compiled onto `LEAN_PATH` against
+the shared vocabulary `GeneratedAbstractSchema`, together with the public GraphQL language,
+schema, and validation library.
 
 Every case prints one result and the run exits nonzero when a case does not hold. The check writes
 only into a temporary directory and reaches no network, clock, or external service.
@@ -22,6 +24,7 @@ only into a temporary directory and reaches no network, clock, or external servi
 open Lean (Json)
 open GraphQL.Language
 open GraphQL.Response
+open GeneratedAbstractSchema
 open Generated_GetAbstractTypes
 
 private def generatedFixture : String := "fixtures/codegen/GeneratedAbstractTypes.lean"
@@ -42,11 +45,11 @@ private def expectSome {α : Type} (value : Option α) (message : String) : Exce
   | none => .error message
 
 /-- Run the built executable with the repository root as its working directory. -/
-private def runCodegen (schema operation operationName output : String) :
+private def runCodegen (schema operation operationName output vocabularyModule : String) :
     IO IO.Process.Output :=
   IO.Process.output {
     cmd := codegenExecutable
-    args := #[schema, operation, operationName, output]
+    args := #["operation", schema, operation, operationName, output, vocabularyModule]
     cwd := some "."
   }
 
@@ -117,6 +120,7 @@ private def checkGeneration : IO (Except String Unit) := do
     IO.FS.writeFile schema abstractSchemaText
     IO.FS.writeFile operation abstractOperationText
     let run ← runCodegen schema.toString operation.toString "GetAbstractTypes" output.toString
+      "GeneratedAbstractSchema"
     let wroteOutput ← output.pathExists
     let outputBytes ← if wroteOutput then IO.FS.readBinFile output else pure ByteArray.empty
     let trackedBytes ← IO.FS.readBinFile generatedFixture

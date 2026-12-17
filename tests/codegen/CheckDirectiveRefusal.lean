@@ -4,10 +4,10 @@
 Actor: a package consumer invoking the built codegen executable.
 
 Boundary: the built `codegen/.lake/build/bin/codegen` executable, invoked through
-`IO.Process.output` from the repository root over schemas derived from the tracked
-`fixtures/codegen/schema.graphql` (and one scratch schema reproducing the outside-spec
-experimental-directive document) and scratch operation documents written into a temporary
-directory, writing to fresh temporary output paths. Each refusal invocation has an affirmative
+`IO.Process.output` from the repository root with its `operation` subcommand and a vocabulary
+module argument over schemas derived from the tracked `fixtures/codegen/schema.graphql` (and one
+scratch schema reproducing the outside-spec experimental-directive document) and scratch
+operation documents written into a temporary directory, writing to fresh temporary output paths. Each refusal invocation has an affirmative
 control in the same run over the same schema with a valid operation that exits 0 and creates its
 output file, proving the `pathExists` detector finds a written output when one should exist.
 
@@ -194,11 +194,11 @@ private def collect (checks : List (Except String Unit)) : Except String Unit :=
   | _ => .error (String.intercalate "; " errors)
 
 /-- Run the built executable with the repository root as its working directory. -/
-private def runCodegen (schema operation operationName output : String) :
+private def runCodegen (schema operation operationName output vocabularyModule : String) :
     IO IO.Process.Output :=
   IO.Process.output {
     cmd := codegenExecutable
-    args := #[schema, operation, operationName, output]
+    args := #["operation", schema, operation, operationName, output, vocabularyModule]
     cwd := some "."
   }
 
@@ -296,8 +296,10 @@ private def checkDeferredSelectionRefusal : IO (Except String Unit) := do
       IO.FS.writeFile operation deferredSelectionOperationText
       IO.FS.writeFile controlOperation deferredControlOperationText
       let run ← runCodegen schema.toString operation.toString "DeferredSelection" refusedOutput.toString
+        "GeneratedSchema"
       let wroteOutput ← refusedOutput.pathExists
       let controlRun ← runCodegen schema.toString controlOperation.toString "DeferredControl" controlOutput.toString
+        "GeneratedSchema"
       let controlWrote ← controlOutput.pathExists
       pure (collect [
         expectDiagnostic "the DeferredSelection invocation" refusedOutput run wroteOutput
@@ -333,10 +335,13 @@ private def checkStreamedFieldRefusal : IO (Except String Unit) := do
       IO.FS.writeFile selectedOperation streamedSelectedOperationText
       IO.FS.writeFile controlOperation streamedControlOperationText
       let fieldRun ← runCodegen schema.toString fieldOperation.toString "StreamedField" fieldOutput.toString
+        "GeneratedSchema"
       let fieldWrote ← fieldOutput.pathExists
       let selectedRun ← runCodegen schema.toString selectedOperation.toString "StreamedSelected" selectedOutput.toString
+        "GeneratedSchema"
       let selectedWrote ← selectedOutput.pathExists
       let controlRun ← runCodegen schema.toString controlOperation.toString "StreamedControl" controlOutput.toString
+        "GeneratedSchema"
       let controlWrote ← controlOutput.pathExists
       pure (collect [
         expectDiagnostic "the StreamedField invocation" fieldOutput fieldRun fieldWrote
@@ -374,8 +379,10 @@ private def checkSubscriptionDeferRefusal : IO (Except String Unit) := do
         IO.FS.writeFile operation subscribeWithDeferOperationText
         IO.FS.writeFile controlOperation subscribeControlOperationText
         let run ← runCodegen schema.toString operation.toString "SubscribeWithDefer" refusedOutput.toString
+          "GeneratedSubscriptionSchema"
         let wroteOutput ← refusedOutput.pathExists
         let controlRun ← runCodegen schema.toString controlOperation.toString "SubscribeControl" controlOutput.toString
+          "GeneratedSubscriptionSchema"
         let controlWrote ← controlOutput.pathExists
         let controlText ← if controlWrote then IO.FS.readFile controlOutput else pure ""
         let controlLines := controlText.splitOn "\n"
@@ -429,19 +436,19 @@ private def checkPlacementRefusals : IO (Except String Unit) := do
         IO.FS.writeFile outsideSpecOp outsideSpecOperationText
         IO.FS.writeFile controlOp placementControlOperationText
         let operationRun ← runCodegen placementSchema.toString operationIncludeOp.toString
-          "OperationInclude" operationIncludeOutput.toString
+          "OperationInclude" operationIncludeOutput.toString "GeneratedSchema"
         let operationWrote ← operationIncludeOutput.pathExists
         let fragmentRun ← runCodegen placementSchema.toString fragmentIncludeOp.toString
-          "FragmentInclude" fragmentIncludeOutput.toString
+          "FragmentInclude" fragmentIncludeOutput.toString "GeneratedSchema"
         let fragmentWrote ← fragmentIncludeOutput.pathExists
         let variableRun ← runCodegen variableDirectiveSchema.toString variableDirectiveOp.toString
-          "VariableDirective" variableDirectiveOutput.toString
+          "VariableDirective" variableDirectiveOutput.toString "GeneratedSchema"
         let variableWrote ← variableDirectiveOutput.pathExists
         let outsideRun ← runCodegen outsideSpecSchema.toString outsideSpecOp.toString
-          "ExperimentalDisable" outsideSpecOutput.toString
+          "ExperimentalDisable" outsideSpecOutput.toString "ScratchSchema"
         let outsideWrote ← outsideSpecOutput.pathExists
         let controlRun ← runCodegen placementSchema.toString controlOp.toString
-          "PlacementControl" controlOutput.toString
+          "PlacementControl" controlOutput.toString "GeneratedSchema"
         let controlWrote ← controlOutput.pathExists
         pure (collect [
           expectDiagnostic "the OperationInclude invocation" operationIncludeOutput operationRun operationWrote

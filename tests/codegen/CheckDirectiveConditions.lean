@@ -6,9 +6,12 @@ import GraphQL.Language
 Boundary: the built `codegen/.lake/build/bin/codegen` executable invoked through
 `IO.Process.output` from the repository root over the tracked schema
 `fixtures/codegen/schema.graphql` and a scratch operation document written into a temporary
-directory, writing a generated module to a fresh temporary output path; the emitted module's
-`gqlDocument` constant parsed with `GraphQL.Language.parseLocated`; and the generated module
-compiled with `lean -o` and exercised by an embedded assertion program run through `lean --run`.
+directory, writing a companion `GeneratedVocabulary` vocabulary module (generated with
+`fixtures/codegen/scalar-mapping.json` and compiled before the operation module) and a generated
+module to fresh temporary output paths; the emitted module's `gqlDocument` constant parsed with
+`GraphQL.Language.parseLocated`; and the generated module compiled with `lean -o` and exercised
+by an embedded assertion program importing and opening `GeneratedVocabulary` and run through
+`lean --run`.
 
 Every case prints one result and the run exits nonzero when a case does not hold. Build the
 executable before running the check. The check writes only into a temporary directory and
@@ -18,6 +21,8 @@ reaches no network, clock, or external service.
 open GraphQL.Language
 
 private def schemaFixture : String := "fixtures/codegen/schema.graphql"
+private def scalarMappingFixture : String := "fixtures/codegen/scalar-mapping.json"
+private def vocabularyModule : String := "GeneratedVocabulary"
 private def codegenExecutable : String := "./codegen/.lake/build/bin/codegen"
 
 private def literalFieldsOperationText : String :=
@@ -37,11 +42,20 @@ private def expect (condition : Bool) (message : String) : Except String Unit :=
   if condition then .ok () else .error message
 
 /-- Run the built executable with the repository root as its working directory. -/
-private def runCodegen (schema operation operationName output : String) :
+private def runCodegen (schema operation operationName output vocabularyModule : String) :
     IO IO.Process.Output :=
   IO.Process.output {
     cmd := codegenExecutable
-    args := #[schema, operation, operationName, output]
+    args := #["operation", schema, operation, operationName, output, vocabularyModule]
+    cwd := some "."
+  }
+
+/-- Run the built executable's vocabulary subcommand with a scalar-mapping spec. -/
+private def runVocabulary (schema output vocabularyModule mapping : String) :
+    IO IO.Process.Output :=
+  IO.Process.output {
+    cmd := codegenExecutable
+    args := #["vocabulary", schema, output, vocabularyModule, "--mapping", mapping]
     cwd := some "."
   }
 
@@ -218,9 +232,11 @@ private def runAssertionProgram (directory program : System.FilePath) :
 /-- Common lines of an embedded assertion program: module import, namespaces, and helpers. -/
 private def assertionPrelude (moduleName namespaceName : String) : List String :=
   [ s!"import {moduleName}"
+  , s!"import {vocabularyModule}"
   , "open Lean (Json)"
   , "open GraphQL.Response"
   , s!"open {namespaceName}"
+  , s!"open {vocabularyModule}"
   , ""
   , "private def expect (condition : Bool) (message : String) : Except String Unit :="
   , "  if condition then .ok () else .error message"
@@ -522,7 +538,15 @@ private def runCase (operationText operationName outputFileName : String)
     let operation := directory / "operation.graphql"
     let output := directory / outputFileName
     IO.FS.writeFile operation operationText
-    let run ← runCodegen schemaFixture operation.toString operationName output.toString
+    let vocabularyOutput := directory / "GeneratedVocabulary.lean"
+    let vocabularyRun ← runVocabulary schemaFixture vocabularyOutput.toString vocabularyModule
+      scalarMappingFixture
+    if vocabularyRun.exitCode != 0 then
+      return .error s!"the vocabulary generation exited {vocabularyRun.exitCode}, expected 0: {vocabularyRun.stderr}"
+    let wroteVocabulary ← vocabularyOutput.pathExists
+    if !wroteVocabulary then
+      return .error s!"the vocabulary CLI exited 0 but wrote no {vocabularyOutput}"
+    let run ← runCodegen schemaFixture operation.toString operationName output.toString vocabularyModule
     if run.exitCode != 0 then
       return .error s!"the {operationName} operation exited {run.exitCode}, expected 0: {run.stderr}"
     let wroteOutput ← output.pathExists
@@ -532,6 +556,13 @@ private def runCase (operationText operationName outputFileName : String)
     match assertions moduleText with
     | .error message => return .error message
     | .ok () => pure ()
+    let vocabularyOlean := directory / "GeneratedVocabulary.olean"
+    let vocabularyCompile ← compileModule directory vocabularyOutput vocabularyOlean
+    if vocabularyCompile.exitCode != 0 then
+      return .error s!"the vocabulary module did not compile (exit {vocabularyCompile.exitCode}): {vocabularyCompile.stderr}"
+    let vocabularyOleanExists ← vocabularyOlean.pathExists
+    if !vocabularyOleanExists then
+      return .error s!"the vocabulary module compiled with exit 0 but produced no {vocabularyOlean}"
     let olean := directory / (outputFileName.replace ".lean" ".olean")
     let compileRun ← compileModule directory output olean
     if compileRun.exitCode != 0 then

@@ -1,4 +1,5 @@
 import GeneratedEventAdded
+import GeneratedSubscriptionSchema
 import GraphQL.Language
 import GraphQL.Response
 
@@ -12,10 +13,12 @@ Boundary: the generated public document constant `Generated_EventAdded.gqlDocume
 `Generated_EventAdded.GqlEncodeVariables_EventAdded`, and the tracked
 `fixtures/codegen/GeneratedEventAdded.lean` module compiled from the tracked subscription schema
 `fixtures/codegen/subscription_schema.graphql` and operation
-`fixtures/codegen/event_added.graphql`; the document constant is parsed with
+`fixtures/codegen/event_added.graphql` against the shared vocabulary
+`GeneratedSubscriptionSchema`; the document constant is parsed with
 `GraphQL.Language.parseLocated`.
 
 Every case prints one result and the run exits nonzero when a case does not hold. Compile
+`fixtures/codegen/GeneratedSubscriptionSchema.lean` and then
 `fixtures/codegen/GeneratedEventAdded.lean` into a directory on `LEAN_PATH` before running the
 check; no case reaches a network, clock, or external service.
 -/
@@ -23,6 +26,7 @@ check; no case reaches a network, clock, or external service.
 open Lean (Json)
 open GraphQL.Language
 open GraphQL.Response
+open GeneratedSubscriptionSchema
 open Generated_EventAdded
 
 private def generatedFixture : String := "fixtures/codegen/GeneratedEventAdded.lean"

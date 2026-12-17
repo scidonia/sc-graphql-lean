@@ -4,7 +4,8 @@ Boundary: the built `codegen/.lake/build/bin/codegen` executable invoked through
 `IO.Process.output` from the repository root over schemas derived from the tracked
 `fixtures/codegen/schema.graphql` (and one scratch schema reproducing the outside-spec
 experimental-directive document) and scratch operation documents written into a temporary
-directory, writing to fresh temporary output paths. The actor is a package consumer invoking the
+directory through the `operation` subcommand with a vocabulary module argument, writing to fresh
+temporary output paths. The actor is a package consumer invoking the
 built codegen executable, observing exit status, stderr diagnostic lines, and whether the output
 path exists. Each refusal invocation has an affirmative control in the same run over the same
 schema with a valid operation that exits 0 and creates its output file, proving the

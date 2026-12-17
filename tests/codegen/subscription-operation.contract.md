@@ -1,15 +1,18 @@
 # Subscription operation generation
 
-Boundary: one invocation of the built `codegen/.lake/build/bin/codegen` executable (the
-four-argument form) from the repository root over a subscription schema derived from the tracked
-`fixtures/codegen/schema.graphql` by inserting `type Subscription { eventAdded(status: EventStatus!): Event }`
-before `type Mutation {`, and a scratch subscription document written into a temporary directory,
-writing `GeneratedOnEventAdded.lean` to a fresh temporary output path. The actor is a package
-consumer invoking the executable and, for the round-trip scenario, a package consumer of the
-generated module. The observable output is the CLI exit status, the presence of the written
-module, the module's exact namespace declaration line, its emitted `gqlDocument` parsed with
-`GraphQL.Language.parseLocated`, and the decoded and encoded values of the generated module
-observed by a compiled assertion program run through `lean --run`.
+Boundary: the built `codegen/.lake/build/bin/codegen` executable through the `operation`
+subcommand with vocabulary module `GeneratedSubscriptionSchema` from the repository root over a
+subscription schema derived from the tracked `fixtures/codegen/schema.graphql` by inserting
+`type Subscription { eventAdded(status: EventStatus!): Event }` before `type Mutation {`, and a
+scratch subscription document written into a temporary directory, writing
+`GeneratedOnEventAdded.lean` to a fresh temporary output path. The round-trip scenario also
+generates and compiles a companion `GeneratedSubscriptionSchema` vocabulary module from the
+derived schema with `fixtures/codegen/scalar-mapping.json` and compiles it before the operation
+module. The actor is a package consumer invoking the executable and, for the round-trip
+scenario, a package consumer of the generated module. The observable output is the CLI exit
+status, the presence of the written module, the module's exact namespace declaration line, its
+emitted `gqlDocument` parsed with `GraphQL.Language.parseLocated`, and the decoded and encoded
+values of the generated module observed by a compiled assertion program run through `lean --run`.
 
 A subscription operation generates like a query through the CLI: the document
 `subscription OnEventAdded($status: EventStatus!) { eventAdded(status: $status) { id status title } }`
@@ -34,11 +37,15 @@ operation definition whose `name` is `some "OnEventAdded"` and whose `operationT
 
 ### RT1 — the generated subscription module's decoder and variable encoder round-trip
 
-Boundary action: the scenario performs three steps: the codegen executable produces
-`GeneratedOnEventAdded.lean` exactly as SUB1 does; the check compiles it with a spawned
-`lean -o <tempdir>/GeneratedOnEventAdded.olean`; and the check writes an embedded assertion
-program into the temporary directory and spawns `lean --run` on it with the temporary directory
-and the repository root build on `LEAN_PATH`.
+Boundary action: the scenario performs these steps: the codegen executable produces the
+companion `GeneratedSubscriptionSchema.lean` vocabulary module from the derived schema with
+`fixtures/codegen/scalar-mapping.json` and produces `GeneratedOnEventAdded.lean` against
+`GeneratedSubscriptionSchema`; the check compiles `GeneratedSubscriptionSchema.lean` first with
+a spawned `lean -o <tempdir>/GeneratedSubscriptionSchema.olean`, then compiles
+`GeneratedOnEventAdded.lean` with `<tempdir>` on `LEAN_PATH`; and the check writes an embedded
+assertion program importing and opening `GeneratedSubscriptionSchema` into the temporary
+directory and spawns `lean --run` on it with the temporary directory and the repository root
+build on `LEAN_PATH`.
 
 Then: the spawned assertion run exits 0 and prints one `ok` result per assertion; the decoder
 `GqlDecode_OnEventAdded` applied to the response JSON
@@ -47,4 +54,5 @@ Then: the spawned assertion run exits 0 and prints one `ok` result per assertion
 `LIVE` variant; and the variable encoder `GqlEncodeVariables_OnEventAdded` applied to the
 variables structure whose `status` field is the `SCHEDULED` variant yields the JSON object whose
 exactly-one member is `status` carrying `"SCHEDULED"`. The assertion program derives the enum
-constructor spellings from the emitted module's own declarations.
+constructor spellings from the emitted vocabulary module's `GqlEnum_EventStatus` inductive
+declaration.

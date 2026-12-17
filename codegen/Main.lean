@@ -7,17 +7,19 @@ import GraphQL.Validation
 /-!
 # The codegen executable
 
-The command reads a pinned SDL document and an executable document, selects one query, mutation,
-or subscription operation — by name from a document that declares named operations, or the sole
-anonymous operation under the requested name — checks the whole document with
-`GraphQL.Validation.validate`, and writes the
-generated Lean module for that operation to the output path. Directive definitions, placements,
+The executable has two subcommands. `operation` reads a pinned SDL document and an executable
+document, selects one query, mutation, or subscription operation — by name from a document that
+declares named operations, or the sole anonymous operation under the requested name — checks
+the whole document with `GraphQL.Validation.validate`, and writes the generated Lean operation
+module, which imports and opens the named shared vocabulary module. `vocabulary` reads a pinned
+SDL document and writes the shared schema vocabulary module: schema-wide, or limited to the
+types reachable from the zero or more `--operation <operation.graphql>:<operation-name>` inputs,
+with an optional `--mapping <scalar-mapping.json>` spec. Directive definitions, placements,
 repeatability, and argument legality are checked by validation; the model processes
-`@include`/`@skip` conditions on selections, preserves declared or custom directives, and refuses
-`@defer`/`@stream` and unsupported directive placements with one diagnostic. An optional fifth
-argument names a JSON scalar-mapping spec: an array of objects with exactly the members `name`,
-`leanType`, `decoder`, and `encoder`. A failure prints one diagnostic and exits nonzero; nothing
-is written on failure.
+`@include`/`@skip` conditions on selections, preserves declared or custom directives, and
+refuses `@defer`/`@stream` and unsupported directive placements with one diagnostic. A scalar
+mapping spec is a JSON array of objects with exactly the members `name`, `leanType`, `decoder`,
+and `encoder`. A failure prints one diagnostic and exits nonzero; nothing is written on failure.
 -/
 
 namespace Codegen
@@ -27,7 +29,9 @@ open GraphQL.Language
 open GraphQL.Schema
 
 private def usage : String :=
-  "usage: codegen <schema.graphql> <operation.graphql> <operation-name> <output.lean> [scalar-mapping.json]"
+  "usage:\n" ++
+  "  codegen vocabulary <schema.graphql> <output.lean> <vocabulary-module> [--mapping <scalar-mapping.json>] [--operation <operation.graphql>:<operation-name>]...\n" ++
+  "  codegen operation <schema.graphql> <operation.graphql> <operation-name> <output.lean> <vocabulary-module> [scalar-mapping.json]"
 
 private def parseSchema (source : String) : Except String Schema :=
   match GraphQL.Schema.SDL.parse source with
@@ -90,9 +94,94 @@ private def parseScalarMappings (source : String) : Except String (List ScalarMa
   | .arr entries => parseMappingEntries 0 entries.toList
   | _ => .error "scalar mapping spec must be a JSON array of mapping objects"
 
-/-- The generated module for one operation, or one diagnostic. -/
-private def generate (schemaSource operationSource operationName : String)
-    (scalarMappings : List ScalarMapping) : Except String String := do
+/-- Collapse a diagnostic to one nonempty line. -/
+private def oneLine (text : String) : String :=
+  let lines := (text.splitOn "\n").map fun line => line.trimAscii.toString
+  String.intercalate " " (lines.filter fun line => !line.isEmpty)
+
+/-- Read a source file, reporting the path with any failure on one line. -/
+private def readSource (path : String) : IO String :=
+  try
+    IO.FS.readFile path
+  catch error =>
+    throw (IO.userError s!"cannot read {path}: {oneLine (toString error)}")
+
+/-- Read and parse the optional scalar-mapping spec. -/
+private def readScalarMappings (mappingPath : Option String) :
+    IO (Except String (List ScalarMapping)) := do
+  match mappingPath with
+  | none => pure (.ok [])
+  | some path => do
+    let source ← readSource path
+    pure (parseScalarMappings source)
+
+/-- One operation input read for vocabulary generation: its requested name and source text. -/
+private structure OperationSource where
+  name : String
+  source : String
+
+/-- The options of the `vocabulary` subcommand. -/
+private structure VocabularyOptions where
+  schemaPath : String
+  outputPath : String
+  vocabularyModule : String
+  mappingPath : Option String := none
+  operations : List (String × String) := []
+
+/-- The options of the `operation` subcommand. -/
+private structure OperationOptions where
+  schemaPath : String
+  operationPath : String
+  operationName : String
+  outputPath : String
+  vocabularyModule : String
+  mappingPath : Option String := none
+
+/-- Parse one `--operation <operation.graphql>:<operation-name>` value. -/
+private def parseOperationSpec (spec : String) : Except String (String × String) :=
+  match spec.splitOn ":" with
+  | [path, operationName] =>
+    if path.isEmpty || operationName.isEmpty then
+      .error s!"invalid --operation value {spec}"
+    else .ok (path, operationName)
+  | _ => .error s!"invalid --operation value {spec}"
+
+/-- Parse the flags following the three positional arguments of `vocabulary`. -/
+private partial def parseVocabularyFlags (mappingPath : Option String)
+    (operations : List (String × String)) :
+    List String → Except String (Option String × List (String × String))
+  | [] => .ok (mappingPath, operations.reverse)
+  | "--mapping" :: path :: rest =>
+    if path.startsWith "--" then
+      .error "missing value after --mapping"
+    else
+      match mappingPath with
+      | some _ => .error "--mapping may appear at most once"
+      | none => parseVocabularyFlags (some path) operations rest
+  | "--operation" :: spec :: rest => do
+    let entry ← parseOperationSpec spec
+    parseVocabularyFlags mappingPath (entry :: operations) rest
+  | _ => .error "invalid vocabulary arguments"
+
+/-- Parse the arguments of the `vocabulary` subcommand. -/
+private def parseVocabularyOptions : List String → Except String VocabularyOptions
+  | schemaPath :: outputPath :: vocabularyModule :: flags => do
+    let (mappingPath, operations) ← parseVocabularyFlags none [] flags
+    .ok { schemaPath, outputPath, vocabularyModule, mappingPath, operations }
+  | _ => .error "invalid vocabulary arguments"
+
+/-- Parse the arguments of the `operation` subcommand. -/
+private def parseOperationOptions : List String → Except String OperationOptions
+  | [schemaPath, operationPath, operationName, outputPath, vocabularyModule] =>
+    .ok { schemaPath, operationPath, operationName, outputPath, vocabularyModule }
+  | [schemaPath, operationPath, operationName, outputPath, vocabularyModule, mappingPath] =>
+    .ok { schemaPath, operationPath, operationName, outputPath, vocabularyModule
+          mappingPath := some mappingPath }
+  | _ => .error "invalid operation arguments"
+
+/-- Generate one operation module against a shared vocabulary module, or one diagnostic. -/
+private def generateOperation (schemaSource operationSource operationName vocabularyModule :
+    String) (scalarMappings : List ScalarMapping) : Except String String := do
   let schema ← parseSchema schemaSource
   let located ← parseOperation operationSource
   match GraphQL.Validation.validate schema located with
@@ -100,47 +189,96 @@ private def generate (schemaSource operationSource operationName : String)
   | .error error =>
     .error s!"operation validation failed in the {validationLayerName error.layer} rules: {repr error}"
   let operation ← buildOperation schema located.document operationName scalarMappings
-  .ok (render operation)
+  .ok (render operation vocabularyModule)
 
-/-- Read a source file, reporting the path with any failure. -/
-private def readSource (path : String) : IO String :=
-  try
-    IO.FS.readFile path
-  catch error =>
-    throw (IO.userError s!"cannot read {path}: {error}")
+/-- Generate the shared vocabulary module from a schema, the selected operation documents, and
+the caller's scalar mappings, or one diagnostic. -/
+private def generateVocabulary (schemaSource : String) (operationSources : List OperationSource)
+    (vocabularyModule : String) (scalarMappings : List ScalarMapping) :
+    Except String String := do
+  let schema ← parseSchema schemaSource
+  let operations ← operationSources.foldlM (fun accumulated source => do
+    let located ← parseOperation source.source
+    match GraphQL.Validation.validate schema located with
+    | .ok () => pure ()
+    | .error error =>
+      .error s!"operation validation failed in the {validationLayerName error.layer} rules: {repr error}"
+    let operation ← buildOperation schema located.document source.name scalarMappings
+    pure (accumulated ++ [operation])) ([] : List TypedOperation)
+  renderVocabulary vocabularyModule schema operations scalarMappings
 
-/-- Generate and write the module for one CLI invocation, printing one diagnostic and exiting
-nonzero on failure without writing the output path. -/
-private def runGeneration (schemaPath operationPath operationName outputPath : String)
-    (scalarMappings : List ScalarMapping) : IO UInt32 := do
-  let schemaSource ← readSource schemaPath
-  let operationSource ← readSource operationPath
-  match generate schemaSource operationSource operationName scalarMappings with
-  | .ok source =>
-    IO.FS.writeFile outputPath source
-    return 0
-  | .error message =>
-    IO.eprintln s!"error: {message}"
+/-- Run the `vocabulary` subcommand. -/
+private def runVocabulary (args : List String) : IO UInt32 := do
+  match parseVocabularyOptions args with
+  | .error _ =>
+    IO.eprintln usage
     return 1
+  | .ok options =>
+    match validateVocabularyModule options.vocabularyModule with
+    | .error message =>
+      IO.eprintln s!"error: {message}"
+      return 1
+    | .ok () =>
+      let schemaSource ← readSource options.schemaPath
+      let mappingResult ← readScalarMappings options.mappingPath
+      match mappingResult with
+      | .error message =>
+        IO.eprintln s!"error: {message}"
+        return 1
+      | .ok scalarMappings =>
+        let mut operationSources : List OperationSource := []
+        for (operationPath, operationName) in options.operations do
+          let operationSource ← readSource operationPath
+          operationSources := operationSources ++
+            [{ name := operationName, source := operationSource }]
+        match generateVocabulary schemaSource operationSources options.vocabularyModule
+            scalarMappings with
+        | .error message =>
+          IO.eprintln s!"error: {message}"
+          return 1
+        | .ok source =>
+          IO.FS.writeFile options.outputPath source
+          return 0
+
+/-- Run the `operation` subcommand. -/
+private def runOperation (args : List String) : IO UInt32 := do
+  match parseOperationOptions args with
+  | .error _ =>
+    IO.eprintln usage
+    return 1
+  | .ok options =>
+    match validateVocabularyModule options.vocabularyModule with
+    | .error message =>
+      IO.eprintln s!"error: {message}"
+      return 1
+    | .ok () =>
+      let schemaSource ← readSource options.schemaPath
+      let operationSource ← readSource options.operationPath
+      let mappingResult ← readScalarMappings options.mappingPath
+      match mappingResult with
+      | .error message =>
+        IO.eprintln s!"error: {message}"
+        return 1
+      | .ok scalarMappings =>
+        match generateOperation schemaSource operationSource options.operationName
+            options.vocabularyModule scalarMappings with
+        | .error message =>
+          IO.eprintln s!"error: {message}"
+          return 1
+        | .ok source =>
+          IO.FS.writeFile options.outputPath source
+          return 0
 
 def main (args : List String) : IO UInt32 := do
   try
     match args with
-    | [schemaPath, operationPath, operationName, outputPath] =>
-      runGeneration schemaPath operationPath operationName outputPath []
-    | [schemaPath, operationPath, operationName, outputPath, mappingPath] => do
-      let mappingSource ← readSource mappingPath
-      match parseScalarMappings mappingSource with
-      | .ok scalarMappings =>
-        runGeneration schemaPath operationPath operationName outputPath scalarMappings
-      | .error message =>
-        IO.eprintln s!"error: {message}"
-        return 1
+    | "vocabulary" :: rest => runVocabulary rest
+    | "operation" :: rest => runOperation rest
     | _ =>
       IO.eprintln usage
       return 1
   catch error =>
-    IO.eprintln s!"error: {error}"
+    IO.eprintln s!"error: {oneLine (toString error)}"
     return 1
 
 end Codegen

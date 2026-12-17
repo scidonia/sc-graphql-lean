@@ -1540,6 +1540,20 @@ private partial def buildNamedInput (context : Context) (state : InputState) (na
 
 end
 
+/-- Build every input object definition the schema declares, in dependency order, refusing a
+recursive input object, an unsupported input type, or an unmapped custom scalar with one
+diagnostic. -/
+def buildSchemaInputObjects (schema : Schema) (scalarMappings : List ScalarMapping := []) :
+    Except String (Array InputObject) := do
+  let context : Context := { schema, fragments := [], scalarMappings }
+  let definitions := schema.types.filterMap fun definition =>
+    match definition with
+    | .inputObject inputObject => some inputObject
+    | _ => none
+  let state ← definitions.foldlM
+    (fun state definition => buildInputObject context state definition) {}
+  .ok state.inputObjects
+
 /-- One variable's model, or a diagnostic when its declared type or directives are outside the
 supported boundary. -/
 private def buildVariable (context : Context) (state : InputState)

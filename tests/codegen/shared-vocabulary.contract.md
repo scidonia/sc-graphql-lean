@@ -1,0 +1,158 @@
+# Shared schema vocabulary and operation helpers
+
+Boundary: the built `codegen/.lake/build/bin/codegen` executable, invoked from the repository
+root with the `vocabulary` and `operation` subcommands, the emitted vocabulary and operation
+module sources, the compiled modules on a temporary `LEAN_PATH` directory, and embedded Lean
+consumer programs run through `lean --run`. The actor for the generation scenarios is a package
+consumer invoking the CLI and using the generated public declarations; the actor for the fixture
+scenario is a maintainer regenerating the tracked fixtures. Each case writes only into temporary
+directories, reads tracked fixture inputs relative to the repository root, and reaches no
+network, clock, or external service.
+
+The shared vocabulary module is emitted once per schema and carries the presence and array
+helpers, sorted mapped-scalar aliases and decoders/encoders, sorted enum types, and dependency-
+ordered input-object structures with shared encoders. Operation modules import and open the
+vocabulary module and reference its shared declarations without redeclaring them.
+
+## Focused commands
+
+- Prerequisites: `nix develop "path:$PWD" -c lake build` and
+  `nix develop "path:$PWD" -c lake -d codegen build`
+- Run the shared-vocabulary checks:
+  `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckSharedVocabulary.lean`
+- Compile the tracked vocabulary modules into `<dir>` first, starting with:
+  `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean -o <dir>/GeneratedSchema.olean fixtures/codegen/GeneratedSchema.lean`
+  and likewise `GeneratedGitHubSchema`, `GeneratedDirectivesSchema`,
+  `GeneratedSubscriptionSchema`, and `GeneratedAbstractSchema`.
+- Compile each tracked operation module into `<dir>` with the vocabulary oleans on `LEAN_PATH`:
+  `LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean -o <dir>/GeneratedEvent.olean fixtures/codegen/GeneratedEvent.lean`
+  and likewise each of the fourteen operation modules.
+- Run each existing check with `<dir>` and the root build on `LEAN_PATH`:
+  `LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckEvent.lean`
+  and likewise every `tests/codegen/Check*.lean` file except `CheckSharedVocabulary.lean`.
+  The vocabulary modules are `fixtures/codegen/GeneratedSchema.lean`,
+  `GeneratedGitHubSchema.lean`, `GeneratedDirectivesSchema.lean`,
+  `GeneratedSubscriptionSchema.lean`, and `GeneratedAbstractSchema.lean`; the operation modules
+  are the fourteen tracked `fixtures/codegen/Generated*.lean` operation modules.
+
+### SV1 — Shared vocabulary across two operations
+
+Boundary action: the CLI writes one shared vocabulary module into a temporary directory from the
+tracked `fixtures/codegen/schema.graphql` and `fixtures/codegen/scalar-mapping.json` with
+`--operation fixtures/codegen/create_event_filter.graphql:GetFilteredEvents --operation
+fixtures/codegen/add_event.graphql:AddEvent`, then writes the `GetFilteredEvents` and `AddEvent`
+operation modules against that vocabulary module. The vocabulary and both operation modules are
+compiled into the temporary directory, and a consumer program importing all three constructs one
+`GqlInput_EventWindow` value and one `GqlEnum_EventStatus` value (`LIVE`) and uses them in both
+operations' variables, encodes through `GqlEncodeVariables_GetFilteredEvents` and
+`GqlEncodeVariables_AddEvent`, and decodes responses through `GqlDecode_GetFilteredEvents` and
+`GqlDecode_AddEvent`.
+
+Then: the vocabulary module declares `GqlPresence`, `GqlDecodePresent`, `GqlDecodeArray`,
+`GqlEncodeArray`, `GqlDecodeFloat`, `GqlEncodeFloat`, `GqlScalar_DateTime`,
+`GqlEnum_EventStatus`, `GqlInput_EventWindow`, and `GqlInput_EventFilter` exactly once; both
+operation modules contain `import GeneratedVocabulary` and `open GeneratedVocabulary`; the shared
+enum and input-object values typecheck in both operations; the encoders emit the expected JSON
+with `status` `"LIVE"` and the nested window objects; the decoded enum fields bind to and compare
+equal to the shared `GqlEnum_EventStatus` value; and neither operation module declares any shared
+helper, mapped-scalar, enum, input-object, or shared encoder/decoder definition, with the same
+declaration scan finding those definitions in the vocabulary module.
+
+Classification: `new surface`. Base observation at `3337a828d45904dac0425d131cb04ce8d614233c`:
+`codegen/Main.lean` accepts only the single positional four- or five-argument form and prints
+`usage: codegen <schema.graphql> <operation.graphql> <operation-name> <output.lean>
+[scalar-mapping.json]`; `codegen/Codegen/Vocabulary.lean`, `renderVocabulary`, and the
+`vocabulary` subcommand are absent (`find codegen` lists only `Codegen.lean`,
+`Codegen/Model.lean`, `Codegen/Render.lean`, and `Main.lean` under `codegen/`). The intended
+external boundary is absent under any name: a search for `renderVocabulary`, `GqlScalar_`,
+`--operation`, and `import GeneratedSchema` in `codegen/`, `fixtures/codegen/`, `tests/codegen/`,
+`README.md`, and `AGENTS.md` finds no vocabulary-generation boundary. Same-detector control: the
+base CLI generates an operation module from the old positional form, and the declaration scan of
+the base fixtures finds `inductive GqlPresence (α : Type) where` at
+`fixtures/codegen/Generated.lean:14` and in ten of the fourteen tracked operation modules,
+with `GqlEnum_EventStatus` at `fixtures/codegen/GeneratedAddEvent.lean:26` and
+`fixtures/codegen/GeneratedFilteredEvents.lean:31`, and `GqlInput_EventWindow` at
+`fixtures/codegen/GeneratedAddEvent.lean:48` and `fixtures/codegen/GeneratedFilteredEvents.lean:53`.
+
+### SV2 — GitHub reachability-limited vocabulary and size/compile cost line
+
+Boundary action: the CLI writes a reachability-limited vocabulary module from
+`fixtures/codegen/github-schema.graphql` with `fixtures/codegen/github-scalars.json` and the two
+tracked operation specs `github_repository_issues.graphql:RepositoryIssues` and
+`github_create_issue.graphql:CreateIssue`, using bounded child waits of 120 s. The check reads
+the emitted source, measures generation and compile time with `IO.monoMsNow`, compiles the
+module with `lean` and the root build on `LEAN_PATH`, and prints one cost line.
+
+Then: the generation exits 0 and produces its olean; the source contains the reachable
+definitions `GqlEnum_IssueEventConfidenceLevel`, `GqlEnum_IssueOrderField`, `GqlEnum_OrderDirection`,
+`GqlEnum_SearchType`, `GqlInput_AgentAssignmentInput`, `GqlInput_IssueFieldCreateOrUpdateInput`,
+`GqlInput_CreateIssueInput`, `GqlInput_IssueOrder`, `abbrev GqlScalar_DateTime`, and
+`abbrev GqlScalar_URI`; the source does not contain the unreachable `GqlInput_IssueFilters`,
+`GqlEnum_SponsorsCountryOrRegionCode`, or `GqlScalar_GitObjectID`, with the positive tokens
+serving as the same-run affirmative control on the same scan; and the printed line records the
+vocabulary source bytes, enum/input/scalar counts, generation milliseconds, and compile
+milliseconds. Pass/fail depends only on content and process exit or timeout, not on a fixed
+wall-clock threshold.
+
+Classification: `new surface`. Base observation at `3337a828d45904dac0425d131cb04ce8d614233c`:
+the base CLI has no `vocabulary` subcommand or reachability option; invoking it with the
+vocabulary form prints the old usage line and exits 1; and the base GitHub operation modules
+carry per-operation copies (`GeneratedRepositoryIssues.lean:26`, `:60`, `:79`, `:101`;
+`GeneratedCreateIssue.lean:29`, `:51`, `:82`, `:146`), which a same-detector search finds.
+No vocabulary module exists at base (`ls fixtures/codegen/Generated*Schema*.lean` reports no such
+file), and the equivalent-exposure search finds no reachability or shared-vocabulary surface.
+
+### SV3 — Unmapped input-referenced scalar refusal and mapped control
+
+Boundary action: the CLI runs the `vocabulary` subcommand over a scratch schema with
+`scalar CustomScalar` referenced only by `input ProbeInput { value: CustomScalar! }` and a
+matching `Probe` operation. Schema-wide generation and reachability-limited generation
+(`--operation operation.graphql:Probe`) both run with an empty `[]` mapping spec; a same-run
+schema-wide control runs with `[{"name":"CustomScalar","leanType":"String","decoder":"asString","encoder":"fun gqlValue => .ok (Json.str gqlValue)"}]`.
+
+Then: both refusals exit nonzero, write no output file, and print exactly one nonempty stderr
+line containing `error:`, `CustomScalar`, and `not mapped`; the control exits 0, writes the
+output file, contains `abbrev GqlScalar_CustomScalar := String` and `structure GqlInput_ProbeInput`,
+and compiles with the root build on `LEAN_PATH`.
+
+Classification: `new surface`. Base observation at `3337a828d45904dac0425d131cb04ce8d614233c`:
+there is no vocabulary subcommand or shared input-object boundary. The base positional CLI
+refuses an operation whose input-object field references an unmapped custom scalar with exit 1,
+no output file, and the single stderr line `error: custom scalar type CustomScalar is not mapped;
+supply a mapping for it` (the model's `buildNamedInput` at `codegen/Codegen/Model.lean:1523-1532`
+is the detector-validity context); the same base CLI accepts the mapped control with exit 0 and
+writes its output. The base tool has no vocabulary or schema-wide input-object generation surface
+under any name.
+
+### SV4 — Tracked fixtures regenerate byte-identically and share the vocabulary
+
+Boundary action: the CLI regenerates every one of the nineteen tracked modules in
+`fixtures/codegen/` twice into distinct temporary directories, using the schema-wide vocabulary
+commands for `GeneratedSchema` (with `scalar-mapping.json`), `GeneratedDirectivesSchema` (with
+`scalar-mapping.json`), `GeneratedSubscriptionSchema`, and `GeneratedAbstractSchema` (from the
+inline abstract schema text), the reachability-limited command for `GeneratedGitHubSchema` from
+SV2, and the `operation` subcommand for the fourteen tracked operation modules against their
+expected vocabulary modules. The five vocabulary modules are compiled first into one temporary
+directory, then the fourteen operation modules with that directory on `LEAN_PATH`.
+
+Then: all nineteen modules regenerate byte-identically across the two runs and match the tracked
+files; all compile and produce their oleans; the shared-declaration scan finds no declaration in
+any of the fourteen tracked operation modules, finds the shared declarations in each of the five
+vocabulary modules, and finds every shared declaration name declared once per vocabulary module;
+each operation module contains `import <VocabularyModule>` and `open <VocabularyModule>` for its
+expected vocabulary module (`GeneratedSchema`, `GeneratedGitHubSchema`,
+`GeneratedDirectivesSchema`, `GeneratedSubscriptionSchema`, or `GeneratedAbstractSchema`); and
+the tracked operation modules that use `EventStatus`, `EventWindow`, `EventFilter`, mapped
+scalars, or presence wrappers reference the shared declarations. The migrated existing check
+suite passes under the existing-check command above.
+
+Classification: `new surface`. Base observation at `3337a828d45904dac0425d131cb04ce8d614233c`:
+the base tree has fourteen tracked generated operation modules and no `Generated*Schema*.lean`
+vocabulary module; the base modules each declare their own `GqlPresence`, enum, or input-object
+definitions (for example `Generated.lean:14`, `GeneratedAddEvent.lean:14,26,48`, and
+`GeneratedFilteredEvents.lean:14,31,53`); the base CLI uses the old positional form. As the
+preservation evidence for the existing checks, the base `tests/codegen/Check.lean` and
+`tests/codegen/CheckEvent.lean` pass with the old CLI and compiled tracked modules (exit 0,
+`all codegen checks passed` and `all generated event checks passed`). The intended vocabulary
+regeneration boundary is absent at base, so no pre-fix red is reconstructed; the migrated
+existing checks are re-run green on the final bytes.

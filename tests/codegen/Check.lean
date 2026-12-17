@@ -1,4 +1,5 @@
 import Generated
+import GeneratedSchema
 import GraphQL.Language
 
 /-!
@@ -8,18 +9,21 @@ Actor: a package consumer of the codegen executable, and a package consumer of t
 `GetUser` module.
 
 Boundary: the built `codegen/.lake/build/bin/codegen` executable, invoked through
-`IO.Process.output` from the repository root, and the generated public decoder and variable
-encoder in `Generated`.
+`IO.Process.output` from the repository root with the `operation` and `vocabulary` subcommands,
+and the generated public decoder and variable encoder in `Generated` against the shared
+vocabulary `GeneratedSchema`.
 
 Every case prints one result and the run exits nonzero when a case does not hold. The cases read
 the tracked `fixtures/codegen/` inputs and write only into a temporary directory. Build the
-executable and compile `fixtures/codegen/Generated.lean` into a directory on `LEAN_PATH` before
-running the check. The check itself also verifies that every tracked generated module under
-`fixtures/codegen/` compiles; no case reaches a network, clock, or external service.
+executable, compile `fixtures/codegen/GeneratedSchema.lean` into a directory on `LEAN_PATH`, and
+then compile `fixtures/codegen/Generated.lean` into that directory before running the check. The
+check itself also verifies that every tracked generated module under `fixtures/codegen/` compiles
+after the shared vocabulary modules; no case reaches a network, clock, or external service.
 -/
 
 open Lean (Json)
 open GraphQL.Response
+open GeneratedSchema
 open Generated_GetUser
 
 private def responseFixture : String := "fixtures/codegen/response.json"
@@ -143,23 +147,36 @@ private def decodedUser (json : Json) : Except String GqlObject_1 := do
   expectSome root.gql_user "user decoded to null, expected an object"
 
 /-- Run the built executable with the repository root as its working directory. -/
-private def runCodegen (schema operation operationName output : String) :
+private def runCodegen (schema operation operationName output vocabularyModule : String) :
     IO IO.Process.Output :=
   IO.Process.output {
     cmd := codegenExecutable
-    args := #[schema, operation, operationName, output]
+    args := #["operation", schema, operation, operationName, output, vocabularyModule]
     cwd := some "."
   }
 
 /-- Run the built executable with a scalar-mapping spec and the repository root as its working
 directory. -/
-private def runCodegenWithMapping (schema operation operationName output mapping : String) :
-    IO IO.Process.Output :=
+private def runCodegenWithMapping (schema operation operationName output vocabularyModule
+    mapping : String) : IO IO.Process.Output :=
   IO.Process.output {
     cmd := codegenExecutable
-    args := #[schema, operation, operationName, output, mapping]
+    args := #["operation", schema, operation, operationName, output, vocabularyModule, mapping]
     cwd := some "."
   }
+
+/-- The `LEAN_PATH` for a spawned `lean` child: the temporary directory, the repository root
+build, and the inherited `LEAN_PATH` entries. -/
+private def leanPathWith (directory : System.FilePath) : IO String := do
+  let current ← IO.currentDir
+  let rootBuild := (current.join ".lake/build/lib/lean").toString
+  let inherited ← IO.getEnv "LEAN_PATH"
+  let inheritedParts :=
+    match inherited with
+    | some value => value.splitOn ":"
+    | none => []
+  let parts := [directory.toString, rootBuild] ++ inheritedParts
+  pure (String.intercalate ":" (parts.filter fun part => !part.isEmpty))
 
 /-- Derive an operation by one textual replacement, refusing a derivation that changed nothing
 or did not produce the replacement. -/
@@ -186,7 +203,7 @@ private def checkUndefinedVariable : IO (Except String Unit) := do
       let operation := directory / "undefined_variable.graphql"
       let output := directory / "undefined_variable.lean"
       IO.FS.writeFile operation derived
-      let run ← runCodegen schemaFixture operation.toString "GetUser" output.toString
+      let run ← runCodegen schemaFixture operation.toString "GetUser" output.toString "GeneratedSchema"
       let wroteOutput ← output.pathExists
       pure do
         let _ ← expect (run.exitCode != 0)
@@ -356,10 +373,10 @@ private def checkRegeneration : IO (Except String Unit) := do
   IO.FS.withTempDir fun directory => do
     let first := directory / "first.lean"
     let second := directory / "second.lean"
-    let firstRun ← runCodegen schemaFixture operationFixture "GetUser" first.toString
+    let firstRun ← runCodegen schemaFixture operationFixture "GetUser" first.toString "GeneratedSchema"
     if firstRun.exitCode != 0 then
       return .error s!"the first invocation exited {firstRun.exitCode}: {firstRun.stderr}"
-    let secondRun ← runCodegen schemaFixture operationFixture "GetUser" second.toString
+    let secondRun ← runCodegen schemaFixture operationFixture "GetUser" second.toString "GeneratedSchema"
     if secondRun.exitCode != 0 then
       return .error s!"the second invocation exited {secondRun.exitCode}: {secondRun.stderr}"
     let firstExists ← first.pathExists
@@ -385,7 +402,7 @@ private def checkRefusal (directory : System.FilePath) (label derived fileStem d
   let operation := directory / s!"{fileStem}.graphql"
   let output := directory / s!"{fileStem}.lean"
   IO.FS.writeFile operation derived
-  let run ← runCodegen schemaFixture operation.toString "GetUser" output.toString
+  let run ← runCodegen schemaFixture operation.toString "GetUser" output.toString "GeneratedSchema"
   let wroteOutput ← output.pathExists
   pure do
     let _ ← expect (run.exitCode != 0) s!"{label}: the CLI accepted the operation with exit 0"
@@ -409,7 +426,7 @@ private def checkInlineFragmentGeneration : IO (Except String Unit) := do
       let operation := directory / "inline_fragment.graphql"
       let output := directory / "inline_fragment.lean"
       IO.FS.writeFile operation inlineDerived
-      let run ← runCodegen schemaFixture operation.toString "GetUser" output.toString
+      let run ← runCodegen schemaFixture operation.toString "GetUser" output.toString "GeneratedSchema"
       let wroteOutput ← output.pathExists
       pure do
         let _ ← expect (run.exitCode == 0)
@@ -435,7 +452,8 @@ private def checkGuardedSameKeyRefusal : IO (Except String Unit) := do
         "guarded_pal"
         "selected under different presence conditions with different child selections"
 
-/-- Actor: a package consumer invoking the built executable with the 5-argument form.
+/-- Actor: a package consumer invoking the built executable with the `operation` subcommand and
+a vocabulary module.
 Boundary: the codegen CLI over a schema declaring a custom scalar, an operation selecting and
 taking that scalar, and a scalar-mapping spec supplying its decoder and encoder.
 Outcome: the CLI exits 0, the generated output file equals the tracked
@@ -451,7 +469,7 @@ private def checkScalarMappingGeneration : IO (Except String Unit) := do
     IO.FS.writeFile operation eventOperationText
     IO.FS.writeFile mapping eventMappingText
     let run ← runCodegenWithMapping schema.toString operation.toString "GetEvent"
-      output.toString mapping.toString
+      output.toString "GeneratedSchema" mapping.toString
     if run.exitCode != 0 then
       return .error s!"the CLI exited {run.exitCode}, expected 0: {run.stderr}"
     let wroteOutput ← output.pathExists
@@ -472,8 +490,8 @@ private def checkScalarMappingGeneration : IO (Except String Unit) := do
       expect (eventMappingText.toUTF8 == trackedMapping)
         s!"the embedded mapping differs from {scalarMappingFixture}"
 
-/-- Actor: a package consumer invoking the built executable with the 5-argument form and an empty
-scalar-mapping spec covering no scalar.
+/-- Actor: a package consumer invoking the built executable with the `operation` subcommand, a
+vocabulary module, and an empty scalar-mapping spec covering no scalar.
 Boundary: the codegen CLI over a schema declaring `DateTime` and an operation using it, with a
 mapping spec that is an empty array.
 Outcome: the CLI exits nonzero, writes no output file, and prints exactly one nonempty diagnostic
@@ -489,7 +507,7 @@ private def checkUnmappedScalarRefusal : IO (Except String Unit) := do
     IO.FS.writeFile operation eventOperationText
     IO.FS.writeFile mapping mappingText
     let run ← runCodegenWithMapping schema.toString operation.toString "GetEvent"
-      output.toString mapping.toString
+      output.toString "GeneratedSchema" mapping.toString
     let wroteOutput ← output.pathExists
     pure do
       let _ ← expect (run.exitCode != 0)
@@ -508,7 +526,8 @@ private def checkUnmappedScalarRefusal : IO (Except String Unit) := do
       expect (diagnostic.contains "not mapped")
         s!"the diagnostic did not report the unmapped scalar: {run.stderr}"
 
-/-- Actor: a package consumer invoking the built executable with the 5-argument form.
+/-- Actor: a package consumer invoking the built executable with the `operation` subcommand and
+a vocabulary module.
 Boundary: the codegen CLI over a schema declaring an enum and an operation returning and taking
 that enum, with a scalar-mapping spec.
 Outcome: the CLI exits 0, the generated output file equals the tracked
@@ -524,7 +543,7 @@ private def checkTournamentEnumGeneration : IO (Except String Unit) := do
     IO.FS.writeFile operation tournamentOperationText
     IO.FS.writeFile mapping eventMappingText
     let run ← runCodegenWithMapping schema.toString operation.toString "GetTournament"
-      output.toString mapping.toString
+      output.toString "GeneratedSchema" mapping.toString
     if run.exitCode != 0 then
       return .error s!"the CLI exited {run.exitCode}, expected 0: {run.stderr}"
     let wroteOutput ← output.pathExists
@@ -539,7 +558,8 @@ private def checkTournamentEnumGeneration : IO (Except String Unit) := do
       expect (tournamentOperationText.toUTF8 == trackedOperation)
         s!"the embedded operation differs from {tournamentOperationFixture}"
 
-/-- Actor: a package consumer invoking the built executable with the 5-argument form.
+/-- Actor: a package consumer invoking the built executable with the `operation` subcommand and
+a vocabulary module.
 Boundary: the codegen CLI over the `GetEventsByList` operation taking required and nullable
 list variables against the shared event schema.
 Outcome: the CLI exits 0, writes the output file, the output file equals the tracked
@@ -555,7 +575,7 @@ private def checkListOperationGeneration : IO (Except String Unit) := do
     IO.FS.writeFile operation listOperationText
     IO.FS.writeFile mapping eventMappingText
     let run ← runCodegenWithMapping schema.toString operation.toString "GetEventsByList"
-      output.toString mapping.toString
+      output.toString "GeneratedSchema" mapping.toString
     if run.exitCode != 0 then
       return .error s!"the CLI exited {run.exitCode}, expected 0: {run.stderr}"
     let wroteOutput ← output.pathExists
@@ -570,7 +590,8 @@ private def checkListOperationGeneration : IO (Except String Unit) := do
       expect (listOperationText.toUTF8 == trackedOperation)
         s!"the embedded operation differs from {listOperationFixture}"
 
-/-- Actor: a package consumer invoking the built executable with the 5-argument form.
+/-- Actor: a package consumer invoking the built executable with the `operation` subcommand and
+a vocabulary module.
 Boundary: the codegen CLI over the named `AddEvent` mutation against the shared event schema
 carrying the mutation root, with a scalar-mapping spec.
 Outcome: the CLI exits 0, writes the output file, the output file equals the tracked
@@ -586,7 +607,7 @@ private def checkAddEventGeneration : IO (Except String Unit) := do
     IO.FS.writeFile operation addEventOperationText
     IO.FS.writeFile mapping eventMappingText
     let run ← runCodegenWithMapping schema.toString operation.toString "AddEvent"
-      output.toString mapping.toString
+      output.toString "GeneratedSchema" mapping.toString
     if run.exitCode != 0 then
       return .error s!"the CLI exited {run.exitCode}, expected 0: {run.stderr}"
     let wroteOutput ← output.pathExists
@@ -620,6 +641,7 @@ private def checkSubscriptionGeneration : IO (Except String Unit) := do
       IO.FS.writeFile schema subscriptionSchema
       IO.FS.writeFile operation subscriptionOperationText
       let run ← runCodegen schema.toString operation.toString "OnEventAdded" output.toString
+        "GeneratedSubscriptionSchema"
       let wroteOutput ← output.pathExists
       let moduleText ← if wroteOutput then IO.FS.readFile output else pure ""
       pure do
@@ -639,7 +661,8 @@ private def checkSubscriptionGeneration : IO (Except String Unit) := do
         expect (operation.operationType == .subscription)
           s!"the emitted operation type was {repr operation.operationType}, expected subscription"
 
-/-- Actor: a package consumer invoking the built executable with the 5-argument form.
+/-- Actor: a package consumer invoking the built executable with the `operation` subcommand and
+a vocabulary module.
 Boundary: the codegen CLI over the `GetFilteredEvents` operation taking required and nullable
 input-object variables against the shared event schema.
 Outcome: the CLI exits 0, writes the output file, the output file equals the tracked
@@ -655,7 +678,7 @@ private def checkFilteredEventsGeneration : IO (Except String Unit) := do
     IO.FS.writeFile operation filteredOperationText
     IO.FS.writeFile mapping eventMappingText
     let run ← runCodegenWithMapping schema.toString operation.toString "GetFilteredEvents"
-      output.toString mapping.toString
+      output.toString "GeneratedSchema" mapping.toString
     if run.exitCode != 0 then
       return .error s!"the CLI exited {run.exitCode}, expected 0: {run.stderr}"
     let wroteOutput ← output.pathExists
@@ -672,10 +695,12 @@ private def checkFilteredEventsGeneration : IO (Except String Unit) := do
 
 /-- Actor: a maintainer running the codegen check from the repository root.
 Boundary: the check run itself, which enumerates every tracked generated module under
-`fixtures/codegen/` and compiles each one with the Lean compiler through `IO.Process.output`.
+`fixtures/codegen/`, compiles the shared vocabulary modules first and then the operation modules
+with the vocabulary oleans on `LEAN_PATH`, with each compiler invocation through
+`IO.Process.output`.
 Outcome: the enumeration includes every tracked generated module without pinning the set closed,
-and each enumerated module's compiler invocation exits 0 and writes its requested olean in the
-scenario's temporary directory. -/
+the vocabulary modules precede the operation modules, and each enumerated module's compiler
+invocation exits 0 and writes its requested olean in the scenario's temporary directory. -/
 private def checkFixtureModules : IO (Except String Unit) := do
   let fixtureDirectory : System.FilePath := "fixtures/codegen"
   let entries ← System.FilePath.readDir fixtureDirectory
@@ -686,18 +711,38 @@ private def checkFixtureModules : IO (Except String Unit) := do
     ["Generated.lean", "GeneratedAddEvent.lean", "GeneratedAnonymousEvent.lean",
       "GeneratedDirectives.lean", "GeneratedEvent.lean", "GeneratedEventAdded.lean",
       "GeneratedFilteredEvents.lean", "GeneratedListOps.lean", "GeneratedSelectedOperation.lean",
-      "GeneratedTournament.lean"]
+      "GeneratedTournament.lean", "GeneratedSchema.lean", "GeneratedGitHubSchema.lean",
+      "GeneratedDirectivesSchema.lean", "GeneratedSubscriptionSchema.lean",
+      "GeneratedAbstractSchema.lean"]
   let missing := tracked.filter fun name => !sortedModules.contains name
   if !missing.isEmpty then
     return .error s!"the generated-module enumeration missed {repr missing}; it found {repr sortedModules}"
+  let vocabularyModules := sortedModules.filter fun name => name.endsWith "Schema.lean"
+  let operationModules := sortedModules.filter fun name => !name.endsWith "Schema.lean"
   IO.FS.withTempDir fun directory => do
-    for name in sortedModules do
+    let leanPath ← leanPathWith directory
+    for name in vocabularyModules do
       let source := fixtureDirectory / name
-      let olean := directory / s!"{name}.olean"
+      let olean := directory / (name.replace ".lean" ".olean")
       let run ← IO.Process.output {
         cmd := "lean"
         args := #["-o", olean.toString, source.toString]
         cwd := some "."
+        env := #[("LEAN_PATH", some leanPath)]
+      }
+      if run.exitCode != 0 then
+        return .error s!"{name} did not compile (exit {run.exitCode}): {run.stderr}"
+      let oleanExists ← olean.pathExists
+      if !oleanExists then
+        return .error s!"{name} compiled with exit 0 but produced no {olean}"
+    for name in operationModules do
+      let source := fixtureDirectory / name
+      let olean := directory / (name.replace ".lean" ".olean")
+      let run ← IO.Process.output {
+        cmd := "lean"
+        args := #["-o", olean.toString, source.toString]
+        cwd := some "."
+        env := #[("LEAN_PATH", some leanPath)]
       }
       if run.exitCode != 0 then
         return .error s!"{name} did not compile (exit {run.exitCode}): {run.stderr}"
