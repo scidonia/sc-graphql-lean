@@ -1,0 +1,20 @@
+query Directives($showName: Boolean!, $hideId: Boolean!, $withNickname: Boolean!) @trace(label: "operation") {
+  user(id: "u1") {
+    id @skip(if: $hideId)
+    name @trace(label: "field")
+    bestFriend @include(if: true) {
+      id
+    }
+    nickname @include(if: false)
+    ... on User @trace(label: "inline") @include(if: $showName) {
+      aliasName: nickname @skip(if: $hideId)
+    }
+    ...DirectiveFields @trace(label: "spread") @include(if: $withNickname)
+  }
+}
+
+fragment DirectiveFields on User @trace(label: "fragment") {
+  friends @include(if: $showName) @skip(if: $hideId) {
+    id
+  }
+}

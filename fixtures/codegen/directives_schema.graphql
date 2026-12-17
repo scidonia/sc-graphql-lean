@@ -1,0 +1,59 @@
+directive @include(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+directive @skip(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+directive @trace(label: String!) on QUERY | FIELD | FRAGMENT_DEFINITION | FRAGMENT_SPREAD | INLINE_FRAGMENT
+
+scalar DateTime
+
+enum EventStatus {
+  SCHEDULED
+  LIVE
+  CONCLUDED
+}
+
+type User {
+  id: ID!
+  name: String!
+  nickname: String
+  friends: [User]
+  bestFriend: User
+}
+
+type Event {
+  id: ID!
+  title: String!
+  startsAt: DateTime!
+  recordedAt: DateTime
+  milestones: [DateTime!]
+  status: EventStatus!
+  previousStatus: EventStatus
+  statusHistory: [EventStatus!]
+  tags: [EventStatus!]
+}
+
+input EventWindow {
+  startsAt: DateTime!
+  endsAt: DateTime
+}
+
+input EventFilter {
+  status: EventStatus!
+  tags: [String!] = ["general"]
+  windows: [EventWindow!]!
+  statuses: [EventStatus!]
+  limit: Int! = 10
+  note: String
+  when: DateTime
+}
+
+type Query {
+  user(id: ID!): User
+  users(first: Int = 10, status: String): [User]
+  event(id: ID!, since: DateTime, until: DateTime!): Event
+  events(status: EventStatus, requiredStatus: EventStatus!): [Event!]!
+  eventsByIds(ids: [ID!]!, tags: [String], matrix: [[Int!]], statuses: [EventStatus!], windows: [DateTime!]): [Event!]!
+  filterEvents(filter: EventFilter!, alt: EventWindow): [Event!]
+}
+
+type Mutation {
+  createEvent(title: String!, window: EventWindow!, tags: [EventStatus!] = []): Event
+}

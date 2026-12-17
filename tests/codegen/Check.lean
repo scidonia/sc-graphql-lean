@@ -684,8 +684,9 @@ private def checkFixtureModules : IO (Except String Unit) := do
   let sortedModules := modules.qsort fun a b => a < b
   let tracked :=
     ["Generated.lean", "GeneratedAddEvent.lean", "GeneratedAnonymousEvent.lean",
-      "GeneratedEvent.lean", "GeneratedEventAdded.lean", "GeneratedFilteredEvents.lean",
-      "GeneratedListOps.lean", "GeneratedSelectedOperation.lean", "GeneratedTournament.lean"]
+      "GeneratedDirectives.lean", "GeneratedEvent.lean", "GeneratedEventAdded.lean",
+      "GeneratedFilteredEvents.lean", "GeneratedListOps.lean", "GeneratedSelectedOperation.lean",
+      "GeneratedTournament.lean"]
   let missing := tracked.filter fun name => !sortedModules.contains name
   if !missing.isEmpty then
     return .error s!"the generated-module enumeration missed {repr missing}; it found {repr sortedModules}"
