@@ -14,21 +14,21 @@ category, and a non-empty diagnostic.
 | Stage | ok | refused |
 | --- | --- | --- |
 | schemaParse | 278 | 0 |
-| opParse | 274 | 4 |
-| validation | 267 | 7 |
-| modelBuild | 75 | 192 |
-| render | 75 | 0 |
+| opParse | 278 | 0 |
+| validation | 277 | 1 |
+| modelBuild | 128 | 149 |
+| render | 128 | 0 |
 
-Totals: 278 cases run, 278 classified, 0 unhandled, 75 render successes.
+Totals: 278 cases run, 278 classified, 0 unhandled, 128 render successes.
 
 Refusals by category:
 
 | Category | Count |
 | --- | --- |
-| anonymous/multiple operations | 121 |
-| other | 73 |
-| inline fragments | 7 |
-| mutations | 2 |
+| anonymous/multiple operations | 133 |
+| other | 17 |
+| inline fragments | 0 |
+| mutations | 0 |
 | enums | 0 |
 | custom scalars | 0 |
 | interfaces/unions | 0 |
@@ -43,32 +43,27 @@ sampled at indices `i * (count - 1) / 7` for `i = 0, ..., 7`, which spreads the 
 sorted list and always includes the first and last successes. Each sampled module is compiled
 with the repository toolchain.
 
-Observed at this corpus: the sample selects 8 of the 75 render successes, and all 8 compile
-(`sampled 8, ok 8, failed 0`).
+Observed at this corpus: the sample selects 8 of the 128 render successes, and all 8 compile (sampled 8, ok 8, failed 0).
 
 ## Remaining unsupported features
 
-These counts are follow-up scope. The 4 operation-parse failures and the 7 validation failures
-are GraphQL-core gaps; the model-build refusals are codegen-generator boundary refusals.
+These counts are follow-up scope. The 149 model-build refusals are codegen-generator boundary
+refusals and the 1 validation failure is a GraphQL-core gap; there are no operation-parse
+failures.
 
-GraphQL-core gaps:
+GraphQL-core gap:
 
-- **Operation parsing — 4 cases.** The graphql-tla fragment-arguments syntax
-  (`...Frag(arg: 1)`) is rejected during operation parsing.
-- **Validation — 7 cases.** Built-in `@skip` and `@include` are not implicitly accepted when the
-  schema does not declare them (5 cases on field locations and 1 case on an inline fragment
-  location), plus one operation-level custom directive location case
-  (`experimental_disableErrorPropagation` at query location).
+- **Validation — 1 case.** The outside-spec `experimental_disableErrorPropagation` operation
+  directive in `fixtures/codegen-corpus/tla/noPropagation.graphql` is rejected during field
+  validation at the query location because the schema does not declare it.
 
-Generator-boundary refusals:
+Generator-boundary refusals (149 model-build cases):
 
-- **Subscriptions — 2 cases** (reported under the `mutations` category).
-- **Anonymous or multiple operations — 121 cases.**
-- **Directives on fragments and literal directives — inside the `other` (63 model-build cases)
-  and `inline fragments` (6 model-build cases) refusals:** a directive on an inline fragment or
-  on a fragment spread, a directive on a fragment definition (8 cases), an operation-level
-  directive (12 cases), a literal non-variable-controlled `@include`/`@skip`, unsupported or
-  custom directives, and multiple directives on one response key.
+- **Anonymous or multiple operations — 133 cases.**
+- **Other — 16 model-build cases.** 11 are `@defer` shape-changing directive refusals
+  (`@defer is a shape-changing directive and is not supported`), and 5 are empty
+  abstract-selection refusals (`<Type> is selected with an empty selection set`). The 17 `other`
+  category total is these 16 model-build cases plus the 1 validation case above.
 
 ## Building and running
 
