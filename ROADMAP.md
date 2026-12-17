@@ -171,6 +171,9 @@ adapter owns sockets, clocks, executors, and failure classes.
   (boundary extraction, part framing, typed diagnostics, `readResponse`, and the `merge`
   convenience over `GraphQL.Incremental`) and the multipart incremental POST mapping and
   response classification.
+- `GraphQL.Protocol.Operation`: the parameterized operation bundle (`Operation (Vars)`: a
+  document or canonical text, an optional operation name, a typed variables encoder) and the
+  helpers that compose it with `GraphQL.Protocol.Http`'s `Request` and `postRequest`.
 - `GraphQL.Incremental`: the pure merge for `@defer` / `@stream` payloads, independent of any
   particular transport.
 
@@ -236,6 +239,8 @@ loading to elaboration and is not the right first move.
 `Request`/`Response` values — with the raw query component preserved for GET, and the SSE mapping
 binding `Accept: text/event-stream` to its own POST request; `GraphQL.Protocol.Ws` is the pure
 `graphql-transport-ws` message codec and connection state machine, with no transport and no loop.
+`GraphQL.Protocol.Operation` binds a document (or canonical text), an optional operation name, and
+a typed variables encoder into the `GraphQL.Protocol.Http.Request` that `postRequest` sends.
 They use the pure `Http.Value` vocabulary; the `Http.Wire`
 surface is permitted where a codec's constants are needed, but the mappings perform no HTTP
 wire framing. They import no `Http.Session`, `Http.Engine`, or transport adapter. A client
