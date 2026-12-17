@@ -682,3 +682,142 @@ are absent (`git show` fails; the equivalent-exposure grep for `namespace Servic
 has no match), while the same detector finds `fixtures/schema/introspection/service-neutral.json`,
 `fixtures/schema/introspection/service-neutral.graphql`, and `meta/SchemaModule/Facts.lean` at
 the same base. No cut was staged.
+
+## C4 base observation (SM19–SM20)
+
+Nominated pre-item base revision: `ab3afe1cc05c7159f306332e66d523467cb269fa` (the C3 tip).
+All base observation commands below ran in the worktree
+`/home/maren/.omp/agent/work-dag/sc-graphql-lean/M2` against that revision; no cut was staged.
+
+Worktree state observed at `ab3afe1cc05c7159f306332e66d523467cb269fa`:
+
+- `git rev-parse HEAD` → `ab3afe1cc05c7159f306332e66d523467cb269fa` (exit 0).
+- `git status --porcelain=v1` → no output (clean worktree).
+
+Absence evidence at `ab3afe1cc05c7159f306332e66d523467cb269fa`:
+
+- `git show ab3afe1cc05c7159f306332e66d523467cb269fa:tests/schema-module/SchemaModuleCheck/C4.lean`
+  →
+  ```
+  fatal: path 'tests/schema-module/SchemaModuleCheck/C4.lean' does not exist in 'ab3afe1cc05c7159f306332e66d523467cb269fa'
+  ```
+  (exit 128).
+- `git grep -n -E 'SM19|SM20|GithubSchema' ab3afe1cc05c7159f306332e66d523467cb269fa -- tests/schema-module`
+  → no output (exit 1).
+- `git grep -n -E 'github_repository_issues|github_create_issue' ab3afe1cc05c7159f306332e66d523467cb269fa -- tests/schema-module`
+  (exit 0) matches only the existing fixture path constants in
+  `tests/schema-module/SchemaModuleCheck/Harness.lean:115` and `:118`; no scenario uses them.
+- `git ls-tree -r --name-only ab3afe1cc05c7159f306332e66d523467cb269fa -- fixtures/schema-module`
+  → `fixtures/schema-module/FixtureSchema.lean` and
+  `fixtures/schema-module/ServiceNeutralSchema.lean`; no `GithubSchema.lean`.
+- `git ls-tree -r --name-only ab3afe1cc05c7159f306332e66d523467cb269fa -- tests/schema-module`
+  → `Main.lean`, `SchemaModuleCheck/C1.lean`, `SchemaModuleCheck/C2.lean`,
+  `SchemaModuleCheck/C3.lean`, `SchemaModuleCheck/Harness.lean`, `lake-manifest.json`,
+  `lakefile.lean`, `lean-toolchain`, and `schema-module.contract.md`; no `C4.lean`.
+
+Detector-validity positive control (same `git show`/`git grep`/`git ls-tree` detector at the same
+base):
+
+- `git cat-file -e <base>:<path>` (all exit 0) for
+  `tests/schema-module/SchemaModuleCheck/C1.lean`, `C2.lean`, `C3.lean`,
+  `fixtures/schema-module/FixtureSchema.lean`, `fixtures/schema-module/ServiceNeutralSchema.lean`,
+  `fixtures/codegen/github-schema.graphql`,
+  `fixtures/codegen/github_repository_issues.graphql`, and
+  `fixtures/codegen/github_create_issue.graphql`.
+- `git grep -n 'SM14' ab3afe1cc05c7159f306332e66d523467cb269fa -- tests/schema-module` (exit 0)
+  matches the existing C3 scenario and contract heading lines, including
+  `tests/schema-module/schema-module.contract.md:468:## C3 base observation (SM14–SM18)`.
+- `git ls-tree -r --name-only ab3afe1cc05c7159f306332e66d523467cb269fa -- tests/codegen | grep -i -E 'repositoryissues|createissue'`
+  (exit 0) → `tests/codegen/CheckCreateIssue.lean` and
+  `tests/codegen/CheckRepositoryIssues.lean`.
+- `git grep -n -E 'import GeneratedRepositoryIssues|import GeneratedCreateIssue' ab3afe1cc05c7159f306332e66d523467cb269fa -- tests/codegen`
+  (exit 0) → `tests/codegen/CheckCreateIssue.lean:1:import GeneratedCreateIssue` and
+  `tests/codegen/CheckRepositoryIssues.lean:1:import GeneratedRepositoryIssues`.
+- `git ls-tree -r --name-only ab3afe1cc05c7159f306332e66d523467cb269fa | grep -i github`
+  (exit 0) → `fixtures/codegen/github-scalars.json`,
+  `fixtures/codegen/github-schema.graphql`, `fixtures/codegen/github-schema.md`,
+  `fixtures/codegen/github_create_issue.graphql`, and
+  `fixtures/codegen/github_repository_issues.graphql`.
+
+Equivalent-exposure search under another name at the same base:
+
+- `git grep -n 'GithubSchema' ab3afe1cc05c7159f306332e66d523467cb269fa` → no output (exit 1).
+- `git grep -n -i github ab3afe1cc05c7159f306332e66d523467cb269fa -- tests/schema-module/SchemaModuleCheck/C1.lean tests/schema-module/SchemaModuleCheck/C2.lean tests/schema-module/SchemaModuleCheck/C3.lean`
+  → no output (exit 1).
+- `git grep -n -E 'SDL\.parse' ab3afe1cc05c7159f306332e66d523467cb269fa -- tests/schema-module/SchemaModuleCheck/C1.lean tests/schema-module/SchemaModuleCheck/C2.lean tests/schema-module/SchemaModuleCheck/C3.lean`
+  (exit 0) matches `C2.lean:184` (help-text fragment) and `C3.lean:355` and `C3.lean:452`
+  (fixture SDL parse in the tracked-fixture consumers); neither is a GitHub-scale schema-module
+  check.
+- The existing codegen checks under `tests/codegen/` import generated operation modules
+  (`GeneratedCreateIssue` and `GeneratedRepositoryIssues`) and validate response decoding or
+  operation encoding; neither generates and compiles a schema-facts module from
+  `github-schema.graphql` or compares decoded-vs-SDL-parsed validation over the four SM19
+  operations. No generated `GithubSchema` module is tracked.
+
+The intended external boundary — a GitHub-scale schema-module check and cost-report surface
+over a generated `GithubSchema` module — is absent at the base under any name, so no assertion
+red is reconstructed and no staged cut is made; classification is `new surface`, not `red`,
+`prerequisite-blocked`, or `vacuous`.
+
+Green observation on the current worktree bytes (C4 scenario and scaffolding drafted on top of
+`ab3afe1cc05c7159f306332e66d523467cb269fa`): after `lake build`, `lake -d meta build`, and
+`lake -d tests/schema-module build` each exited 0, running
+`./tests/schema-module/.lake/build/bin/schema-module-check` from the repository root exited 0
+with all 23 cases (C1–C3's 21 plus SM19–SM20) passing. SM19 observed:
+`cost generation_ms=12865 compile_ms=202 module_bytes=410705 olean_bytes=382392 decode_ms=689 reference_parse_ms=14743 validation_total_ms=530`
+(recorded costs; no timing threshold is asserted).
+
+### SM19 — GitHub module generates, compiles, decodes, and validates operations identically to the SDL-parsed GitHub schema, with costs recorded
+
+Actor: a consumer Lean package importing the generated `GithubSchema` module, and the check
+driving generation and compilation.
+
+Boundary: `schema-module-gen sdl fixtures/codegen/github-schema.graphql <temp>/GithubSchema.lean GithubSchema`;
+`lean` compilation of the generated module to `<temp>/GithubSchema.olean`; a consumer program
+run via `lean --run` importing `GithubSchema` and inspecting `.schema`/`.decode`/`.encoded`,
+parsing the embedded tracked `fixtures/codegen/github-schema.graphql` with
+`GraphQL.Schema.SDL.parse`, and validating four operations under both schemas; the temp
+directory's removal and observed absence.
+
+Observable outcome: generation exits 0 and writes a non-empty module; compilation exits 0 and
+writes a non-empty olean; the consumer exits 0 and its structured stdout has exactly one
+`types` line (`decoded=1870 reference=1870 agree=yes`), exactly four `result` lines with
+labels `repo_issues`, `create_issue`, `bad_field`, `missing_required` each once and exact
+field maps (`repo_issues`/`create_issue`: `reference=accept candidate=accept agree=yes`;
+`bad_field`/`missing_required`: `reference=refuse candidate=refuse error_equal=yes layer=`
+matching the reference refusal layer derived from `GraphQL.Schema.SDL.parse`), and one `costs`
+line with numeric `decode_ms`, `reference_parse_ms`, `validation_total_ms`; the consumer's
+`decode` succeeds and agrees with `schema` and `decodeFacts encoded`; the check prints the
+consumer output and a `cost generation_ms=… compile_ms=… module_bytes=… olean_bytes=…`
+line without asserting timing values; the temp directory is outside the repository and is
+observed absent after cleanup; each process stage keeps the 120 s default bound.
+
+Reachability: `new surface`.
+
+Base observation: at `ab3afe1cc05c7159f306332e66d523467cb269fa`, `C4.lean` and any
+GitHub-scale schema-module case or `GithubSchema` module are absent (`git show` fails;
+`git grep` finds no `SM19`/`SM20`/`GithubSchema` in `tests/schema-module`; `git ls-tree -- fixtures/schema-module`
+lists only the two tracked fixture modules), while the same detector finds C1–C3, the tracked
+fixture modules, the GitHub fixtures, and the codegen operation checks as positive controls.
+The equivalent-exposure search finds only operation-module checks, no schema-facts GitHub case.
+No cut was staged.
+
+### SM20 — no GitHub module is tracked and tracked fixture modules are unchanged
+
+Actor: the repository's tracked fixture-module surface.
+
+Boundary: `fixtures/schema-module/` directory contents and the tracked file list.
+
+Observable outcome: listing `fixtures/schema-module/` finds `FixtureSchema.lean` and
+`ServiceNeutralSchema.lean` (positive control) and finds no entry starting with `Github`
+(specifically no `GithubSchema.lean`), no compiled artifact (`.olean`/`.ilean`), and no hidden
+or scratch artifact (`.tmp`, `~`, `.bak`, or non-`.lean` entry); SM19 scratch output lives
+outside the repository and is removed, so no tracked GitHub module or scratch appears.
+
+Reachability: `new surface`.
+
+Base observation: at `ab3afe1cc05c7159f306332e66d523467cb269fa`, `git ls-tree -- fixtures/schema-module`
+lists only `FixtureSchema.lean` and `ServiceNeutralSchema.lean`; no `GithubSchema.lean` exists
+at the base (`git grep -n 'GithubSchema'` has no match, exit 1), while the same detector finds
+the two tracked fixture modules and the GitHub fixture inputs as positive controls. No cut was
+staged.
