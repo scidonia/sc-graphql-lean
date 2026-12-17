@@ -70,8 +70,8 @@ SDL twin").
 Then: the converted introspection fixture equals the SDL-parsed twin as whole `Schema` values
 (`expectBEq` over the entire model), covering roots, built-in scalar declarations, a
 `specifiedBy`-attached scalar, two interfaces (one implementing the other), defaulted input
-objects including an object-literal default and an `@oneOf` input object, an enum with deprecated
-values (explicit and default reason), objects with a deprecated field and `[Entry!]!`-nested
+objects including an object-literal default and an `@oneOf` input object, an enum whose deprecated
+values carry explicit reasons on both sides, objects with a deprecated field and `[Entry!]!`-nested
 references, a two-member union, and the four explicitly written built-in directive definitions.
 Both operands bind to their tracked file contents — the left side is the conversion of the JSON
 fixture's bytes, the right side is the parse of the SDL twin's bytes — asserted as
@@ -84,7 +84,7 @@ Boundary action: the consumer holds the tracked fixture files at the repository 
 `fixtures/schema/introspection/service-neutral.graphql` — converts the introspection result with
 `GraphQL.Schema.Introspection.fromIntrospection` and parses its SDL twin with
 `GraphQL.Schema.SDL.parse`, parses executable operations with
-`GraphQL.Language.Parser.parseLocated`, and validates each operation under both schemas with
+`GraphQL.Language.parseLocated`, and validates each operation under both schemas with
 `GraphQL.Validation.validate`, exercised by `tests/schema/introspection/Check.lean` case
 `checkValidationAgreement` ("Validation agrees under the converted and SDL-parsed schemas"). The
 valid fixture operation exercises the fixture surface (a variable for the `@oneOf` input
