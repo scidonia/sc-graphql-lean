@@ -4,11 +4,11 @@ import GraphQL.Schema.Type
 /-!
 # `Codegen.Model`
 
-The code-generation model: one selected query or mutation operation — a named operation chosen
-from a document that declares named operations, or the sole anonymous operation selected under a
-requested name — is normalized into an ordered tree of output shapes, a list of typed variables,
-and the operation data the document text is reconstructed from, and only then rendered as Lean
-source.
+The code-generation model: one selected query, mutation, or subscription operation — a named
+operation chosen from a document that declares named operations, or the sole anonymous operation
+selected under a requested name — is normalized into an ordered tree of output shapes, a list
+of typed variables, and the operation data the document text is reconstructed from, and only
+then rendered as Lean source.
 
 The model keeps the facts the generated code needs:
 
@@ -37,9 +37,9 @@ The model keeps the facts the generated code needs:
   omitted non-required field so the server applies its declared default, and keeps a present
   null distinct from an absent member.
 
-The supported boundary is one selected query or mutation — a named operation chosen by name from
-a document that declares named operations, or the sole anonymous operation selected under a
-requested name — object selections, selections on
+The supported boundary is one selected query, mutation, or subscription — a named operation
+chosen by name from a document that declares named operations, or the sole anonymous operation
+selected under a requested name — object selections, selections on
 abstract interface and union types, the built-in scalars `String`, `ID`, `Boolean`, `Int`, and
 `Float`, custom scalars the caller maps to a Lean type, decoder, and encoder, enums in output
 and variables carrying their declared values, nested nullable and list output, response aliases,
@@ -50,7 +50,8 @@ scalar leaves, input objects as variables and nested inside input objects, and o
 variable-controlled `@include` or `@skip` on a field. A selection on an abstract interface or
 union type is modelled as a common-field shape plus a concrete-specific shape for each selected
 concrete type, discriminated by an injected `__typename`. A query resolves its root through the
-schema's query root and a mutation through its mutation root.
+schema's query root, a mutation through its mutation root, and a subscription through its
+subscription root.
 
 A spread site binds its target fragment's parameters: a supplied literal stays a literal, a
 supplied operation variable stays a variable reference, a nested spread forwarding an outer
@@ -64,7 +65,7 @@ the fragment, the parameter, and the spread rather than being modelled approxima
 
 Everything outside that boundary is refused with a diagnostic rather than modelled
 approximately: an ambiguous operation choice — several anonymous operations, or an anonymous
-operation alongside named operations — subscriptions, recursive input objects,
+operation alongside named operations — recursive input objects,
 unmapped custom scalars, directives on fragments or fragment spreads, directives other than a
 field-level variable-controlled `@include`/`@skip`, a referenced unbound fragment parameter, and
 a field selected both unconditionally and under a variable condition with different child
@@ -223,6 +224,8 @@ inductive OperationKind where
   | query
   /-- A write mutation operation. -/
   | mutation
+  /-- A long-lived subscription operation. -/
+  | subscription
 deriving Repr, BEq, DecidableEq
 
 /-- The runtime presence condition of one field occurrence. -/
@@ -1075,13 +1078,24 @@ private def mutationRoot (schema : Schema) : Except String String :=
       | none => .error "the schema declares no mutation root"
     | none => .error "the schema declares no mutation root"
 
-/-- The model operation kind of a parsed operation, refusing a subscription. -/
+/-- The subscription root type name a schema declares, or the default root name it implies. -/
+private def subscriptionRoot (schema : Schema) : Except String String :=
+  match schema.subscriptionRoot with
+  | some name => .ok name
+  | none =>
+    match schema.defaultRootOperationTypes with
+    | some roots =>
+      match roots.subscription with
+      | some name => .ok name
+      | none => .error "the schema declares no subscription root"
+    | none => .error "the schema declares no subscription root"
+
+/-- The model operation kind of a parsed operation. -/
 private def operationKind (operationType : OperationType) : Except String OperationKind :=
   match operationType with
   | .query => .ok .query
   | .mutation => .ok .mutation
-  | .subscription =>
-    .error "subscription operations are not supported; only query and mutation operations are supported"
+  | .subscription => .ok .subscription
 
 /-- The state threaded through input-type construction: the input object definitions built so
 far in dependency order, and the type names currently open for recursive-reference refusal. -/
@@ -1312,6 +1326,7 @@ def buildOperation (schema : Schema) (document : Document) (name : String)
   let rootName ← match kind with
     | .query => queryRoot schema
     | .mutation => mutationRoot schema
+    | .subscription => subscriptionRoot schema
   let rootSelections := operation.selectionSet.map fun selection =>
     { selection := selection, direct := true }
   let (state, root) ← buildObject context {} rootName rootSelections

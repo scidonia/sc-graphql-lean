@@ -668,6 +668,7 @@ private def documentOperation (operation : TypedOperation) : OperationDefinition
   let operationType : OperationType := match operation.operationType with
     | .query => .query
     | .mutation => .mutation
+    | .subscription => .subscription
   let fuel := operation.objects.size + operation.abstracts.size + 1
   let rootSelections :=
     match operation.objects.find? (fun object => object.id == operation.root) with

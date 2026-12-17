@@ -7,8 +7,8 @@ import GraphQL.Validation
 /-!
 # The codegen executable
 
-The command reads a pinned SDL document and an executable document, selects one query or
-mutation operation — by name from a document that declares named operations, or the sole
+The command reads a pinned SDL document and an executable document, selects one query, mutation,
+or subscription operation — by name from a document that declares named operations, or the sole
 anonymous operation under the requested name — checks the whole document with
 `GraphQL.Validation.validate`, and writes the
 generated Lean module for that operation to the output path. An optional fifth argument names a JSON

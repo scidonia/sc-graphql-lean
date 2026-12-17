@@ -1,4 +1,5 @@
 import Generated
+import GraphQL.Language
 
 /-!
 # Code generation behavior checks
@@ -67,6 +68,57 @@ private def expectSome {α : Type} (value : Option α) (message : String) : Exce
 /-- The value of an object member, if the value is an object that has it. -/
 private def objectMember? (json : Json) (name : String) : Option Json :=
   (json.getObjVal? name).toOption
+
+/-- Decode a Lean string literal whose escapes are the emitter's set (`\"`, `\\`, `\n`, `\r`,
+`\t`). The emitter writes `gqlDocument` as one such literal. -/
+private def decodeStringLiteral (literal : String) : Except String String := do
+  let inner ← match literal.toList with
+    | '"' :: rest =>
+      match rest.reverse with
+      | '"' :: revBody => pure revBody.reverse
+      | _ => throw s!"the string literal is not terminated: {literal}"
+    | _ => throw s!"the value is not a string literal: {literal}"
+  let rec decode : List Char → Except String (List Char)
+    | [] => pure []
+    | '\\' :: escaped :: rest => do
+      let char ← match escaped with
+        | '"' => pure '"'
+        | '\\' => pure '\\'
+        | 'n' => pure '\n'
+        | 'r' => pure '\r'
+        | 't' => pure '\t'
+        | other => throw s!"unsupported string-literal escape \\{other}"
+      let tail ← decode rest
+      pure (char :: tail)
+    | '\\' :: [] => throw "the string literal ends in a dangling escape"
+    | char :: rest => do
+      let tail ← decode rest
+      pure (char :: tail)
+  pure (String.ofList (← decode inner))
+
+/-- Extract the string literal assigned to `gqlDocument` in an emitted module. -/
+private def extractGqlDocument (moduleText : String) : Except String String :=
+  let constantHead := "def gqlDocument : String := "
+  match (moduleText.splitOn "\n").find? (fun line => line.startsWith constantHead) with
+  | none => .error "the emitted module defines no gqlDocument constant"
+  | some line =>
+    decodeStringLiteral ((line.drop constantHead.length).trimAscii.toString)
+
+/-- Parse an emitted `gqlDocument` string as a GraphQL executable document. -/
+private def parseEmittedDocument (emittedDocument : String) :
+    Except String GraphQL.Language.Document :=
+  match GraphQL.Language.parseLocated emittedDocument with
+  | .ok located => .ok located.document
+  | .error error =>
+    .error s!"the emitted gqlDocument failed to parse at {error.position.line}:{error.position.column}: {error.message}"
+
+/-- The operation definitions of a parsed document, in document order. -/
+private def operationDefinitions (document : GraphQL.Language.Document) :
+    List GraphQL.Language.OperationDefinition :=
+  document.definitions.filterMap fun definition =>
+    match definition with
+    | .operation operation => some operation
+    | .fragment _ => none
 
 /-- Read and parse the tracked response fixture, fresh for each case that needs it. -/
 private def loadFixture : IO (Except String Json) := do
@@ -552,9 +604,10 @@ private def checkAddEventGeneration : IO (Except String Unit) := do
 /-- Actor: a package consumer invoking the built executable.
 Boundary: the codegen CLI over a schema derived from the shared event schema by declaring a
 `Subscription` root, and an embedded subscription operation, invoked with the 4-argument form.
-Outcome: the CLI exits nonzero, writes no output file, and prints the diagnostic refusing
-subscription operations. -/
-private def checkSubscriptionRefusal : IO (Except String Unit) := do
+Outcome: the CLI exits 0, writes the output file, and the module's `gqlDocument` parses to
+exactly one operation definition named `some OnEventAdded` whose operation type is
+`subscription`. -/
+private def checkSubscriptionGeneration : IO (Except String Unit) := do
   match derive eventSchemaText "type Mutation {"
       "type Subscription { eventAdded: Event }\n\ntype Mutation {"
       "the subscription schema" with
@@ -568,13 +621,23 @@ private def checkSubscriptionRefusal : IO (Except String Unit) := do
       IO.FS.writeFile operation subscriptionOperationText
       let run ← runCodegen schema.toString operation.toString "OnEventAdded" output.toString
       let wroteOutput ← output.pathExists
+      let moduleText ← if wroteOutput then IO.FS.readFile output else pure ""
       pure do
-        let _ ← expect (run.exitCode != 0)
-          "the CLI accepted a subscription operation with exit 0"
-        let _ ← expect (!wroteOutput)
-          s!"the CLI wrote {output} for a subscription operation"
-        expect (run.stderr.contains "subscription operations are not supported")
-          s!"the diagnostic was not the subscription refusal: {run.stderr}"
+        let _ ← expect (run.exitCode == 0)
+          s!"the subscription operation exited {run.exitCode}, expected 0: {run.stderr}"
+        let _ ← expect wroteOutput
+          s!"the CLI exited 0 but wrote no {output}"
+        let emittedDocument ← extractGqlDocument moduleText
+        let document ← parseEmittedDocument emittedDocument
+        let operations := operationDefinitions document
+        let operation ← match operations with
+          | [operation] => pure operation
+          | operations =>
+            throw s!"the emitted gqlDocument declared {operations.length} operation definitions, expected exactly one"
+        let _ ← expect (operation.name == some "OnEventAdded")
+          s!"the emitted operation name was {repr operation.name}, expected some OnEventAdded"
+        expect (operation.operationType == .subscription)
+          s!"the emitted operation type was {repr operation.operationType}, expected subscription"
 
 /-- Actor: a package consumer invoking the built executable with the 5-argument form.
 Boundary: the codegen CLI over the `GetFilteredEvents` operation taking required and nullable
@@ -664,8 +727,8 @@ def main : IO Unit := do
       checkFilteredEventsGeneration),
     ("VT17 the mutation operation generates through the public CLI",
       checkAddEventGeneration),
-    ("VT21 a subscription is refused through the public CLI with its own diagnostic",
-      checkSubscriptionRefusal),
+    ("VT21 the subscription operation generates through the public CLI",
+      checkSubscriptionGeneration),
     ("VT22 every tracked generated module compiles", checkFixtureModules)
   ]
   let mut failures := 0
