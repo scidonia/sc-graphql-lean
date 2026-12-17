@@ -183,7 +183,8 @@ the "when are errors fatal" policy to the caller.
 
 ### 4.2 Schema and validation
 
-The schema is loaded from a pinned SDL snapshot. Validation is a pure function
+The schema is loaded from a pinned SDL snapshot or converted from an introspection result
+(`GraphQL.Schema.Introspection.fromIntrospection`). Validation is a pure function
 `Schema -> Document -> Array Error`. Two consumers: the code generator (fails the build on an
 invalid operation) and the runtime entry point for dynamically composed documents.
 
