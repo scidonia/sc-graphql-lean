@@ -13,6 +13,12 @@ The model keeps the facts the generated code needs:
 * an output field records its GraphQL response key, its GraphQL field name, its output shape,
   its presence condition, and its arguments, so the renderer can emit the field's selection
   with its alias, arguments, and directives as well as decode its response value;
+* an object shape records its selection entries in order: field entries for the fields selected
+  directly in the operation and spread entries for the named fragment spreads with their supplied
+  arguments as written, so the renderer can reconstruct the operation's selection structure
+  rather than only its expanded fields;
+* the operation records the fragment definitions its emitted spread entries reach, so the
+  rendered document carries the parameterized fragment definitions alongside the operation;
 * an output shape records the built-in scalar kind, a mapped custom scalar, an enum with its
   declared value list, the id of a nested object shape, the id of an abstract shape, a list
   element, or nullability, so the renderer can emit `Option`/`Array` types and decoders without
@@ -34,16 +40,30 @@ abstract interface and union types, the built-in scalars `String`, `ID`, `Boolea
 `Float`, custom scalars the caller maps to a Lean type, decoder, and encoder, enums in output
 and variables carrying their declared values, nested nullable and list output, response aliases,
 inline fragments on compatible types, named fragments on compatible types anywhere in a
-selection, list and nested variable types over those scalar leaves, input objects as variables
-and nested inside input objects, and one variable-controlled `@include` or `@skip` on a field.
-A selection on an abstract interface or union type is modelled as a common-field shape plus a
-concrete-specific shape for each selected concrete type, discriminated by an injected
-`__typename`. A query resolves its root through the schema's query root and a mutation through
-its mutation root. Everything outside that boundary is refused with a diagnostic rather than
-modelled approximately: multiple or anonymous operations, subscriptions, recursive input
-objects, unmapped custom scalars, directives on fragments or fragment spreads, directives other
-than a field-level variable-controlled `@include`/`@skip`, and a field selected both
-unconditionally and under a variable condition with different child selections.
+selection, parameterized named fragments with argument-bearing spreads (the draft
+fragment-arguments proposal, graphql-spec#1081), list and nested variable types over those
+scalar leaves, input objects as variables and nested inside input objects, and one
+variable-controlled `@include` or `@skip` on a field. A selection on an abstract interface or
+union type is modelled as a common-field shape plus a concrete-specific shape for each selected
+concrete type, discriminated by an injected `__typename`. A query resolves its root through the
+schema's query root and a mutation through its mutation root.
+
+A spread site binds its target fragment's parameters: a supplied literal stays a literal, a
+supplied operation variable stays a variable reference, a nested spread forwarding an outer
+fragment's parameter propagates the outer binding at the outer spread site, an omitted parameter
+takes its declared default, and a parameter with neither is unbound. A parameter reference in a
+field argument or a `@skip`/`@include` condition inside the fragment resolves through that
+binding: a literal substitutes its value, a literal Boolean condition includes the field
+unconditionally or drops it from the shape, and an operation variable becomes a variable
+condition on that variable. A referenced unbound parameter is refused with a diagnostic naming
+the fragment, the parameter, and the spread rather than being modelled approximately.
+
+Everything outside that boundary is refused with a diagnostic rather than modelled
+approximately: multiple or anonymous operations, subscriptions, recursive input objects,
+unmapped custom scalars, directives on fragments or fragment spreads, directives other than a
+field-level variable-controlled `@include`/`@skip`, a referenced unbound fragment parameter, and
+a field selected both unconditionally and under a variable condition with different child
+selections.
 
 Every generated field and variable projection carries a `gql_` category prefix in front of its
 unchanged GraphQL spelling, so the generated name is injective and cannot coincide with a Lean
@@ -213,6 +233,16 @@ def PresenceCondition.isConditional : PresenceCondition → Bool
   | .always => false
   | .conditional _ _ => true
 
+/-- One selection entry of an object shape's selection set: a field entry names a merged output
+field by its response key, and a spread entry records a named fragment spread with its supplied
+arguments as written. -/
+inductive SelectionEntry where
+  /-- A field entry, naming an output field by its response key. -/
+  | field (key : String)
+  /-- A named fragment spread with its supplied arguments in source order. -/
+  | spread (fragmentName : String) (arguments : List Argument)
+deriving Repr, BEq
+
 /-! ## Model -/
 
 /-- An output shape: a scalar leaf, an enum leaf, a nested object shape, an abstract shape, a
@@ -248,12 +278,16 @@ structure OutputField where
   arguments : List Argument := []
 deriving Repr, BEq
 
-/-- One object shape: its preorder id and its fields in first-seen response-key order. -/
+/-- One object shape: its preorder id, its fields in first-seen response-key order, and the
+selection entries the operation document reconstructs from. -/
 structure OutputObject where
   /-- The preorder id, rendered as the suffix of `GqlObject_<id>`. -/
   id : Nat
   /-- The object's fields. -/
   fields : Array OutputField
+  /-- The selection entries in first-seen order: direct field entries and named spread entries
+  as written. -/
+  entries : Array SelectionEntry := #[]
 deriving Repr, BEq
 
 /-- One selected concrete variant of an abstract shape: its concrete GraphQL type name and the
@@ -308,9 +342,22 @@ structure TypedOperation where
   inputObjects : Array InputObject := #[]
   /-- The abstract shapes of the operation, in construction order. -/
   abstracts : Array OutputAbstract := #[]
+  /-- The fragment definitions the operation reaches, in source order, each spread by the
+  emitted document. -/
+  fragments : Array FragmentDefinition := #[]
 deriving Repr, BEq
 
 /-! ## Merge state -/
+
+/-- One selection together with whether it is written directly in the operation's selection
+context rather than inside a named fragment body. Direct selections become the field and spread
+entries the document emits; fragment-body selections contribute to the merged decoding fields. -/
+private structure SourcedSelection where
+  /-- The selection. -/
+  selection : Selection
+  /-- Whether the selection is written directly in the operation's selection context. -/
+  direct : Bool
+deriving Repr, BEq
 
 /-- One response key's occurrences, merged. -/
 structure MergedField where
@@ -322,8 +369,8 @@ structure MergedField where
   arguments : List Argument := []
   /-- The merged presence condition. -/
   condition : PresenceCondition
-  /-- The merged child selections, in first-seen order. -/
-  children : List Selection
+  /-- The merged child selections, in first-seen order, with their selection context. -/
+  children : List SourcedSelection
 deriving Repr, BEq
 
 /-- The state threaded through object construction. -/
@@ -343,6 +390,29 @@ structure Context where
   fragments : List FragmentDefinition
   /-- The caller's custom-scalar mappings. -/
   scalarMappings : List ScalarMapping
+
+/-- How one fragment parameter is bound at a spread site: a supplied or default literal, an
+operation variable, or no value when the spread supplies none and the parameter has no
+default. -/
+private inductive ParameterBinding where
+  /-- A literal value, supplied or declared as the parameter's default. -/
+  | literal (value : Value)
+  /-- An operation variable reference. -/
+  | variable (name : String)
+  /-- No value was supplied and the parameter declares no default. -/
+  | unbound
+deriving Repr, BEq
+
+/-- The parameter bindings in effect while expanding one fragment body, carrying the fragment
+and spread names a diagnostic states when a referenced parameter is unbound. -/
+private structure ParameterEnvironment where
+  /-- The fragment whose body is being expanded. -/
+  fragmentName : String := ""
+  /-- The spread that entered the fragment. -/
+  spreadName : String := ""
+  /-- Every parameter of the fragment, in declaration order, with its binding. -/
+  bindings : List (String × ParameterBinding) := []
+deriving Repr, BEq
 
 /-! ## Errors -/
 
@@ -436,27 +506,6 @@ private def conditionCoversParent (schema : Schema) (parentType conditionType : 
 
 /-! ## Selection normalization -/
 
-/-- The presence condition a field occurrence's directives state, or a diagnostic when the
-directives are outside the supported boundary. -/
-private def presenceCondition (key : String) (directives : List Directive) :
-    Except String PresenceCondition :=
-  match directives with
-  | [] => .ok .always
-  | [directive] =>
-    if directive.name == "include" || directive.name == "skip" then
-      match directive.arguments with
-      | [argument] =>
-        if argument.name == "if" then
-          match argument.value with
-          | .variable conditionVariable => .ok (.conditional directive.name conditionVariable)
-          | _ => .error s!"directive @{directive.name} on {key} must be controlled by a variable"
-        else .error s!"directive @{directive.name} on {key} supports only the argument `if`"
-      | _ => .error s!"directive @{directive.name} on {key} must carry exactly one `if` argument"
-    else
-      .error s!"directive @{directive.name} on {key} is not supported; only a variable-controlled @include or @skip is supported"
-  | _ =>
-    .error s!"response key {key} carries more than one directive; only one variable-controlled @include or @skip is supported"
-
 /-- Merge two occurrences of one response key. An unconditional occurrence makes the field
 unconditional; two conditional occurrences merge only when they state the same directive and
 variable. -/
@@ -498,28 +547,180 @@ private def resolveFragment (fragments : List FragmentDefinition) (name : String
   | [] => .error s!"the document declares no fragment named {name}"
   | _ => .error s!"the document declares more than one fragment named {name}"
 
-/-- Expand a selection set under a concrete object type into merged fields, following inline and
-named fragments whose type condition is compatible with that concrete type. Fragments that do
-not apply to the concrete runtime type are skipped, as GraphQL field collection skips them.
-`stack` holds the fragments currently being expanded, so a document with a cycle is refused
-instead of recursing without bound. -/
+/-- The diagnostic for a referenced fragment parameter with no binding. -/
+private def unboundParameterMessage (env : ParameterEnvironment) (parameterName : String) :
+    String :=
+  s!"fragment {env.fragmentName} parameter ${parameterName} is unbound at spread {env.spreadName}; supply a value or declare a default"
+
+mutual
+
+/-- Resolve a value written inside a fragment body through the current parameter bindings. A
+parameter reference is replaced by its bound literal or operation variable; an unbound reference
+is refused with the fragment, parameter, and spread it names. A variable that is not a parameter
+of the fragment stays an operation variable. -/
+private partial def resolveValue (env : ParameterEnvironment) (value : Value) :
+    Except String Value :=
+  match value with
+  | .variable name =>
+    match env.bindings.find? (fun binding => binding.1 == name) with
+    | none => .ok value
+    | some (_, .literal literal) => .ok literal
+    | some (_, .variable variableName) => .ok (.variable variableName)
+    | some (_, .unbound) => .error (unboundParameterMessage env name)
+  | .list values => do
+    let resolved ← resolveValues env values
+    .ok (.list resolved)
+  | .object fields => do
+    let resolved ← resolveObjectFields env fields
+    .ok (.object resolved)
+  | _ => .ok value
+
+/-- Resolve every value of a list literal. -/
+private partial def resolveValues (env : ParameterEnvironment) (values : List Value) :
+    Except String (List Value) :=
+  match values with
+  | [] => .ok []
+  | value :: rest => do
+    let resolved ← resolveValue env value
+    let restResolved ← resolveValues env rest
+    .ok (resolved :: restResolved)
+
+/-- Resolve every field value of an object literal. -/
+private partial def resolveObjectFields (env : ParameterEnvironment)
+    (fields : List (String × Value)) : Except String (List (String × Value)) :=
+  match fields with
+  | [] => .ok []
+  | (name, value) :: rest => do
+    let resolved ← resolveValue env value
+    let restResolved ← resolveObjectFields env rest
+    .ok ((name, resolved) :: restResolved)
+
+end
+
+/-- Resolve an argument list written inside a fragment body. -/
+private partial def resolveArguments (env : ParameterEnvironment)
+    (arguments : List Argument) : Except String (List Argument) :=
+  match arguments with
+  | [] => .ok []
+  | argument :: rest => do
+    let value ← resolveValue env argument.value
+    let rest ← resolveArguments env rest
+    .ok ({ argument with value := value } :: rest)
+
+/-- The binding one parameter takes at a spread site: a supplied argument resolved through the
+enclosing fragment's bindings, the parameter's declared default when nothing is supplied, or an
+unbound binding when neither exists. -/
+private def bindParameter (env : ParameterEnvironment) (spread : FragmentSpread)
+    (parameter : VariableDefinition) : Except String (String × ParameterBinding) := do
+  match spread.arguments.find? (fun argument => argument.name == parameter.name) with
+  | some argument => do
+    let value ← resolveValue env argument.value
+    match value with
+    | .variable name => .ok (parameter.name, .variable name)
+    | value => .ok (parameter.name, .literal value)
+  | none =>
+    match parameter.defaultValue with
+    | some value => .ok (parameter.name, .literal value)
+    | none => .ok (parameter.name, .unbound)
+
+/-- The parameter environment a spread's target fragment body expands under. -/
+private partial def bindParametersGo (env : ParameterEnvironment) (spread : FragmentSpread) :
+    List VariableDefinition → List (String × ParameterBinding) →
+    Except String (List (String × ParameterBinding))
+  | [], accumulated => .ok accumulated.reverse
+  | parameter :: rest, accumulated => do
+    let binding ← bindParameter env spread parameter
+    bindParametersGo env spread rest (binding :: accumulated)
+
+/-- Bind every declared parameter of a spread's target fragment in declaration order. -/
+private def bindParameters (env : ParameterEnvironment) (spread : FragmentSpread)
+    (fragment : FragmentDefinition) : Except String ParameterEnvironment := do
+  let bindings ← bindParametersGo env spread fragment.parameters []
+  .ok { fragmentName := fragment.name, spreadName := spread.name, bindings }
+
+/-- Resolve a field occurrence's directives in its parameter environment. A parameter bound to an
+operation variable becomes a variable-controlled condition, a parameter bound to a Boolean
+literal becomes a constant presence (`none` drops the field), and an unbound parameter is
+refused. -/
+private def resolvePresenceCondition (key : String) (env : ParameterEnvironment)
+    (directives : List Directive) : Except String (Option PresenceCondition) :=
+  match directives with
+  | [] => .ok (some .always)
+  | [directive] =>
+    if directive.name == "include" || directive.name == "skip" then
+      match directive.arguments with
+      | [argument] =>
+        if argument.name == "if" then
+          match argument.value with
+          | .variable conditionVariable =>
+            match env.bindings.find? (fun binding => binding.1 == conditionVariable) with
+            | some (_, .variable variableName) =>
+              .ok (some (.conditional directive.name variableName))
+            | some (_, .unbound) =>
+              .error (unboundParameterMessage env conditionVariable)
+            | some (_, .literal literal) =>
+              match literal with
+              | .boolean truth =>
+                let includeField := if directive.name == "include" then truth else !truth
+                .ok (if includeField then some .always else none)
+              | _ =>
+                .error s!"directive @{directive.name} on {key} requires a Boolean condition"
+            | none =>
+              .ok (some (.conditional directive.name conditionVariable))
+          | _ =>
+            .error s!"directive @{directive.name} on {key} must be controlled by a variable"
+        else .error s!"directive @{directive.name} on {key} supports only the argument `if`"
+      | _ =>
+        .error s!"directive @{directive.name} on {key} must carry exactly one `if` argument"
+    else
+      .error s!"directive @{directive.name} on {key} is not supported; only a variable-controlled @include or @skip is supported"
+  | _ =>
+    .error s!"response key {key} carries more than one directive; only one variable-controlled @include or @skip is supported"
+
+/-- Record a direct field entry for `key`, preserving first-seen order and keeping one entry per
+response key. -/
+private def recordFieldEntry (entries : Array SelectionEntry) (key : String) :
+    Array SelectionEntry :=
+  if entries.any (fun entry =>
+    match entry with
+    | .field entryKey => entryKey == key
+    | .spread _ _ => false) then entries
+  else entries.push (.field key)
+
+/-- Expand a selection set under a concrete object type into merged fields and selection
+entries, following inline and named fragments whose type condition is compatible with that
+concrete type. Direct selections contribute field and spread entries; selections inside a named
+fragment body contribute only to the merged fields. A named spread's parameters are bound at its
+site and propagated when the body forwards a parameter to a nested spread. Fragments that do not
+apply to the concrete runtime type are skipped, as GraphQL field collection skips them. `stack`
+holds the fragments currently being expanded, so a document with a cycle is refused instead of
+recursing without bound. -/
 private partial def expandSelections (schema : Schema) (fragments : List FragmentDefinition)
-    (stack : List String) (parentType : String) (accumulated : List MergedField)
-    (selections : List Selection) : Except String (List MergedField) :=
+    (stack : List String) (parentType : String) (env : ParameterEnvironment)
+    (accumulated : List MergedField) (entries : Array SelectionEntry)
+    (selections : List SourcedSelection) :
+    Except String (Array SelectionEntry × List MergedField) :=
   match selections with
-  | [] => .ok accumulated
-  | selection :: rest =>
-    match selection with
+  | [] => .ok (entries, accumulated)
+  | sourced :: rest =>
+    match sourced.selection with
     | .field alias name arguments directives children => do
       let key := alias.getD name
-      let condition ← presenceCondition key directives
-      let accumulated ← mergeOne accumulated
-        { key := key
-          fieldName := name
-          arguments := arguments
-          condition := condition
-          children := children.getD [] }
-      expandSelections schema fragments stack parentType accumulated rest
+      let condition? ← resolvePresenceCondition key env directives
+      match condition? with
+      | none => expandSelections schema fragments stack parentType env accumulated entries rest
+      | some condition => do
+        let resolvedArguments ← resolveArguments env arguments
+        let sourcedChildren := (children.getD []).map fun child =>
+          { selection := child, direct := sourced.direct }
+        let entries := if sourced.direct then recordFieldEntry entries key else entries
+        let accumulated ← mergeOne accumulated
+          { key := key
+            fieldName := name
+            arguments := resolvedArguments
+            condition := condition
+            children := sourcedChildren }
+        expandSelections schema fragments stack parentType env accumulated entries rest
     | .inlineFragment typeCondition directives selectionSet => do
       ensure directives.isEmpty
         "an inline fragment carries a directive; directives on an inline fragment are not supported"
@@ -527,11 +728,13 @@ private partial def expandSelections (schema : Schema) (fragments : List Fragmen
       ensure (isCompositeTypeName schema condition)
         s!"inline fragment type condition {condition} is not a declared composite type"
       if typeSatisfies schema parentType condition then do
-        let accumulated ← expandSelections schema fragments stack parentType accumulated
-          selectionSet
-        expandSelections schema fragments stack parentType accumulated rest
+        let nested := selectionSet.map fun selection =>
+          { selection := selection, direct := sourced.direct }
+        let (entries, accumulated) ←
+          expandSelections schema fragments stack parentType env accumulated entries nested
+        expandSelections schema fragments stack parentType env accumulated entries rest
       else
-        expandSelections schema fragments stack parentType accumulated rest
+        expandSelections schema fragments stack parentType env accumulated entries rest
     | .fragmentSpread spread => do
       ensure spread.directives.isEmpty
         s!"fragment spread {spread.name} carries a directive; directives on a spread are not supported"
@@ -543,11 +746,17 @@ private partial def expandSelections (schema : Schema) (fragments : List Fragmen
       ensure (isCompositeTypeName schema fragment.typeCondition)
         s!"fragment {fragment.name} has a non-composite type condition {fragment.typeCondition}"
       if typeSatisfies schema parentType fragment.typeCondition then do
-        let accumulated ← expandSelections schema fragments (spread.name :: stack) parentType
-          accumulated fragment.selectionSet
-        expandSelections schema fragments stack parentType accumulated rest
+        let fragmentEnv ← bindParameters env spread fragment
+        let entries :=
+          if sourced.direct then entries.push (.spread spread.name spread.arguments)
+          else entries
+        let nested := fragment.selectionSet.map fun selection =>
+          { selection := selection, direct := false }
+        let (entries, accumulated) ← expandSelections schema fragments (spread.name :: stack)
+          parentType fragmentEnv accumulated entries nested
+        expandSelections schema fragments stack parentType env accumulated entries rest
       else
-        expandSelections schema fragments stack parentType accumulated rest
+        expandSelections schema fragments stack parentType env accumulated entries rest
 
 /-- The normalized selection of an abstract parent type: merged fields common to every possible
 concrete type and, per selected concrete type in first-seen order, the merged fields that apply
@@ -591,32 +800,39 @@ parent stay common; any other compatible fragment is expanded under each concret
 matches and contributes that concrete type's variant. -/
 private partial def expandAbstractSelections (schema : Schema)
     (fragments : List FragmentDefinition) (stack : List String) (parentType : String)
-    (accumulated : AbstractSelections) (selections : List Selection) :
-    Except String AbstractSelections :=
+    (env : ParameterEnvironment) (accumulated : AbstractSelections)
+    (selections : List Selection) : Except String AbstractSelections :=
   match selections with
   | [] => .ok accumulated
   | selection :: rest =>
     match selection with
     | .field alias name arguments directives children => do
       let key := alias.getD name
-      let condition ← presenceCondition key directives
-      let common ← mergeOne accumulated.common
-        { key := key
-          fieldName := name
-          arguments := arguments
-          condition := condition
-          children := children.getD [] }
-      expandAbstractSelections schema fragments stack parentType
-        { accumulated with common } rest
+      let condition? ← resolvePresenceCondition key env directives
+      match condition? with
+      | none =>
+        expandAbstractSelections schema fragments stack parentType env accumulated rest
+      | some condition => do
+        let resolvedArguments ← resolveArguments env arguments
+        let sourcedChildren := (children.getD []).map fun child =>
+          { selection := child, direct := false }
+        let common ← mergeOne accumulated.common
+          { key := key
+            fieldName := name
+            arguments := resolvedArguments
+            condition := condition
+            children := sourcedChildren }
+        expandAbstractSelections schema fragments stack parentType env
+          { accumulated with common } rest
     | .inlineFragment typeCondition directives selectionSet => do
       ensure directives.isEmpty
         "an inline fragment carries a directive; directives on an inline fragment are not supported"
       let condition := typeCondition.getD parentType
       ensure (isCompositeTypeName schema condition)
         s!"inline fragment type condition {condition} is not a declared composite type"
-      let accumulated ← applyAbstractFragment schema fragments stack parentType condition
+      let accumulated ← applyAbstractFragment schema fragments stack parentType env condition
         selectionSet accumulated
-      expandAbstractSelections schema fragments stack parentType accumulated rest
+      expandAbstractSelections schema fragments stack parentType env accumulated rest
     | .fragmentSpread spread => do
       ensure spread.directives.isEmpty
         s!"fragment spread {spread.name} carries a directive; directives on a spread are not supported"
@@ -627,38 +843,42 @@ private partial def expandAbstractSelections (schema : Schema)
         s!"fragment {fragment.name} carries a directive; directives on a fragment definition are not supported"
       ensure (isCompositeTypeName schema fragment.typeCondition)
         s!"fragment {fragment.name} has a non-composite type condition {fragment.typeCondition}"
+      let fragmentEnv ← bindParameters env spread fragment
       let accumulated ← applyAbstractFragment schema fragments (spread.name :: stack) parentType
-        fragment.typeCondition fragment.selectionSet accumulated
-      expandAbstractSelections schema fragments stack parentType accumulated rest
+        fragmentEnv fragment.typeCondition fragment.selectionSet accumulated
+      expandAbstractSelections schema fragments stack parentType env accumulated rest
 
 /-- Apply one inline or named fragment under an abstract parent: a condition covering the parent
 stays common, and a narrowing condition contributes its fields to each matching concrete type. -/
 private partial def applyAbstractFragment (schema : Schema)
     (fragments : List FragmentDefinition) (stack : List String) (parentType : String)
-    (condition : String) (selectionSet : List Selection) (accumulated : AbstractSelections) :
-    Except String AbstractSelections :=
+    (env : ParameterEnvironment) (condition : String) (selectionSet : List Selection)
+    (accumulated : AbstractSelections) : Except String AbstractSelections :=
   if conditionCoversParent schema parentType condition then
-    expandAbstractSelections schema fragments stack parentType accumulated selectionSet
+    expandAbstractSelections schema fragments stack parentType env accumulated selectionSet
   else do
     let possible := possibleTypes schema parentType
     let matching := possible.filter fun typeName =>
       typeSatisfies schema typeName condition
     ensure (!matching.isEmpty)
       s!"a fragment on {condition} selects no concrete type of {parentType}"
-    applyAbstractNarrowing schema fragments stack matching selectionSet accumulated
+    applyAbstractNarrowing schema fragments stack env matching selectionSet accumulated
 
 /-- Expand one narrowing fragment's selection set under each concrete type it matches, merging
 the resulting fields into that concrete type's variant. -/
 private partial def applyAbstractNarrowing (schema : Schema)
     (fragments : List FragmentDefinition) (stack : List String)
-    (types : List String) (selectionSet : List Selection)
+    (env : ParameterEnvironment) (types : List String) (selectionSet : List Selection)
     (accumulated : AbstractSelections) : Except String AbstractSelections :=
   match types with
   | [] => .ok accumulated
   | typeName :: rest => do
-    let fields ← expandSelections schema fragments stack typeName [] selectionSet
+    let sourced := selectionSet.map fun selection =>
+      { selection := selection, direct := false }
+    let (_, fields) ←
+      expandSelections schema fragments stack typeName env [] #[] sourced
     let accumulated ← addVariantFields accumulated typeName fields
-    applyAbstractNarrowing schema fragments stack rest selectionSet accumulated
+    applyAbstractNarrowing schema fragments stack env rest selectionSet accumulated
 
 end
 
@@ -697,7 +917,7 @@ mutual
 /-- The shape of a declared field type, with the field's merged child selections for each
 composite type inside the wrappers. -/
 private partial def buildShape (context : Context) (state : BuildState) (typeRef : TypeRef)
-    (children : List Selection) : Except String (BuildState × OutputShape) :=
+    (children : List SourcedSelection) : Except String (BuildState × OutputShape) :=
   match typeRef with
   | .named name => buildNamed context state name children true
   | .list element => do
@@ -714,7 +934,7 @@ private partial def buildShape (context : Context) (state : BuildState) (typeRef
 /-- The shape of a named type, with a nullable wrapper when the reference at this level is
 nullable. -/
 private partial def buildNamed (context : Context) (state : BuildState) (name : String)
-    (children : List Selection) (nullable : Bool) :
+    (children : List SourcedSelection) (nullable : Bool) :
     Except String (BuildState × OutputShape) :=
   match ScalarKind.ofTypeName? name with
   | some kind => do
@@ -767,17 +987,19 @@ private partial def buildFields (context : Context) (state : BuildState) (typeNa
 /-- Build one object shape from merged fields at its assigned preorder id, building its fields
 first so every nested definition precedes the definition that names it. -/
 private partial def buildObjectAt (context : Context) (state : BuildState) (typeName : String)
-    (id : Nat) (merged : List MergedField) : Except String (BuildState × Nat) := do
+    (id : Nat) (entries : Array SelectionEntry) (merged : List MergedField) :
+    Except String (BuildState × Nat) := do
   ensure (!merged.isEmpty) s!"{typeName} is selected with an empty selection set"
   let (state, fields) ← buildFields context { state with nextId := state.nextId + 1 }
     typeName merged #[]
-  .ok ({ state with objects := state.objects.push { id, fields } }, id)
+  .ok ({ state with objects := state.objects.push { id, fields, entries } }, id)
 
 /-- Build one object shape: expand its selections, then build it at the next preorder id. -/
 private partial def buildObject (context : Context) (state : BuildState) (typeName : String)
-    (selections : List Selection) : Except String (BuildState × Nat) := do
-  let merged ← expandSelections context.schema context.fragments [] typeName [] selections
-  buildObjectAt context state typeName state.nextId merged
+    (selections : List SourcedSelection) : Except String (BuildState × Nat) := do
+  let (entries, merged) ←
+    expandSelections context.schema context.fragments [] typeName {} [] #[] selections
+  buildObjectAt context state typeName state.nextId entries merged
 
 /-- Build the concrete variant shapes of one abstract selection, in normalized type order. -/
 private partial def buildVariants (context : Context) (state : BuildState) (variants : List (String × List MergedField))
@@ -793,7 +1015,7 @@ private partial def buildVariants (context : Context) (state : BuildState) (vari
       buildVariants context state rest accumulated
     else do
       let specificId := state.nextId
-      let (state, specificId) ← buildObjectAt context state typeName specificId specific
+      let (state, specificId) ← buildObjectAt context state typeName specificId #[] specific
       let accumulated := accumulated.push { typeName := typeName, specificId := specificId }
       buildVariants context state rest accumulated
 
@@ -801,7 +1023,7 @@ private partial def buildVariants (context : Context) (state : BuildState) (vari
 common selection, build the common object shape and each selected concrete variant shape, then
 append the abstract definition at its preorder id. -/
 private partial def buildAbstract (context : Context) (state : BuildState) (typeName : String)
-    (children : List Selection) : Except String (BuildState × Nat) := do
+    (children : List SourcedSelection) : Except String (BuildState × Nat) := do
   ensure (!children.isEmpty) s!"abstract type {typeName} is selected without a selection set"
   let abstractId := state.nextId
   let typenameField : MergedField :=
@@ -810,10 +1032,11 @@ private partial def buildAbstract (context : Context) (state : BuildState) (type
       arguments := []
       condition := .always
       children := [] }
-  let normalized ← expandAbstractSelections context.schema context.fragments [] typeName
-    { common := [typenameField], variants := [] } children
+  let rawSelections := children.map fun sourced => sourced.selection
+  let normalized ← expandAbstractSelections context.schema context.fragments [] typeName {}
+    { common := [typenameField], variants := [] } rawSelections
   let stateAfterId := { state with nextId := abstractId + 1 }
-  let (state, commonId) ← buildObjectAt context stateAfterId typeName stateAfterId.nextId
+  let (state, commonId) ← buildObjectAt context stateAfterId typeName stateAfterId.nextId #[]
     normalized.common
   let (state, variants) ← buildVariants context state normalized.variants #[]
   let abstract : OutputAbstract := { id := abstractId, commonId, variants }
@@ -966,6 +1189,50 @@ private partial def buildVariables (context : Context) (state : InputState)
     let (state, input) ← buildVariable context state definition
     buildVariables context state rest (input :: accumulated)
 
+/-- Every fragment-spread name in a selection list, including nested fields and inline
+fragments, in source order. -/
+private partial def selectionSpreadNames : List Selection → List String
+  | [] => []
+  | .field _ _ _ _ children :: rest =>
+    (match children with
+     | none => []
+     | some inner => selectionSpreadNames inner) ++
+      selectionSpreadNames rest
+  | .inlineFragment _ _ inner :: rest =>
+    selectionSpreadNames inner ++ selectionSpreadNames rest
+  | .fragmentSpread spread :: rest =>
+    spread.name :: selectionSpreadNames rest
+
+/-- Every fragment name the operation's direct selection entries spread, in source order. -/
+private def emittedSpreadNames (objects : Array OutputObject) : List String :=
+  objects.toList.flatMap fun object =>
+    object.entries.toList.filterMap fun entry =>
+      match entry with
+      | .spread fragmentName _ => some fragmentName
+      | .field _ => none
+
+/-- The transitive closure of fragment names reached from the emitted spreads, in first-seen
+order. -/
+private partial def reachableFragmentNames (fragments : List FragmentDefinition) :
+    List String → List String → List String
+  | [], seen => seen
+  | name :: rest, seen =>
+    if seen.contains name then
+      reachableFragmentNames fragments rest seen
+    else
+      match fragments.find? (fun fragment => fragment.name == name) with
+      | none => reachableFragmentNames fragments rest seen
+      | some fragment =>
+        reachableFragmentNames fragments
+          (selectionSpreadNames fragment.selectionSet ++ rest) (seen ++ [name])
+
+/-- The fragment definitions the emitted document reaches, in document order. Every definition
+returned is the target of a spread in the emitted operation or in another returned definition. -/
+private def reachedFragmentDefinitions (fragments : List FragmentDefinition)
+    (spreadNames : List String) : List FragmentDefinition :=
+  let reached := reachableFragmentNames fragments spreadNames []
+  fragments.filter fun fragment => reached.contains fragment.name
+
 /-- Build the model of the named operation in a parsed document. -/
 def buildOperation (schema : Schema) (document : Document) (name : String)
     (scalarMappings : List ScalarMapping := []) :
@@ -1001,13 +1268,18 @@ def buildOperation (schema : Schema) (document : Document) (name : String)
   let rootName ← match kind with
     | .query => queryRoot schema
     | .mutation => mutationRoot schema
-  let (state, root) ← buildObject context {} rootName operation.selectionSet
+  let rootSelections := operation.selectionSet.map fun selection =>
+    { selection := selection, direct := true }
+  let (state, root) ← buildObject context {} rootName rootSelections
+  let reachedFragments :=
+    reachedFragmentDefinitions fragments (emittedSpreadNames state.objects)
   .ok { name := operationName
         operationType := kind
         root := root
         objects := state.objects
         variables := variables.toArray
         inputObjects := inputState.inputObjects
-        abstracts := state.abstracts }
+        abstracts := state.abstracts
+        fragments := reachedFragments.toArray }
 
 end Codegen
