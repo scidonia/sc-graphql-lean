@@ -13,6 +13,9 @@ specification states for variables:
 
 * variable names are unique within an operation;
 * a variable's declared type is an input type;
+* fragment parameter names are unique within one fragment definition, a
+  parameter's declared type is an input type, and each parameter default is a
+  constant value valid for its declared type;
 * each variable reference is declared by its operation, collecting references
   recursively through field and directive arguments, list values, and
   input-object values, and through the operation's transitively reachable
@@ -28,23 +31,27 @@ specification states for variables:
   input-object field.
 
 The scope is one operation at a time: the operation's own references and the
-references of its transitively reachable fragments. A fragment reused by
-different operations is checked against each operation's own declarations, and
-a cyclic fragment graph is walked without repeating a definition.
+references of its transitively reachable fragments. Inside a fragment body the
+fragment's parameters are in scope and shadow an operation variable of the same
+name; a spread's supplied arguments and its own directives are read in the
+scope where the spread is written. A fragment reused by different operations is
+checked against each operation's own declarations, and a cyclic fragment graph
+is walked without repeating a definition.
 
-Every reported error carries the typed rule, the variable's name without `$`,
-and the source position of the occurrence. A declaration rejection points at
-the `$` of the declaration, a default-value rejection at the default's first
-token, and a usage rejection at the `$` of the reference. A position lookup
-that does not resolve for a path the traversal generated is reported as a
+Every reported error carries the typed rule, the variable's or parameter's
+name without `$`, and the source position of the occurrence. A declaration
+rejection points at the `$` of the declaration, a default-value rejection at
+the default's first token, and a usage rejection at the `$` of the reference. A
+position lookup that does not resolve for a path the traversal generated is reported as a
 distinct `LocationPathFailure` instead, so a rule error never carries a
 fabricated position.
 
-The result is the array of rule errors for the document's operations in
+The result is the array of rule errors for the document's definitions in
 document order. Within one operation the declaration rejections come first in
 declaration order, then the usage rejections in traversal order, then the
-unused-variable rejections in declaration order; later exact duplicates of an
-earlier error are removed.
+unused-variable rejections in declaration order; a fragment definition's
+parameter declaration rejections are emitted where that definition stands.
+Later exact duplicates of an earlier error are removed.
 -/
 
 namespace GraphQL.Validation
@@ -64,6 +71,14 @@ inductive VariableRule where
   | nonConstantDefault
   /-- A variable's default value is not valid for its declared type. -/
   | defaultType
+  /-- A fragment parameter name occurs more than once on one fragment definition. -/
+  | duplicateParameter
+  /-- A fragment parameter's declared type is not an input type. -/
+  | nonInputParameterType
+  /-- A fragment parameter's default value is not constant. -/
+  | nonConstantParameterDefault
+  /-- A fragment parameter's default value is not valid for its declared type. -/
+  | parameterDefaultType
   /-- A variable reference names no variable declared by its operation. -/
   | undefinedVariable
   /-- A declared variable is not used by its operation or a reachable fragment. -/
@@ -72,13 +87,13 @@ inductive VariableRule where
   | disallowedPosition
 deriving Repr, BEq, DecidableEq
 
-/-- One variable-validation rejection: a typed rule, the variable's name
-without the leading `$`, and the exact position of the occurrence in the
-located document. -/
+/-- One variable-validation rejection: a typed rule, the variable's or fragment
+parameter's name without the leading `$`, and the exact position of the
+occurrence in the located document. -/
 structure VariableError where
   /-- The rule that rejected the occurrence. -/
   rule : VariableRule
-  /-- The variable's name, without the leading `$`. -/
+  /-- The variable's or parameter's name, without the leading `$`. -/
   name : String
   /-- The position of the occurrence's first token. -/
   position : SourcePosition
@@ -492,6 +507,9 @@ private structure VariableUse where
   locationHasDefault : Bool
   /-- Whether the reference is the direct value of a `@oneOf` input-object field. -/
   oneOfField : Bool
+  /-- The fragment parameter that shadows an operation declaration at this use,
+  when the use is written in a fragment body that declares that parameter. -/
+  parameter : Option VariableDefinition
 
 /-- The declaration of a variable name, when the operation's declaration list
 holds one. The first declaration of a repeated name supplies its type and
@@ -499,6 +517,51 @@ default for usage checks; the repetition is itself reported. -/
 private def findDeclaration
     (definitions : List VariableDefinition) (name : String) : Option VariableDefinition :=
   definitions.find? fun definition => definition.name == name
+
+/-- The names of a declaration list, in declaration order. -/
+private def parameterNames (parameters : List VariableDefinition) : List String :=
+  parameters.map fun definition => definition.name
+
+/-- A parameter declaration viewed as an input-value declaration, so a spread
+argument's location type and default resolve from the target fragment's
+parameter list. -/
+private def parameterInputs (parameters : List VariableDefinition) : List InputValueDefinition :=
+  parameters.map fun definition =>
+    { name := definition.name
+      typeRef := definition.typeRef
+      defaultValue := definition.defaultValue
+      directives := definition.directives }
+
+/-- Resolve each use of a fragment body through the fragment's parameters: a
+parameter with the same name shadows any operation declaration at that use. -/
+private def scopeParameterUses (parameters : List VariableDefinition)
+    (uses : List VariableUse) : List VariableUse :=
+  uses.map fun use => { use with parameter := findDeclaration parameters use.name }
+
+/-- The fragment definitions of a document, paired with their definition
+index. -/
+private def fragmentDefinitions (document : Document) : List (Nat × FragmentDefinition) :=
+  go 0 document.definitions
+where
+  go : Nat → List Definition → List (Nat × FragmentDefinition)
+    | _, [] => []
+    | index, definition :: rest =>
+      match definition with
+      | .fragment fragment => (index, fragment) :: go (index + 1) rest
+      | .operation _ => go (index + 1) rest
+
+/-- The fragment definition a document declares under `name`, if any. -/
+private def findFragment (fragments : List (Nat × FragmentDefinition)) (name : String) :
+    Option (Nat × FragmentDefinition) :=
+  fragments.find? fun entry => entry.2.name == name
+
+/-- The parameter declarations a named spread targets, viewed as input-value
+declarations. An absent target has none. -/
+private def spreadParameterInputs (fragments : List (Nat × FragmentDefinition))
+    (name : String) : List InputValueDefinition :=
+  match findFragment fragments name with
+  | some (_, fragment) => parameterInputs fragment.parameters
+  | none => []
 
 /-- Collect the variable references of a value, given the expected input type
 of its location, whether the nearest argument or input-object field supplies a
@@ -524,7 +587,8 @@ private def collectValueUses (schema : Schema) :
          path := path
          locationType := locationType
          locationHasDefault := locationHasDefault
-         oneOfField := oneOfField }]
+         oneOfField := oneOfField
+         parameter := none }]
     | .list values =>
       let elementType := listElementType locationType
       (values.mapIdx fun index element =>
@@ -598,12 +662,16 @@ where
 
 /-- Collect the variable references of a selection set, descending into field
 and inline-fragment children in source order. A fragment spread contributes
-its directives; its definition is traversed separately as part of the
-operation's reachable fragment closure. The static parent type resolves field
-arguments and child selections; when it is unknown, the references are still
-collected. The step budget bounds the descent through the finite selection
-tree. -/
-private def collectSelectionUses (schema : Schema) :
+its supplied arguments and its directives, both read in the scope where the
+spread is written: a supplied argument's location type is the target
+fragment's declared parameter when the target and parameter resolve, and an
+unresolved target or parameter leaves the value's locations untyped. Its
+definition is traversed separately as part of the operation's reachable
+fragment closure. The static parent type resolves field arguments and child
+selections; when it is unknown, the references are still collected. The step
+budget bounds the descent through the finite selection tree. -/
+private def collectSelectionUses (schema : Schema)
+    (fragments : List (Nat × FragmentDefinition)) :
     Nat → Option String → List LocationStep → List Selection → List VariableUse
   | 0, _, _, _ => []
   | fuel + 1, parentType, selectionSetPath, selections =>
@@ -633,7 +701,8 @@ private def collectSelectionUses (schema : Schema) :
                 else
                   none
               | none => none
-            collectSelectionUses schema fuel childParent (path ++ [.selectionSet]) inner
+            collectSelectionUses schema fragments fuel childParent
+              (path ++ [.selectionSet]) inner
         argumentUses ++ directiveUses ++ childUses
       | .inlineFragment typeCondition directives inner =>
         let nestedParent :=
@@ -641,9 +710,12 @@ private def collectSelectionUses (schema : Schema) :
           | some name => some name
           | none => parentType
         collectDirectiveUses schema path directives
-          ++ collectSelectionUses schema fuel nestedParent (path ++ [.selectionSet]) inner
+          ++ collectSelectionUses schema fragments fuel nestedParent
+            (path ++ [.selectionSet]) inner
       | .fragmentSpread spread =>
-        collectDirectiveUses schema path spread.directives).flatten
+        collectArgumentUses schema path spread.arguments
+            (spreadParameterInputs fragments spread.name)
+          ++ collectDirectiveUses schema path spread.directives).flatten
 
 /-- The names of the fragments a selection set spreads, directly or inside a
 nested field or inline-fragment selection set, in source order. -/
@@ -656,23 +728,6 @@ private def collectSpreadNames : Nat → List Selection → List String
       | .field _ _ _ _ none => []
       | .inlineFragment _ _ inner => collectSpreadNames fuel inner
       | .fragmentSpread spread => [spread.name]).flatten
-
-/-- The fragment definitions of a document, paired with their definition
-index. -/
-private def fragmentDefinitions (document : Document) : List (Nat × FragmentDefinition) :=
-  go 0 document.definitions
-where
-  go : Nat → List Definition → List (Nat × FragmentDefinition)
-    | _, [] => []
-    | index, definition :: rest =>
-      match definition with
-      | .fragment fragment => (index, fragment) :: go (index + 1) rest
-      | .operation _ => go (index + 1) rest
-
-/-- The fragment definition a document declares under `name`, if any. -/
-private def findFragment (fragments : List (Nat × FragmentDefinition)) (name : String) :
-    Option (Nat × FragmentDefinition) :=
-  fragments.find? fun entry => entry.2.name == name
 
 /-- The number of selection occurrences in a selection set, including nested
 field and inline-fragment selections. -/
@@ -743,7 +798,7 @@ private def operationUses
     (operation : OperationDefinition) : List VariableUse :=
   let directUses :=
     collectDirectiveUses schema definitionPath operation.directives ++
-      collectSelectionUses schema (selectionCount operation.selectionSet + 1)
+      collectSelectionUses schema fragments (selectionCount operation.selectionSet + 1)
         (rootParentType schema operation.operationType)
         (definitionPath ++ [.selectionSet]) operation.selectionSet
   let roots :=
@@ -754,9 +809,10 @@ private def operationUses
       let index := entry.1
       let fragment := entry.2
       collectDirectiveUses schema [.definition index] fragment.directives ++
-        collectSelectionUses schema (selectionCount fragment.selectionSet + 1)
-          (some fragment.typeCondition) [.definition index, .selectionSet]
-          fragment.selectionSet
+        scopeParameterUses fragment.parameters
+          (collectSelectionUses schema fragments (selectionCount fragment.selectionSet + 1)
+            (some fragment.typeCondition) [.definition index, .selectionSet]
+            fragment.selectionSet)
 
 /-! ## Reporting -/
 
@@ -779,17 +835,45 @@ private structure Context where
   /-- The budget for the work list that closes over fragment spreads. -/
   spreadFuel : Nat
 
-/-- The declaration rejections of one operation: a repeated name, a declared
-type that is not an input type, and a non-constant or ill-typed default, in
-declaration order. A declaration rejection is reported at the `$`; a
-default-value rejection is reported at the default's first token.
+/-- The rule names a declaration check reports, so operation variables and
+fragment parameters share the declaration-validation machinery. -/
+private structure DeclarationRules where
+  /-- The rule for a repeated declaration name. -/
+  duplicate : VariableRule
+  /-- The rule for a declared type that is not an input type. -/
+  nonInput : VariableRule
+  /-- The rule for a non-constant default value. -/
+  nonConstantDefault : VariableRule
+  /-- The rule for a default value invalid for the declared type. -/
+  defaultType : VariableRule
+
+/-- The rule names operation variable declarations report. -/
+private def variableDeclarationRules : DeclarationRules :=
+  { duplicate := .duplicateVariable
+    nonInput := .nonInputType
+    nonConstantDefault := .nonConstantDefault
+    defaultType := .defaultType }
+
+/-- The rule names fragment parameter declarations report. -/
+private def parameterDeclarationRules : DeclarationRules :=
+  { duplicate := .duplicateParameter
+    nonInput := .nonInputParameterType
+    nonConstantDefault := .nonConstantParameterDefault
+    defaultType := .parameterDefaultType }
+
+/-- The declaration rejections of one declaration list: a repeated name, a
+declared type that is not an input type, and a non-constant or ill-typed
+default, in declaration order. A declaration rejection is reported at the
+declaration's first token; a default-value rejection is reported at the
+default's first token.
 
 The executable grammar's constant-value form already refuses a variable
 reference in a default, so the non-constant branch is unreachable through
 `parseLocated`; the check keeps the declaration rule independent of that
 parse-time refusal. -/
-private def declarationErrors
-    (context : Context) (definitionPath : List LocationStep)
+private def declarationErrorsUsing
+    (context : Context) (rules : DeclarationRules)
+    (step : Nat → LocationStep) (definitionPath : List LocationStep)
     (definitions : List VariableDefinition) :
     Except LocationPathFailure (List VariableError) :=
   go 0 [] definitions
@@ -803,16 +887,16 @@ where
       let here ←
         if duplicate || nonInput then do
           let position ←
-            positionAt context.located (definitionPath ++ [.variableDefinition index])
+            positionAt context.located (definitionPath ++ [step index])
           pure
             ((if duplicate then
-                [{ rule := .duplicateVariable
+                [{ rule := rules.duplicate
                    name := definition.name
                    position := position }]
               else
                 []) ++
              (if nonInput then
-                [{ rule := .nonInputType
+                [{ rule := rules.nonInput
                    name := definition.name
                    position := position }]
               else
@@ -825,25 +909,71 @@ where
         | some value =>
           let rule? : Option VariableRule :=
             if containsVariable value then
-              some .nonConstantDefault
+              some rules.nonConstantDefault
             else if defaultCompatible context.schema definition.typeRef value then
               none
             else
-              some .defaultType
+              some rules.defaultType
           match rule? with
           | none => pure []
           | some rule => do
             let position ←
               positionAt context.located
-                (definitionPath ++ [.variableDefinition index, .defaultValue])
+                (definitionPath ++ [step index, .defaultValue])
             pure [{ rule := rule, name := definition.name, position := position }]
       let tail ← go (index + 1) (definition.name :: seen) rest
       .ok (here ++ defaultErrors ++ tail)
 
-/-- The usage rejections of one operation: a reference its declarations do not
-define, or one whose declared type is not allowed at the location. A usage is
-reported at the `$` of the reference. A declared type the schema cannot
-resolve carries no position check. -/
+/-- The declaration rejections of one operation's variable definitions. -/
+private def declarationErrors
+    (context : Context) (definitionPath : List LocationStep)
+    (definitions : List VariableDefinition) :
+    Except LocationPathFailure (List VariableError) :=
+  declarationErrorsUsing context variableDeclarationRules
+    (fun index => .variableDefinition index) definitionPath definitions
+
+/-- The declaration rejections of one fragment definition's parameters. -/
+private def parameterDeclarationErrors
+    (context : Context) (definitionPath : List LocationStep)
+    (parameters : List VariableDefinition) :
+    Except LocationPathFailure (List VariableError) :=
+  declarationErrorsUsing context parameterDeclarationRules
+    (fun index => .parameter index) definitionPath parameters
+
+/-- The usage rule one reference reports, when it reports one. A use written in
+a fragment body resolves through that fragment's own parameter when the
+parameter shadows an operation declaration; otherwise it resolves through the
+operation's declarations. A usage is reported at the `$` of the reference. A
+declared type the schema cannot resolve carries no position check. -/
+private def usageRule? (context : Context) (definitions : List VariableDefinition)
+    (use : VariableUse) : Option VariableRule :=
+  match use.parameter with
+  | some parameter =>
+    match use.locationType with
+    | none => none
+    | some locationType =>
+      if typeRefResolvable context.schema parameter.typeRef &&
+          !allowedVariableUsage parameter.typeRef parameter.defaultValue
+            locationType use.locationHasDefault use.oneOfField then
+        some .disallowedPosition
+      else
+        none
+  | none =>
+    match findDeclaration definitions use.name with
+    | none => some .undefinedVariable
+    | some definition =>
+      match use.locationType with
+      | none => none
+      | some locationType =>
+        if typeRefResolvable context.schema definition.typeRef &&
+            !allowedVariableUsage definition.typeRef definition.defaultValue
+              locationType use.locationHasDefault use.oneOfField then
+          some .disallowedPosition
+        else
+          none
+
+/-- The usage rejections of one operation: a reference its scope does not
+define, or one whose declared type is not allowed at the location. -/
 private def usageErrors
     (context : Context) (definitions : List VariableDefinition) (uses : List VariableUse) :
     Except LocationPathFailure (List VariableError) :=
@@ -852,21 +982,8 @@ where
   go : List VariableUse → Except LocationPathFailure (List VariableError)
     | [] => .ok []
     | use :: rest => do
-      let rule? : Option VariableRule :=
-        match findDeclaration definitions use.name with
-        | none => some .undefinedVariable
-        | some definition =>
-          match use.locationType with
-          | none => none
-          | some locationType =>
-            if typeRefResolvable context.schema definition.typeRef &&
-                !allowedVariableUsage definition.typeRef definition.defaultValue
-                  locationType use.locationHasDefault use.oneOfField then
-              some .disallowedPosition
-            else
-              none
       let here ←
-        match rule? with
+        match usageRule? context definitions use with
         | none => pure []
         | some rule => do
           let position ← positionAt context.located use.path
@@ -906,13 +1023,13 @@ private def validateOperation
   let uses :=
     operationUses context.schema context.fragments context.spreadFuel definitionPath operation
   let usages ← usageErrors context operation.variableDefinitions uses
-  let usedNames := uses.map fun use => use.name
+  let usedNames := (uses.filter fun use => use.parameter.isNone).map fun use => use.name
   let unused ← unusedErrors context definitionPath operation.variableDefinitions usedNames
   .ok (declarations ++ usages ++ unused)
 
-/-- Validate each operation definition in document order. A fragment definition
-has no variable scope of its own, so it contributes errors only through the
-operations that reach it. -/
+/-- Validate each definition in document order. A fragment definition's
+parameter declarations are checked where it stands; its body references
+resolve through the operations that reach it. -/
 private def validateDefinitions (context : Context) (definitions : List Definition) :
     Except LocationPathFailure (List VariableError) :=
   go 0 definitions
@@ -923,7 +1040,8 @@ where
       let here ←
         match definition with
         | .operation operation => validateOperation context index operation
-        | .fragment _ => pure []
+        | .fragment fragment =>
+          parameterDeclarationErrors context [.definition index] fragment.parameters
       let there ← go (index + 1) rest
       .ok (here ++ there)
 
@@ -948,11 +1066,14 @@ where
 document against `schema`.
 
 Each operation is checked with its own declarations and the references of its
-transitively reachable fragments. The result is the array of rule errors in
-document order; within an operation the declaration rejections come first,
-then the usage rejections, then the unused declarations. Later exact
-duplicates of an earlier error are removed. A position lookup that fails for a
-path the traversal generated is returned as a `LocationPathFailure` instead. -/
+transitively reachable fragments, with a reached fragment's parameters shadowing
+operation declarations inside its body; each fragment definition's parameter
+declarations are checked where the definition stands. The result is the array
+of rule errors in document order; within an operation the declaration
+rejections come first, then the usage rejections, then the unused declarations.
+Later exact duplicates of an earlier error are removed. A position lookup that
+fails for a path the traversal generated is returned as a `LocationPathFailure`
+instead. -/
 def validateVariables (schema : Schema) (located : LocatedDocument) :
     Except LocationPathFailure (Array VariableError) := do
   let document := located.document
@@ -1009,8 +1130,8 @@ def directivesNamesDeclared (declared : List String) : List Directive → Prop
 mutual
 
 /-- Every variable occurrence in a selection set names a declared variable. A fragment
-spread contributes only its directives; the fragment body is checked where the fragment is
-reachable from the operation. -/
+spread contributes its supplied arguments and its directives; the fragment body is checked
+where the fragment is reachable from the operation. -/
 def selectionSetNamesDeclared (declared : List String) : List Selection → Prop
   | [] => True
   | selection :: rest =>
@@ -1018,7 +1139,8 @@ def selectionSetNamesDeclared (declared : List String) : List Selection → Prop
 
 /-- A selection's variable occurrences name declared variables. A field contributes its
 arguments, its directives, and its nested selection set; an inline fragment contributes its
-directives and its nested selection set; a fragment spread contributes its directives. -/
+directives and its nested selection set; a fragment spread contributes its supplied
+arguments and its directives. -/
 def selectionNamesDeclared (declared : List String) : Selection → Prop
   | .field _ _ arguments directives selectionSet =>
     argumentsNamesDeclared declared arguments ∧
@@ -1030,20 +1152,31 @@ def selectionNamesDeclared (declared : List String) : Selection → Prop
     directivesNamesDeclared declared directives ∧
       selectionSetNamesDeclared declared selectionSet
   | .fragmentSpread spread =>
-    directivesNamesDeclared declared spread.directives
+    argumentsNamesDeclared declared spread.arguments ∧
+      directivesNamesDeclared declared spread.directives
 
 end
 
-/-- Every variable occurrence an operation can reach names one of the operation's declared
-variables.
+/-- A fragment definition's body occurrences name declarations in scope at each use: one of
+the operation's declared variables or one of the fragment's own parameters, which shadow the
+operation's declarations of the same name. -/
+def fragmentBodyNamesDeclared (declared : List String)
+    (parameters : List VariableDefinition) (selectionSet : List Selection) : Prop :=
+  selectionSetNamesDeclared (declared ++ parameterNames parameters) selectionSet
+
+/-- Every variable occurrence an operation can reach names a declaration in scope at its use.
 
 The occurrences are an operation's directive applications, the arguments and directives of
 its selection tree, and the directive applications, arguments, and directive-bearing
 selection trees of the fragments the operation reaches transitively through fragment spreads.
-A fragment's body is reached when a spread of the operation's selection tree, or of another
-reached fragment's selection tree, names it; each fragment definition is used at its own
-declared type condition, and a fragment reused by several operations is checked against each
-operation's declarations. -/
+An operation's occurrences name its declared variables. A reached fragment's definition
+directives are read in the operation's scope, and its body occurrences name one of the
+operation's declared variables or one of that fragment's parameters, which shadow an
+operation declaration of the same name; a spread's supplied arguments and its own directives
+are read in the scope where the spread is written. A fragment's body is reached when a spread
+of the operation's selection tree, or of another reached fragment's selection tree, names it;
+each fragment definition is used at its own declared type condition, and a fragment reused by
+several operations is checked against each operation's declarations. -/
 def operationVariableReferencesDeclared (document : Document) : Prop :=
   ∀ operation : OperationDefinition, (.operation operation) ∈ document.definitions →
     let declared := operation.variableDefinitions.map fun definition => definition.name
@@ -1055,7 +1188,7 @@ def operationVariableReferencesDeclared (document : Document) : Prop :=
       selectionSetNamesDeclared declared operation.selectionSet ∧
       (∀ entry, entry ∈ reachable →
         directivesNamesDeclared declared entry.2.directives ∧
-          selectionSetNamesDeclared declared entry.2.selectionSet)
+          fragmentBodyNamesDeclared declared entry.2.parameters entry.2.selectionSet)
 
 
 /-! ## Soundness of the variable layer -/
@@ -1199,7 +1332,8 @@ private theorem valueNamesDeclared_of_uses (schema : Schema) (declared : List St
       cases value with
       | «variable» name =>
         simp only [collectValueUses] at huses
-        have h := huses ⟨name, path, locationType, locationHasDefault, oneOfField⟩ (by simp)
+        have h := huses ⟨name, path, locationType, locationHasDefault, oneOfField, none⟩
+          (by simp)
         simpa [valueNamesDeclared] using h
       | list values =>
         simp only [collectValueUses] at huses
@@ -1370,6 +1504,18 @@ private theorem argumentUses_name_indep (schema : Schema) (path : List LocationS
         (path ++ [.argument index, .value]) argument.value _ _ _ _ _ _
     · exact ih (index + 1) declaredA declaredB
 
+/-- A spread's collected argument names do not depend on the target fragment's parameter
+declarations. -/
+private theorem spreadArgumentUses_names (schema : Schema)
+    (fragments : List (Nat × FragmentDefinition)) (path : List LocationStep)
+    (arguments : List Argument) (name : String) :
+    (collectArgumentUses schema path arguments (spreadParameterInputs fragments name)).map
+        (fun use => use.name) =
+      (collectArgumentUses schema path arguments []).map (fun use => use.name) := by
+  simp only [collectArgumentUses]
+  exact argumentUses_name_indep schema path 0 arguments
+    (spreadParameterInputs fragments name) []
+
 /-- The field definition a field occurrence resolves to under its static parent type, as the
 selection collector chooses it. -/
 private def fieldDefinitionChoice (schema : Schema) (parentType : Option String)
@@ -1440,7 +1586,8 @@ private theorem selectionSize_le_selectionCount (selections : List Selection) (i
 
 /-- The variable uses one selection contributes, with the structural path the enclosing
 selection set assigns it. -/
-private def collectSelectionUsesOne (schema : Schema) (fuel : Nat) (parentType : Option String)
+private def collectSelectionUsesOne (schema : Schema)
+    (fragments : List (Nat × FragmentDefinition)) (fuel : Nat) (parentType : Option String)
     (path : List LocationStep) (selection : Selection) : List VariableUse :=
   match selection with
   | .field _alias name arguments directives selectionSet =>
@@ -1460,12 +1607,13 @@ private def collectSelectionUsesOne (schema : Schema) (fuel : Nat) (parentType :
         let childParent :=
           match definition? with
           | some definition =>
-            if isCompositeTypeRef schema definition.typeRef = true then
+            if isCompositeTypeRef schema definition.typeRef then
               some (namedTypeOf definition.typeRef)
             else
               none
           | none => none
-        collectSelectionUses schema fuel childParent (path ++ [.selectionSet]) inner
+        collectSelectionUses schema fragments fuel childParent
+          (path ++ [.selectionSet]) inner
     argumentUses ++ directiveUses ++ childUses
   | .inlineFragment typeCondition directives inner =>
     let nestedParent :=
@@ -1473,32 +1621,303 @@ private def collectSelectionUsesOne (schema : Schema) (fuel : Nat) (parentType :
       | some name => some name
       | none => parentType
     collectDirectiveUses schema path directives
-      ++ collectSelectionUses schema fuel nestedParent (path ++ [.selectionSet]) inner
+      ++ collectSelectionUses schema fragments fuel nestedParent
+        (path ++ [.selectionSet]) inner
   | .fragmentSpread spread =>
-    collectDirectiveUses schema path spread.directives
+    collectArgumentUses schema path spread.arguments
+        (spreadParameterInputs fragments spread.name)
+      ++ collectDirectiveUses schema path spread.directives
 
 /-- A selection set's collected uses are the flattening of its selections' per-selection
 uses. -/
-private theorem collectSelectionUses_eq (schema : Schema) (fuel : Nat)
+private theorem collectSelectionUses_eq (schema : Schema)
+    (fragments : List (Nat × FragmentDefinition)) (fuel : Nat)
     (parentType : Option String) (path : List LocationStep) (selections : List Selection) :
-    collectSelectionUses schema (fuel + 1) parentType path selections =
+    collectSelectionUses schema fragments (fuel + 1) parentType path selections =
       (selections.mapIdx fun index selection =>
-        collectSelectionUsesOne schema fuel parentType (path ++ [.selection index])
+        collectSelectionUsesOne schema fragments fuel parentType (path ++ [.selection index])
           selection).flatten := rfl
+
+/-- Every use collected from a value carries no fragment-parameter binding yet. -/
+private theorem collectValueUses_parameter_none (schema : Schema) :
+    ∀ (fuel : Nat) (path : List LocationStep) (value : Value)
+      (locationType : Option TypeRef) (locationHasDefault oneOfField : Bool),
+      ∀ use ∈ collectValueUses schema fuel path value locationType locationHasDefault oneOfField,
+        use.parameter = none := by
+  intro fuel
+  induction fuel using Nat.strongRecOn with
+  | ind n ih =>
+    intro path value locationType locationHasDefault oneOfField use huse
+    cases n with
+    | zero => simp [collectValueUses] at huse
+    | succ m =>
+      cases value with
+      | «variable» name =>
+        simp only [collectValueUses] at huse
+        rcases List.mem_singleton.mp huse with rfl
+        rfl
+      | list values =>
+        simp only [collectValueUses] at huse
+        rw [List.mem_flatten] at huse
+        obtain ⟨inner, hinner, huse'⟩ := huse
+        obtain ⟨i, hi, hinnerEq⟩ := List.mem_mapIdx.mp hinner
+        rw [← hinnerEq] at huse'
+        exact ih m (Nat.lt_succ_self m) (path ++ [.listItem i]) values[i]
+          (listElementType locationType) false false use huse'
+      | object fields =>
+        simp only [collectValueUses] at huse
+        rw [List.mem_flatten] at huse
+        obtain ⟨inner, hinner, huse'⟩ := huse
+        obtain ⟨i, hi, hinnerEq⟩ := List.mem_mapIdx.mp hinner
+        rw [← hinnerEq] at huse'
+        exact ih m (Nat.lt_succ_self m) (path ++ [.objectField i, .value]) fields[i].2
+          _ _ _ use huse'
+      | int text => simp [collectValueUses] at huse
+      | float text => simp [collectValueUses] at huse
+      | string text => simp [collectValueUses] at huse
+      | boolean flag => simp [collectValueUses] at huse
+      | null => simp [collectValueUses] at huse
+      | enum name => simp [collectValueUses] at huse
+
+/-- Every use collected from an argument list carries no fragment-parameter binding yet. -/
+private theorem collectArgumentUses_go_parameter_none (schema : Schema)
+    (basePath : List LocationStep) (declared : List InputValueDefinition) :
+    ∀ (arguments : List Argument) (index : Nat),
+      ∀ use ∈ collectArgumentUses.go schema basePath declared index arguments,
+        use.parameter = none := by
+  intro arguments
+  induction arguments with
+  | nil => intro index use huse; simp [collectArgumentUses.go] at huse
+  | cons argument rest ih =>
+    intro index use huse
+    simp only [collectArgumentUses.go] at huse
+    rw [List.mem_append] at huse
+    rcases huse with h | h
+    · exact collectValueUses_parameter_none schema (valueNodeCount argument.value + 1)
+        (basePath ++ [.argument index, .value]) argument.value _ _ false use h
+    · exact ih (index + 1) use h
+
+/-- Every use collected from an argument list carries no fragment-parameter binding yet. -/
+private theorem collectArgumentUses_parameter_none (schema : Schema)
+    (basePath : List LocationStep) (arguments : List Argument)
+    (declared : List InputValueDefinition) :
+    ∀ use ∈ collectArgumentUses schema basePath arguments declared, use.parameter = none := by
+  intro use huse
+  exact collectArgumentUses_go_parameter_none schema basePath declared arguments 0 use
+    (by simpa [collectArgumentUses] using huse)
+
+/-- Every use collected from a directive list carries no fragment-parameter binding yet. -/
+private theorem collectDirectiveUses_go_parameter_none (schema : Schema)
+    (basePath : List LocationStep) :
+    ∀ (directives : List Directive) (index : Nat),
+      ∀ use ∈ collectDirectiveUses.go schema basePath index directives, use.parameter = none := by
+  intro directives
+  induction directives with
+  | nil => intro index use huse; simp [collectDirectiveUses.go] at huse
+  | cons directive rest ih =>
+    intro index use huse
+    simp only [collectDirectiveUses.go] at huse
+    rw [List.mem_append] at huse
+    rcases huse with h | h
+    · exact collectArgumentUses_parameter_none schema _ directive.arguments _ use h
+    · exact ih (index + 1) use h
+
+/-- Every use collected from a field's supplied arguments carries no fragment-parameter
+binding yet, whichever declared-argument branch the field resolution takes. -/
+private theorem fieldArgumentUses_parameter_none (schema : Schema)
+    (path : List LocationStep) (arguments : List Argument)
+    (definition? : Option FieldDefinition) :
+    ∀ use ∈ fieldArgumentUses schema path arguments definition?, use.parameter = none := by
+  intro use huse
+  cases definition? with
+  | none =>
+    exact collectArgumentUses_parameter_none schema path arguments [] use huse
+  | some definition =>
+    exact collectArgumentUses_parameter_none schema path arguments definition.arguments use huse
+
+set_option maxHeartbeats 2000000 in
+/-- A raw selection-use collection tags every use with `parameter := none`; parameter scoping
+is applied only after the selection tree is collected. -/
+private theorem collectSelectionUses_pair_parameter_none (schema : Schema)
+    (fragments : List (Nat × FragmentDefinition)) :
+    ∀ (fuel : Nat),
+      (∀ (parentType : Option String) (path : List LocationStep) (selections : List Selection),
+        ∀ use ∈ collectSelectionUses schema fragments fuel parentType path selections,
+          use.parameter = none) ∧
+      (∀ (parentType : Option String) (path : List LocationStep) (selection : Selection),
+        ∀ use ∈ collectSelectionUsesOne schema fragments fuel parentType path selection,
+          use.parameter = none) := by
+  intro fuel
+  induction fuel using Nat.strongRecOn with
+  | ind n ih =>
+    cases n with
+    | zero =>
+      refine ⟨?_, ?_⟩
+      · intro parentType path selections use huse
+        simp [collectSelectionUses] at huse
+      · intro parentType path selection use huse
+        cases selection with
+        | field alias name arguments directives selectionSet =>
+          cases selectionSet with
+          | none =>
+            simp only [collectSelectionUsesOne] at huse
+            rw [List.mem_append, List.mem_append] at huse
+            rcases huse with (h | h) | h
+            · exact fieldArgumentUses_parameter_none schema path arguments
+                (fieldDefinitionChoice schema parentType name) use h
+            · exact collectDirectiveUses_go_parameter_none schema path directives 0 use h
+            · simp at h
+          | some inner =>
+            simp only [collectSelectionUsesOne] at huse
+            rw [List.mem_append, List.mem_append] at huse
+            rcases huse with (h | h) | h
+            · exact fieldArgumentUses_parameter_none schema path arguments
+                (fieldDefinitionChoice schema parentType name) use h
+            · exact collectDirectiveUses_go_parameter_none schema path directives 0 use h
+            · simp [collectSelectionUses] at h
+        | inlineFragment typeCondition directives inner =>
+          cases typeCondition with
+          | none =>
+            simp only [collectSelectionUsesOne] at huse
+            rw [List.mem_append] at huse
+            rcases huse with h | h
+            · exact collectDirectiveUses_go_parameter_none schema path directives 0 use h
+            · simp [collectSelectionUses] at h
+          | some condition =>
+            simp only [collectSelectionUsesOne] at huse
+            rw [List.mem_append] at huse
+            rcases huse with h | h
+            · exact collectDirectiveUses_go_parameter_none schema path directives 0 use h
+            · simp [collectSelectionUses] at h
+        | fragmentSpread spread =>
+          simp only [collectSelectionUsesOne] at huse
+          rw [List.mem_append] at huse
+          rcases huse with h | h
+          · exact collectArgumentUses_parameter_none schema path spread.arguments
+              (spreadParameterInputs fragments spread.name) use h
+          · exact collectDirectiveUses_go_parameter_none schema path spread.directives 0 use h
+    | succ m =>
+      obtain ⟨ihSet, ihOne⟩ := ih m (Nat.lt_succ_self m)
+      have hSetSucc : ∀ (parentType : Option String) (path : List LocationStep)
+          (selections : List Selection) (use : VariableUse),
+          use ∈ collectSelectionUses schema fragments (m + 1) parentType path selections →
+            use.parameter = none := by
+        intro parentType path selections use huse
+        rw [collectSelectionUses_eq schema fragments m] at huse
+        rw [List.mem_flatten] at huse
+        obtain ⟨inner, hinner, huse'⟩ := huse
+        obtain ⟨i, hi, hinnerEq⟩ := List.mem_mapIdx.mp hinner
+        rw [← hinnerEq] at huse'
+        exact ihOne parentType (path ++ [.selection i]) selections[i] use huse'
+      refine ⟨hSetSucc, ?_⟩
+      intro parentType path selection use huse
+      cases selection with
+      | field alias name arguments directives selectionSet =>
+        cases selectionSet with
+        | none =>
+          simp only [collectSelectionUsesOne] at huse
+          rw [List.mem_append, List.mem_append] at huse
+          rcases huse with (h | h) | h
+          · exact fieldArgumentUses_parameter_none schema path arguments
+              (fieldDefinitionChoice schema parentType name) use h
+          · exact collectDirectiveUses_go_parameter_none schema path directives 0 use h
+          · simp at h
+        | some inner =>
+          simp only [collectSelectionUsesOne] at huse
+          rw [List.mem_append, List.mem_append] at huse
+          rcases huse with (h | h) | h
+          · exact fieldArgumentUses_parameter_none schema path arguments
+              (fieldDefinitionChoice schema parentType name) use h
+          · exact collectDirectiveUses_go_parameter_none schema path directives 0 use h
+          · exact hSetSucc _ (path ++ [.selectionSet]) inner use h
+      | inlineFragment typeCondition directives inner =>
+        cases typeCondition with
+        | none =>
+          simp only [collectSelectionUsesOne] at huse
+          rw [List.mem_append] at huse
+          rcases huse with h | h
+          · exact collectDirectiveUses_go_parameter_none schema path directives 0 use h
+          · exact hSetSucc _ (path ++ [.selectionSet]) inner use h
+        | some condition =>
+          simp only [collectSelectionUsesOne] at huse
+          rw [List.mem_append] at huse
+          rcases huse with h | h
+          · exact collectDirectiveUses_go_parameter_none schema path directives 0 use h
+          · exact hSetSucc _ (path ++ [.selectionSet]) inner use h
+      | fragmentSpread spread =>
+        simp only [collectSelectionUsesOne] at huse
+        rw [List.mem_append] at huse
+        rcases huse with h | h
+        · exact collectArgumentUses_parameter_none schema path spread.arguments
+            (spreadParameterInputs fragments spread.name) use h
+        · exact collectDirectiveUses_go_parameter_none schema path spread.directives 0 use h
+
+/-- Every use collected from a selection set carries no fragment-parameter binding yet. -/
+private theorem collectSelectionUses_parameter_none (schema : Schema)
+    (fragments : List (Nat × FragmentDefinition)) (fuel : Nat)
+    (parentType : Option String) (path : List LocationStep) (selections : List Selection) :
+    ∀ use ∈ collectSelectionUses schema fragments fuel parentType path selections,
+      use.parameter = none :=
+  (collectSelectionUses_pair_parameter_none schema fragments fuel).1 parentType path selections
+
+/-- Every use collected from one selection carries no fragment-parameter binding yet. -/
+private theorem collectSelectionUsesOne_parameter_none (schema : Schema)
+    (fragments : List (Nat × FragmentDefinition)) (fuel : Nat)
+    (parentType : Option String) (path : List LocationStep) (selection : Selection) :
+    ∀ use ∈ collectSelectionUsesOne schema fragments fuel parentType path selection,
+      use.parameter = none :=
+  (collectSelectionUses_pair_parameter_none schema fragments fuel).2 parentType path selection
+
+/-- Applying a fragment's parameter scope tags an existing parameter binding or leaves a use
+unbound; every use that receives a parameter binding names a parameter of that fragment. -/
+private theorem scopeParameterUses_mem (parameters : List VariableDefinition)
+    (uses : List VariableUse) :
+    ∀ use ∈ scopeParameterUses parameters uses,
+      use.parameter = none ∨
+        ∃ parameter : VariableDefinition,
+          use.parameter = some parameter ∧ parameter ∈ parameters ∧
+            parameter.name = use.name := by
+  intro use huse
+  simp only [scopeParameterUses, List.mem_map] at huse
+  obtain ⟨original, _horig, rfl⟩ := huse
+  cases hfind : findDeclaration parameters original.name with
+  | none =>
+    left
+    simp
+  | some parameter =>
+    right
+    refine ⟨parameter, rfl, List.mem_of_find?_eq_some hfind, ?_⟩
+    have hfind' := hfind
+    simp only [findDeclaration] at hfind'
+    simpa using List.find?_some hfind'
+
+/-- Parameter-scope annotation preserves each use's name. -/
+private theorem scopeParameterUses_names (parameters : List VariableDefinition)
+    (uses : List VariableUse) (declared : List String) :
+    (∀ use ∈ scopeParameterUses parameters uses, use.name ∈ declared) →
+    ∀ use ∈ uses, use.name ∈ declared := by
+  intro h use huse
+  have hmem : ({ use with parameter := findDeclaration parameters use.name } : VariableUse) ∈
+      scopeParameterUses parameters uses := by
+    simp only [scopeParameterUses, List.mem_map]
+    exact ⟨use, huse, rfl⟩
+  have hdecl := h _ hmem
+  simpa using hdecl
 
 /-- A selection set resolves to declared variables when every use the bounded traversal
 collects does; the per-selection statement carries the selection's own size, so a nested
 selection set inherits the room its enclosing selection leaves. -/
-private theorem selectionSetNamesDeclared_aux (schema : Schema) (declared : List String) :
+private theorem selectionSetNamesDeclared_aux (schema : Schema)
+    (fragments : List (Nat × FragmentDefinition)) (declared : List String) :
     ∀ (fuel : Nat),
       (∀ (parentType : Option String) (path : List LocationStep) (selections : List Selection),
         selectionCount selections + 1 ≤ fuel →
-        (∀ use ∈ collectSelectionUses schema fuel parentType path selections,
+        (∀ use ∈ collectSelectionUses schema fragments fuel parentType path selections,
           use.name ∈ declared) →
         selectionSetNamesDeclared declared selections) ∧
       (∀ (parentType : Option String) (path : List LocationStep) (selection : Selection),
         selectionSize selection ≤ fuel →
-        (∀ use ∈ collectSelectionUsesOne schema fuel parentType path selection,
+        (∀ use ∈ collectSelectionUsesOne schema fragments fuel parentType path selection,
           use.name ∈ declared) →
         selectionNamesDeclared declared selection) := by
   intro fuel
@@ -1517,7 +1936,7 @@ private theorem selectionSetNamesDeclared_aux (schema : Schema) (declared : List
       have hSet : ∀ (parentType : Option String) (path : List LocationStep)
           (selections : List Selection),
           selectionCount selections + 1 ≤ m + 1 →
-          (∀ use ∈ collectSelectionUses schema (m + 1) parentType path selections,
+          (∀ use ∈ collectSelectionUses schema fragments (m + 1) parentType path selections,
             use.name ∈ declared) →
           selectionSetNamesDeclared declared selections := by
         intro parentType path selections hfuel huses
@@ -1611,9 +2030,24 @@ private theorem selectionSetNamesDeclared_aux (schema : Schema) (declared : List
       | Selection.fragmentSpread spread =>
         simp only [selectionNamesDeclared.eq_def]
         simp only [collectSelectionUsesOne] at huses
-        apply directivesNamesDeclared_of_uses schema declared path 0 spread.directives
-        intro use huse
-        exact huses use huse
+        constructor
+        · apply argumentsNamesDeclared_of_names schema declared path spread.arguments
+          intro name' hname'
+          have hbody : name' ∈ (collectArgumentUses schema path spread.arguments
+              (spreadParameterInputs fragments spread.name)).map (fun use => use.name) := by
+            rw [spreadArgumentUses_names schema fragments path spread.arguments spread.name]
+            exact hname'
+          obtain ⟨use, huse, hnameEq⟩ := List.mem_map.mp hbody
+          have hdeclared : use.name ∈ declared := huses use (by
+            rw [List.mem_append]
+            exact Or.inl huse)
+          rw [← hnameEq]
+          exact hdeclared
+        · apply directivesNamesDeclared_of_uses schema declared path 0 spread.directives
+          intro use huse
+          apply huses
+          rw [List.mem_append]
+          exact Or.inr huse
 
 /-- The `pure` of `Except` is its success constructor. -/
 private theorem except_pure_ok {ε α : Type} (a : α) : (pure a : Except ε α) = .ok a := rfl
@@ -1632,63 +2066,106 @@ private theorem except_bind_eq_ok {ε α β : Type} (x : Except ε α) (f : α �
     rw [h]
     simp
 
+set_option maxHeartbeats 2000000 in
 /-- The collected uses of one operation are declared exactly when its directives, its
-selection tree, and the directives and selection trees of its reachable fragments are. -/
+selection tree, and the directives and scoped selection trees of its reachable fragments
+are. -/
 private theorem operationNamesDeclared_of_uses (schema : Schema)
     (fragments : List (Nat × FragmentDefinition)) (spreadFuel : Nat) (index : Nat)
     (operation : OperationDefinition) (declared : List String)
     (huses : ∀ use ∈ operationUses schema fragments spreadFuel [.definition index] operation,
-      use.name ∈ declared) :
+      use.parameter.isSome = true ∨ use.name ∈ declared) :
     directivesNamesDeclared declared operation.directives ∧
       selectionSetNamesDeclared declared operation.selectionSet ∧
       (∀ entry, entry ∈ reachableFragments fragments spreadFuel
           (collectSpreadNames (selectionCount operation.selectionSet + 1)
             operation.selectionSet) [] [] →
         directivesNamesDeclared declared entry.2.directives ∧
-          selectionSetNamesDeclared declared entry.2.selectionSet) := by
+          fragmentBodyNamesDeclared declared entry.2.parameters entry.2.selectionSet) := by
   unfold operationUses at huses
   constructor
   · apply directivesNamesDeclared_of_uses schema declared [.definition index] 0
     intro use huse
-    apply huses
-    rw [List.mem_append]
-    exact Or.inl (List.mem_append_left _ huse)
+    have hmem := huses use (by
+      rw [List.mem_append]
+      exact Or.inl (List.mem_append_left _ huse))
+    have hnone := collectDirectiveUses_go_parameter_none schema [.definition index]
+      operation.directives 0 use huse
+    rw [hnone] at hmem
+    simpa using hmem
   constructor
-  · exact (selectionSetNamesDeclared_aux schema declared
+  · refine (selectionSetNamesDeclared_aux schema fragments declared
       (selectionCount operation.selectionSet + 1)).1
       (rootParentType schema operation.operationType) ([.definition index] ++ [.selectionSet])
-      operation.selectionSet (Nat.le_refl _) (by
-        intro use huse
-        apply huses
-        rw [List.mem_append]
-        exact Or.inl (List.mem_append_right _ huse))
+      operation.selectionSet (Nat.le_refl _) ?_
+    intro use huse
+    have hmem := huses use (by
+      rw [List.mem_append]
+      exact Or.inl (List.mem_append_right _ huse))
+    have hnone := collectSelectionUses_parameter_none schema fragments
+      (selectionCount operation.selectionSet + 1)
+      (rootParentType schema operation.operationType)
+      ([.definition index] ++ [.selectionSet]) operation.selectionSet use huse
+    rw [hnone] at hmem
+    simpa using hmem
   · intro entry hentry
     have hentryUses := huses
     constructor
     · apply directivesNamesDeclared_of_uses schema declared [.definition entry.1] 0
       intro use huse
-      apply hentryUses
-      rw [List.mem_append]
-      right
-      rw [List.mem_flatMap]
-      exact ⟨entry, hentry, List.mem_append_left _ huse⟩
-    · exact (selectionSetNamesDeclared_aux schema declared
+      have hmem := hentryUses use (by
+        rw [List.mem_append]
+        right
+        rw [List.mem_flatMap]
+        exact ⟨entry, hentry, List.mem_append_left _ huse⟩)
+      have hnone := collectDirectiveUses_go_parameter_none schema [.definition entry.1]
+        entry.2.directives 0 use huse
+      rw [hnone] at hmem
+      simpa using hmem
+    · simp only [fragmentBodyNamesDeclared]
+      refine (selectionSetNamesDeclared_aux schema fragments
+        (declared ++ parameterNames entry.2.parameters)
         (selectionCount entry.2.selectionSet + 1)).1
         (some entry.2.typeCondition) ([.definition entry.1] ++ [.selectionSet])
-        entry.2.selectionSet (Nat.le_refl _) (by
-          intro use huse
-          apply hentryUses
-          rw [List.mem_append]
-          right
-          rw [List.mem_flatMap]
-          exact ⟨entry, hentry, List.mem_append_right _ huse⟩)
+        entry.2.selectionSet (Nat.le_refl _) ?_
+      intro use huse
+      let annotated : VariableUse :=
+        { use with parameter := findDeclaration entry.2.parameters use.name }
+      have hnameEq : annotated.name = use.name := rfl
+      have hannotScope : annotated ∈ scopeParameterUses entry.2.parameters
+          (collectSelectionUses schema fragments (selectionCount entry.2.selectionSet + 1)
+            (some entry.2.typeCondition) ([.definition entry.1] ++ [.selectionSet])
+            entry.2.selectionSet) := by
+        simp only [scopeParameterUses, List.mem_map]
+        exact ⟨use, huse, rfl⟩
+      have hannotHuses : annotated.parameter.isSome = true ∨ annotated.name ∈ declared := by
+        apply hentryUses
+        rw [List.mem_append]
+        right
+        rw [List.mem_flatMap]
+        exact ⟨entry, hentry, List.mem_append_right _ hannotScope⟩
+      have hscope := scopeParameterUses_mem entry.2.parameters
+        (collectSelectionUses schema fragments (selectionCount entry.2.selectionSet + 1)
+          (some entry.2.typeCondition) ([.definition entry.1] ++ [.selectionSet])
+          entry.2.selectionSet) annotated hannotScope
+      rcases hscope with hnone | ⟨parameter, _hpSome, hpMem, hpName⟩
+      · have hdecl : annotated.name ∈ declared := by
+          rw [hnone] at hannotHuses
+          simpa using hannotHuses
+        rw [← hnameEq]
+        exact List.mem_append_left _ hdecl
+      · have hpNameMem : parameter.name ∈ parameterNames entry.2.parameters :=
+          List.mem_map.mpr ⟨parameter, hpMem, rfl⟩
+        rw [← hnameEq, ← hpName]
+        exact List.mem_append_right _ hpNameMem
 
-/-- A usage error occurs exactly when a collected use names no declaration of its
-operation; a successful run therefore declares every collected use. -/
+/-- A usage error occurs exactly when a collected use is unbound and names no declaration of
+its operation; a successful run therefore binds every use to a parameter or a declaration. -/
 private theorem usageErrors_sound (context : Context) (definitions : List VariableDefinition) :
     ∀ (uses : List VariableUse),
       usageErrors context definitions uses = .ok [] →
-      ∀ use ∈ uses, (findDeclaration definitions use.name).isSome := by
+      ∀ use ∈ uses,
+        use.parameter.isSome = true ∨ (findDeclaration definitions use.name).isSome = true := by
   intro uses
   induction uses with
   | nil => intro _ use hmem; cases hmem
@@ -1697,7 +2174,6 @@ private theorem usageErrors_sound (context : Context) (definitions : List Variab
     simp only [usageErrors, usageErrors.go] at h
     split at h
     · rename_i hrule
-      -- no invalid usage: every use names a declaration
       simp only [except_bind_eq_ok, Except.ok.injEq] at h
       obtain ⟨here, hhere, tail, htail, hnil⟩ := h
       simp only [except_pure_ok, Except.ok.injEq] at hhere
@@ -1706,14 +2182,16 @@ private theorem usageErrors_sound (context : Context) (definitions : List Variab
       rw [hnil] at htail
       intro use' hmem
       rcases List.mem_cons.mp hmem with rfl | hmem
-      · cases hfind : findDeclaration definitions use'.name with
+      · cases hparam : use'.parameter with
+        | some parameter => simp
         | none =>
-          rw [hfind] at hrule
-          simp at hrule
-        | some definition => rfl
+          unfold usageRule? at hrule
+          rw [hparam] at hrule
+          cases hfind : findDeclaration definitions use'.name with
+          | none => rw [hfind] at hrule; simp at hrule
+          | some definition => simp
       · exact ih htail use' hmem
     · rename_i rule hrule
-      -- an invalid usage: the emitted error contradicts the empty result
       simp only [except_bind_eq_ok, Except.ok.injEq] at h
       obtain ⟨position, _hposition, here, hhere, _tail, _htail, hnil⟩ := h
       simp only [except_pure_ok, Except.ok.injEq] at hhere
@@ -1769,8 +2247,7 @@ private theorem validateDefinitions_usages_nil (context : Context) :
         simpa [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using this
     · -- fragment definition
       simp only [except_bind_eq_ok, Except.ok.injEq] at h
-      obtain ⟨here, hhere, there, hthere, hnil⟩ := h
-      simp only [except_pure_ok, Except.ok.injEq] at hhere
+      obtain ⟨here, _hhere, there, hthere, hnil⟩ := h
       simp only [List.append_eq_nil_iff] at hnil
       obtain ⟨_, hthereNil⟩ := hnil
       rw [hthereNil] at hthere
@@ -1835,26 +2312,34 @@ theorem validateVariablesSound (schema : Schema) (located : LocatedDocument)
     0 located.document.definitions herrors index operation hindex
   have hdeclared : ∀ use ∈ operationUses context.schema context.fragments context.spreadFuel
       [.definition (0 + index)] operation,
-      use.name ∈ operation.variableDefinitions.map (fun definition => definition.name) := by
+      use.parameter.isSome = true ∨
+        use.name ∈ operation.variableDefinitions.map (fun definition => definition.name) := by
     intro use huse
     have hsome := usageErrors_sound context
       operation.variableDefinitions _ husages use huse
-    cases hfind : findDeclaration operation.variableDefinitions use.name with
-    | none => rw [hfind] at hsome; simp at hsome
-    | some definition =>
-      apply List.mem_map.mpr
-      refine ⟨definition, ?_, ?_⟩
-      · exact List.mem_of_find?_eq_some hfind
-      · have hfind' := hfind
-        simp only [findDeclaration] at hfind'
-        simpa using List.find?_some hfind' 
+    rcases hsome with hparam | hfindSome
+    · left; exact hparam
+    · right
+      have hfindSome' := hfindSome
+      cases hfind : findDeclaration operation.variableDefinitions use.name with
+      | none =>
+        rw [hfind] at hfindSome'
+        simp at hfindSome'
+      | some definition =>
+        apply List.mem_map.mpr
+        refine ⟨definition, ?_, ?_⟩
+        · exact List.mem_of_find?_eq_some hfind
+        · have hfind' := hfind
+          simp only [findDeclaration] at hfind'
+          simpa using List.find?_some hfind'
   have hdeclared' : ∀ use ∈ operationUses context.schema context.fragments context.spreadFuel
       [.definition index] operation,
-      use.name ∈ operation.variableDefinitions.map (fun definition => definition.name) := by
+      use.parameter.isSome = true ∨
+        use.name ∈ operation.variableDefinitions.map (fun definition => definition.name) := by
     simpa using hdeclared
   exact operationNamesDeclared_of_uses context.schema context.fragments context.spreadFuel
     index operation (operation.variableDefinitions.map fun definition => definition.name)
-    hdeclared' 
+    hdeclared'
 
 /-! ## Acceptance of documents without variables -/
 
@@ -2000,11 +2485,12 @@ private theorem argumentUsesOption_eq_nil (schema : Schema) (path : List Locatio
   | some definition =>
     exact collectArgumentUses_eq_nil schema path arguments definition.arguments h
 
-private theorem collectSelectionUses_eq_nil (schema : Schema) :
+private theorem collectSelectionUses_eq_nil (schema : Schema)
+    (fragments : List (Nat × FragmentDefinition)) :
     ∀ (fuel : Nat) (parentType : Option String) (selectionSetPath : List LocationStep)
       (selections : List Selection),
       selectionSetNamesDeclared [] selections →
-      collectSelectionUses schema fuel parentType selectionSetPath selections = [] := by
+      collectSelectionUses schema fragments fuel parentType selectionSetPath selections = [] := by
   intro fuel
   induction fuel with
   | zero => intro parentType path selections _; rfl
@@ -2039,7 +2525,11 @@ private theorem collectSelectionUses_eq_nil (schema : Schema) :
       | fragmentSpread spread =>
         dsimp only
         unfold selectionNamesDeclared at hselection
-        exact collectDirectiveUses_eq_nil schema _ spread.directives hselection
+        obtain ⟨hargs, hdir⟩ := hselection
+        simp only [collectArgumentUses_eq_nil schema _
+            spread.arguments (spreadParameterInputs fragments spread.name) hargs,
+          collectDirectiveUses_eq_nil schema _ spread.directives hdir]
+        simp
 
 /-- A document with no fragment definitions has no fragment definitions to index. -/
 private theorem fragmentDefinitions_go_eq_nil (definitions : List Definition) (index : Nat)
@@ -2091,7 +2581,7 @@ private theorem operationUses_eq_nil (schema : Schema) (spreadFuel : Nat)
     operationUses schema [] spreadFuel definitionPath operation = [] := by
   simp only [operationUses]
   rw [collectDirectiveUses_eq_nil schema definitionPath operation.directives hdirectives]
-  simp only [collectSelectionUses_eq_nil schema
+  simp only [collectSelectionUses_eq_nil schema []
     (selectionCount operation.selectionSet + 1)
     (rootParentType schema operation.operationType)
     (definitionPath ++ [LocationStep.selectionSet])
@@ -2146,10 +2636,7 @@ private theorem validateDefinitions_go_eq_ok (context : Context)
         ih (start + 1) (fun operation hmem => hop operation (by simp [hmem]))
           (fun fragment hmem => hfrag fragment (by simp [hmem]))]
     | fragment fragment =>
-      simp only [validateDefinitions.go]
-      simp [bindOk,
-        ih (start + 1) (fun operation hmem => hop operation (by simp [hmem]))
-          (fun fragment' hmem => hfrag fragment' (by simp [hmem]))]
+      exact absurd (by simp) (hfrag fragment)
 
 /-- The variable layer accepts a located document with no variable declarations and no
 variable occurrences.

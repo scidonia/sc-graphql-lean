@@ -75,9 +75,9 @@ The document is checked in a fixed priority order, and the first rejection among
 the result:
 
 1. `validateFields` — the field, argument, selection-shape, field-merge, and directive rules;
-2. `validateVariables` — the variable declaration and usage rules;
-3. `validateFragments` — the fragment condition, spread, applicability, cycle, and
-   fragment-driven merge rules.
+2. `validateVariables` — the variable and fragment-parameter declaration and usage rules;
+3. `validateFragments` — the fragment condition, spread argument matching, applicability,
+   cycle, unused-parameter, and fragment-driven merge rules.
 
 Each layer runs unchanged, and a layer is reached only when every earlier layer accepted the
 document. The first layer that reports a non-empty error array rejects the document: its first
