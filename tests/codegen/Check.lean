@@ -433,7 +433,7 @@ private def checkGuardedSameKeyRefusal : IO (Except String Unit) := do
     IO.FS.withTempDir fun directory =>
       checkRefusal directory "the guarded same-key child operation" guardedDerived
         "guarded_pal"
-        "selected both unconditionally and under a variable condition with different child selections"
+        "selected under different presence conditions with different child selections"
 
 /-- Actor: a package consumer invoking the built executable with the 5-argument form.
 Boundary: the codegen CLI over a schema declaring a custom scalar, an operation selecting and

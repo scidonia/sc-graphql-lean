@@ -625,7 +625,7 @@ private def mergeOne : List MergedField → MergedField → Except String (List 
         .ok ({ existing with children := existing.children ++ field.children } :: rest)
       else do
         ensure (existing.children == field.children)
-          s!"response key {field.key} is selected both unconditionally and under a variable condition with different child selections; the conditional children cannot be decoded as required"
+          s!"response key {field.key} is selected under different presence conditions with different child selections; the conditional children cannot be decoded as required"
         .ok ({ existing with condition := condition } :: rest)
     else do
       let rest ← mergeOne rest field
