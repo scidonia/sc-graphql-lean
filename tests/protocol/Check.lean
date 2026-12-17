@@ -1,4 +1,5 @@
 import GraphQL.Protocol.Http
+import GraphQL.Protocol.Operation
 import GraphQL.Language.Parser
 import Lean
 
@@ -881,6 +882,391 @@ private def checkProofFacingPublicInterface : Except String Unit := do
   let _get := publicGetRequest
   pure ()
 
+/-! ## Operation bundle -/
+
+/-- An inline document naming one query operation with one variable and a nested field. -/
+private def operationDocument : GraphQL.Language.Document :=
+  { definitions :=
+      [ .operation
+          { operationType := .query
+            name := some "Hero"
+            variableDefinitions :=
+              [ { name := "id"
+                  typeRef := .nonNull (.named "ID")
+                  defaultValue := none
+                  directives := [] } ]
+            directives := []
+            selectionSet :=
+              [ .field none "hero" [{ name := "id", value := .variable "id" }] []
+                  (some [.field none "name" [] [] none]) ] } ] }
+
+/-- The typed variables record for the operation composition cases. -/
+private structure HeroVariables where
+  /-- The required identifier variable. -/
+  id : String
+  /-- The optional cursor variable, omitted by the encoder when absent. -/
+  cursor : Option String
+
+/-- Encode `HeroVariables` as a variables object carrying the required identifier and an explicit
+`filter` null, omitting `cursor` when it is absent. -/
+private def encodeHeroVariables (vars : HeroVariables) : Except String Json :=
+  .ok (Json.mkObj <|
+    [("id", Json.str vars.id), ("filter", Json.null)]
+      ++ (match vars.cursor with
+          | some cursor => [("cursor", Json.str cursor)]
+          | none => []))
+
+/-- Require the returned GraphQL request to carry the bundle document, the expected operation
+name, the encoded variables, and no extensions. -/
+private def expectOperationRequest {Vars : Type} (label : String)
+    (expectedName : Option String) (op : GraphQL.Protocol.Operation.Operation Vars)
+    (req : GraphQL.Protocol.Http.Request) (encoded : Json) : Except String Unit :=
+  combineAssertions
+    [ if req.document == op.document then .ok ()
+      else .error s!"{label}: the request does not carry the bundle document"
+    , if req.operationName == expectedName then .ok ()
+      else
+        .error s!"{label}: operationName was {repr req.operationName}, \
+          expected {repr expectedName}"
+    , if req.variables == some encoded then .ok ()
+      else
+        .error s!"{label}: variables were {describeJsonOption req.variables}, \
+          expected {encoded.compress}"
+    , if req.extensions == none then .ok ()
+      else
+        .error s!"{label}: extensions were {describeJsonOption req.extensions}, \
+          expected absent" ]
+
+/-- Call `GraphQL.Protocol.Operation.request` and require the request to carry the bundle
+document, operation name, and encoded variables with no extensions. -/
+private def expectOperationRequestResult {Vars : Type} (label : String)
+    (expectedName : Option String) (op : GraphQL.Protocol.Operation.Operation Vars)
+    (encoded : Json) (vars : Vars) : Except String Unit :=
+  match GraphQL.Protocol.Operation.request op vars with
+  | .error error => .error s!"{label}: request refused the bundle ({repr error})"
+  | .ok req => expectOperationRequest label expectedName op req encoded
+
+/-- Require a parsed variables object to carry the explicit `filter` null and omit `cursor`. -/
+private def expectHeroVariables (variables : Json) : Except String Unit :=
+  combineAssertions
+    [ expectMember variables "filter" Json.null
+    , expectAbsentMember variables "cursor" ]
+
+/-- Require the parsed POST body to carry the printed document, the operation name when one is
+supplied, the exact encoded variables, and no extensions member. -/
+private def expectOperationPostBody (label : String) (expectedName : Option String)
+    (document : GraphQL.Language.Document) (encoded : Json) (body : Json)
+    (variablesCheck : Json → Except String Unit := fun _ => .ok ()) :
+    Except String Unit := do
+  expectMember body "query" (Json.str (GraphQL.Language.printDocument document))
+  expectQueryDocument body document
+  match expectedName with
+  | some name => expectMember body "operationName" (Json.str name)
+  | none => expectAbsentMember body "operationName"
+  expectMember body "variables" encoded
+  match body.getObjVal? "variables" with
+  | .error _ => throw s!"{label}: the request body has no variables member"
+  | .ok variables => variablesCheck variables
+  expectAbsentMember body "extensions"
+
+/-- Require `GraphQL.Protocol.Operation.postRequest` to produce the POST request for the bundle:
+POST method, supplied endpoint, JSON content type and Accept preference, the mapped body without a
+body source, and a parsed body carrying the bundle's query, operation name, variables, and no
+extensions. -/
+private def expectOperationPost (label : String) (endpoint : _root_.Http.Url)
+    (expectedName : Option String) (document : GraphQL.Language.Document)
+    (encoded : Json)
+    (result : Except GraphQL.Protocol.Operation.OperationError _root_.Http.Request)
+    (variablesCheck : Json → Except String Unit := fun _ => .ok ()) :
+    Except String Unit := do
+  let sent ←
+    match result with
+    | .error error => throw s!"{label}: postRequest refused the bundle ({repr error})"
+    | .ok sent => pure sent
+  let expectedRequest : GraphQL.Protocol.Http.Request :=
+    { document := document, operationName := expectedName, variables := some encoded }
+  let expected := GraphQL.Protocol.Http.postRequest endpoint expectedRequest
+  let body ← parseBody sent.body
+  combineAssertions
+    [ if sent.method == .post then .ok ()
+      else .error s!"{label}: method was {sent.method.toString}, expected POST"
+    , if sent.url == endpoint then .ok ()
+      else .error s!"{label}: url was {sent.url.render}, expected {endpoint.render}"
+    , if sent.headers == expected.headers then .ok ()
+      else .error s!"{label}: headers differ from the POST mapping's headers"
+    , expectHeader sent.headers "Content-Type" "application/json"
+    , expectHeader sent.headers "Accept" GraphQL.Protocol.Http.acceptPreference
+    , if sent.body == expected.body then .ok ()
+      else .error s!"{label}: body differs from the POST mapping's body"
+    , match sent.bodySource with
+      | none => .ok ()
+      | some _ => .error s!"{label}: the POST request carries a body source"
+    , expectOperationPostBody label expectedName document encoded body variablesCheck ]
+
+/-- Actor: a Lean package consumer with a typed variables record preparing a GraphQL HTTP request.
+Boundary: `GraphQL.Protocol.Operation.request` and `GraphQL.Protocol.Operation.postRequest`.
+Outcome: the named and unnamed bundles produce requests carrying the document, operation name, and
+exact encoded variables (explicit null preserved, optional key omitted) with no extensions, and
+POST requests at distinct endpoints whose parsed bodies bind query, operationName, and variables
+to the bundle and omit absent members. -/
+private def checkOperationRequestComposition : Except String Unit := do
+  let heroVars : HeroVariables := { id := "42", cursor := none }
+  let encodedJson ← encodeHeroVariables heroVars
+  let expectedJson := Json.mkObj [("id", Json.str "42"), ("filter", Json.null)]
+  let namedOp : GraphQL.Protocol.Operation.Operation HeroVariables :=
+    { document := operationDocument
+      operationName := some "Hero"
+      encodeVariables := encodeHeroVariables }
+  let unnamedOp : GraphQL.Protocol.Operation.Operation HeroVariables :=
+    { document := operationDocument
+      operationName := none
+      encodeVariables := encodeHeroVariables }
+  let namedEndpoint : _root_.Http.Url :=
+    { scheme := "https"
+      host := "operations.example.test"
+      port := some 9443
+      path := "/graphql/operations" }
+  combineAssertions
+    [ if encodedJson == expectedJson then .ok ()
+      else
+        .error s!"the variables encoder produced {encodedJson.compress}, \
+          expected {expectedJson.compress}"
+    , expectOperationRequestResult "named bundle request" (some "Hero") namedOp encodedJson
+        heroVars
+    , expectOperationRequestResult "unnamed bundle request" none unnamedOp encodedJson heroVars
+    , expectOperationPost "named bundle postRequest" namedEndpoint (some "Hero")
+        namedOp.document encodedJson
+        (GraphQL.Protocol.Operation.postRequest namedEndpoint namedOp heroVars)
+        expectHeroVariables
+    , expectOperationPost "unnamed bundle postRequest" postEndpoint none unnamedOp.document
+        encodedJson (GraphQL.Protocol.Operation.postRequest postEndpoint unnamedOp heroVars)
+        expectHeroVariables ]
+
+/-- The canonical document text in the layout `GraphQL.Language.printDocument` produces. -/
+private def canonicalOperationText : String :=
+  "query Hero($id: ID!) {\n  hero(id: $id) {\n    name\n  }\n}"
+
+/-- Document text that does not parse: the variable-definition list is missing its closing
+parenthesis and the selection set begins. -/
+private def unparsableOperationText : String := "query Hero($id: ID! {"
+
+/-- The variables encoder the text-construction case supplies for its sample value. -/
+private def textVariablesEncoder (value : String) : Except String Json :=
+  .ok (Json.mkObj [("id", Json.str value)])
+
+/-- Actor: a Lean package consumer authoring a parameterized operation from document text.
+Boundary: `GraphQL.Protocol.Operation.ofText?`.
+Outcome: canonical text yields a bundle equal to the parsed document carrying the supplied
+operation name and encoder, printing back to the exact canonical text, and reparsing to an equal
+document; unparsable text yields `.error (.parse ...)` carrying the parser's own `ParseError` and
+no bundle. -/
+private def checkOperationTextConstruction : Except String Unit := do
+  let sample := "42"
+  let supplied ← textVariablesEncoder sample
+  let expectedDocument ←
+    match GraphQL.Language.parse canonicalOperationText with
+    | .error error => throw s!"the canonical text did not parse ({repr error})"
+    | .ok document => pure document
+  let expectedParseError ←
+    match GraphQL.Language.parse unparsableOperationText with
+    | .error error => pure error
+    | .ok _ => throw "the unparsable sample text parsed successfully"
+  let canonicalResult : Except String Unit :=
+    match GraphQL.Protocol.Operation.ofText? (some "Hero") canonicalOperationText
+        textVariablesEncoder with
+    | .error error =>
+      .error s!"ofText? refused the canonical text ({repr error})"
+    | .ok op => do
+      let printed := GraphQL.Language.printDocument op.document
+      let reparsed := GraphQL.Language.parse printed
+      let encodedByBundle ←
+        match op.encodeVariables sample with
+        | .error message =>
+          throw s!"the bundle encoder refused the sample value: {message}"
+        | .ok value => pure value
+      combineAssertions
+        [ if op.document == expectedDocument then .ok ()
+          else .error "the built document differs from the parsed canonical text"
+        , if op.operationName == some "Hero" then .ok ()
+          else
+            .error s!"operationName was {repr op.operationName}, expected some \"Hero\""
+        , if encodedByBundle == supplied then .ok ()
+          else
+            .error s!"the bundle encoder produced {encodedByBundle.compress}, \
+              expected {supplied.compress}"
+        , if printed == canonicalOperationText then .ok ()
+          else
+            .error s!"printDocument produced {repr printed}, \
+              expected {repr canonicalOperationText}"
+        , match reparsed with
+          | .error error => .error s!"the printed text did not parse ({repr error})"
+          | .ok document =>
+            if document == op.document then .ok ()
+            else .error "the printed text did not reparse to the built document" ]
+  let refusalResult : Except String Unit :=
+    match GraphQL.Protocol.Operation.ofText? none unparsableOperationText
+        textVariablesEncoder with
+    | .ok _ => .error "ofText? produced a bundle for unparsable text"
+    | .error error =>
+      match error with
+      | .parse parseError =>
+        if parseError == expectedParseError then .ok ()
+        else
+          .error s!"the parse error was {repr parseError}, \
+            expected {repr expectedParseError}"
+      | .encode message =>
+        .error s!"the error was an encoder refusal ({message}), expected a parse error"
+  combineAssertions [canonicalResult, refusalResult]
+
+/-- The designated variables value whose encoder refuses it. -/
+private inductive RefusalInput where
+  | refused
+  | accepted
+
+/-- Encode the refusal case's variables: refuse `refused` with a fixed message and accept
+`accepted` with a JSON object. -/
+private def encodeRefusalInput : RefusalInput → Except String Json
+  | .refused => .error "bad value"
+  | .accepted => .ok (Json.mkObj [("id", Json.str "accepted")])
+
+/-- The bundle the encoder-refusal case turns into requests. -/
+private def refusalOperation : GraphQL.Protocol.Operation.Operation RefusalInput :=
+  { document := operationDocument
+    operationName := some "Hero"
+    encodeVariables := encodeRefusalInput }
+
+/-- Require an operation-construction result to be an encoder refusal carrying exactly the given
+message, and not a produced request. -/
+private def expectEncodeRefusal {α : Type} (label : String) (expectedMessage : String)
+    (result : Except GraphQL.Protocol.Operation.OperationError α) : Except String Unit :=
+  match result with
+  | .ok _ => .error s!"{label}: the call produced a result instead of an encoder refusal"
+  | .error error =>
+    match error with
+    | .encode message =>
+      if message == expectedMessage then .ok ()
+      else
+        .error s!"{label}: the refusal message was {repr message}, \
+          expected {repr expectedMessage}"
+    | .parse parseError =>
+      .error s!"{label}: the error was a parse error ({repr parseError}), expected .encode"
+
+/-- Actor: a Lean package consumer supplying variables whose typed encoder refuses them.
+Boundary: `GraphQL.Protocol.Operation.request` and `GraphQL.Protocol.Operation.postRequest`.
+Outcome: both entry points return `.error (.encode ...)` carrying the encoder's exact message and
+produce no request, while the same entry points with an accepted value produce a request and POST
+body carrying the encoder's JSON. -/
+private def checkOperationEncoderRefusal : Except String Unit := do
+  let refusedMessage ←
+    match encodeRefusalInput .refused with
+    | .error message => pure message
+    | .ok _ => throw "the encoder did not refuse the refused variables value"
+  if refusedMessage != "bad value" then
+    throw s!"the encoder refused with {repr refusedMessage}, expected \"bad value\""
+  let acceptedJson ←
+    match encodeRefusalInput .accepted with
+    | .error message => throw s!"the encoder refused the accepted value ({message})"
+    | .ok value => pure value
+  let refusalEndpoint : _root_.Http.Url :=
+    { scheme := "http"
+      host := "refusal.example.test"
+      port := some 8080
+      path := "/graphql/refused" }
+  combineAssertions
+    [ expectEncodeRefusal "refused request" refusedMessage
+        (GraphQL.Protocol.Operation.request refusalOperation .refused)
+    , expectEncodeRefusal "refused postRequest" refusedMessage
+        (GraphQL.Protocol.Operation.postRequest refusalEndpoint refusalOperation .refused)
+    , expectOperationRequestResult "accepted request" (some "Hero") refusalOperation acceptedJson
+        .accepted
+    , expectOperationPost "accepted postRequest" refusalEndpoint (some "Hero")
+        refusalOperation.document acceptedJson
+        (GraphQL.Protocol.Operation.postRequest refusalEndpoint refusalOperation .accepted) ]
+
+/-- One caller variables record for the generic-bundle check. -/
+private structure OperationVarsA where
+  id : String
+
+/-- A second caller variables record with a different field and key. -/
+private structure OperationVarsB where
+  label : String
+
+/-- Encode `OperationVarsA` as a JSON object keyed by `id`. -/
+private def encodeOperationVarsA (vars : OperationVarsA) : Except String Json :=
+  .ok (Json.mkObj [("id", Json.str vars.id)])
+
+/-- Encode `OperationVarsB` as a JSON object keyed by `label`. -/
+private def encodeOperationVarsB (vars : OperationVarsB) : Except String Json :=
+  .ok (Json.mkObj [("label", Json.str vars.label)])
+
+/-- Require a variables encoder to accept its value and produce the given JSON. -/
+private def expectEncoderJson {Vars : Type} (label : String)
+    (encode : Vars → Except String Json) (vars : Vars) (expected : Json) :
+    Except String Unit :=
+  match encode vars with
+  | .error message => .error s!"{label}: the encoder refused its value ({message})"
+  | .ok value =>
+    if value == expected then .ok ()
+    else .error s!"{label}: the encoder produced {value.compress}, expected {expected.compress}"
+
+/-- Actor: a Lean package consumer loading the operation module and instantiating the generic
+bundle with two unrelated variables types. Boundary: the compiler-resolved import closure of
+`GraphQL.Protocol.Operation` and the public `request`/`postRequest` entry points.
+Outcome: the shared detector flags `Http.Session` and `Http.Engine` and accepts `Http.Value` and
+`Http.Wire`; the operation closure contains `Http.Value` and no forbidden module; both variables
+types instantiate the bundle and produce requests encoding their own values. -/
+private unsafe def checkOperationImportClosure : IO (Except String Unit) := do
+  let forbiddenControl : Array Lean.Name := #[`Http.Session, `Http.Engine]
+  let permittedControl : Array Lean.Name := #[`Http.Value, `Http.Wire]
+  if !forbiddenControl.all forbiddenModule then
+    return .error "the detector does not flag every forbidden control name"
+  if !permittedControl.all (fun module => !forbiddenModule module) then
+    return .error "the detector rejects a permitted control name"
+  let closure ← loadClosure `GraphQL.Protocol.Operation
+  let varsA : OperationVarsA := { id := "a-1" }
+  let varsB : OperationVarsB := { label := "b-2" }
+  let encodedA := Json.mkObj [("id", Json.str "a-1")]
+  let encodedB := Json.mkObj [("label", Json.str "b-2")]
+  let opA : GraphQL.Protocol.Operation.Operation OperationVarsA :=
+    { document := operationDocument
+      operationName := some "Hero"
+      encodeVariables := encodeOperationVarsA }
+  let opB : GraphQL.Protocol.Operation.Operation OperationVarsB :=
+    { document := operationDocument
+      operationName := none
+      encodeVariables := encodeOperationVarsB }
+  let operationEndpoint : _root_.Http.Url :=
+    { scheme := "https"
+      host := "generic.example.test"
+      port := none
+      path := "/graphql/generic" }
+  let inlineChecks := combineAssertions
+    [ expectEncoderJson "VarsA encoder" encodeOperationVarsA varsA encodedA
+    , expectEncoderJson "VarsB encoder" encodeOperationVarsB varsB encodedB
+    , expectOperationRequestResult "VarsA request" (some "Hero") opA encodedA varsA
+    , expectOperationRequestResult "VarsB request" none opB encodedB varsB
+    , expectOperationPost "VarsA postRequest" operationEndpoint (some "Hero") opA.document
+        encodedA (GraphQL.Protocol.Operation.postRequest operationEndpoint opA varsA)
+    , expectOperationPost "VarsB postRequest" operationEndpoint none opB.document encodedB
+        (GraphQL.Protocol.Operation.postRequest operationEndpoint opB varsB) ]
+  let initialFailures : Array String :=
+    match inlineChecks with
+    | .ok () => #[]
+    | .error message => #[message]
+  let mut failures := initialFailures
+  if !closure.contains `Http.Value then
+    failures := failures.push
+      "GraphQL.Protocol.Operation's closure does not contain Http.Value"
+  let offending := closure.filter forbiddenModule
+  if !offending.isEmpty then
+    failures := failures.push
+      s!"GraphQL.Protocol.Operation's closure contains forbidden modules: \
+        {String.intercalate ", " (offending.toList.map fun name => name.toString)}"
+  if failures.isEmpty then
+    return .ok ()
+  else
+    return .error (String.intercalate "; " failures.toList)
+
 /-! ## Entry point -/
 
 private def report (label : String) (result : Except String Unit) : IO Bool := do
@@ -908,6 +1294,10 @@ unsafe def main : IO Unit := do
   let requestRoundTripResult := checkRequestRoundTrip
   let responseRoundTripResult := checkResponseRoundTrip
   let proofFacingResult := checkProofFacingPublicInterface
+  let operationRequestCompositionResult := checkOperationRequestComposition
+  let operationTextConstructionResult := checkOperationTextConstruction
+  let operationEncoderRefusalResult := checkOperationEncoderRefusal
+  let operationImportClosureResult ← checkOperationImportClosure
   let postOk ← report "PostRequestEncoding" postResult
   let closureOk ← report "ProtocolImportClosure" closureResult
   let getEncodingOk ← report "GetRequestEncoding" getEncodingResult
@@ -923,10 +1313,19 @@ unsafe def main : IO Unit := do
   let requestRoundTripOk ← report "RequestRoundTrip" requestRoundTripResult
   let responseRoundTripOk ← report "ResponseRoundTrip" responseRoundTripResult
   let proofFacingOk ← report "ProofFacingPublicInterface" proofFacingResult
+  let operationRequestCompositionOk ←
+    report "OperationRequestComposition" operationRequestCompositionResult
+  let operationTextConstructionOk ←
+    report "OperationTextConstruction" operationTextConstructionResult
+  let operationEncoderRefusalOk ←
+    report "OperationEncoderRefusal" operationEncoderRefusalResult
+  let operationImportClosureOk ←
+    report "OperationImportClosure" operationImportClosureResult
   if postOk && closureOk && getEncodingOk && mutationRefusalOk && acceptNegotiationOk
       && status294Ok && graphql4xxOk && legacyJsonOk && non2xxJsonOk
       && non2xxWithoutTypeOk && missingTypeOk && requestRoundTripOk && responseRoundTripOk
-      && proofFacingOk then
+      && proofFacingOk && operationRequestCompositionOk && operationTextConstructionOk
+      && operationEncoderRefusalOk && operationImportClosureOk then
     IO.println "all protocol checks passed"
   else
     IO.println "protocol checks failed"
