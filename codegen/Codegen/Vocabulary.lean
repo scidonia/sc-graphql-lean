@@ -9,8 +9,10 @@ module.
 
 The emitted module is the single home for the schema-level values and helpers: the public
 presence, array, and `Float` helpers; an alias, decoder, and encoder per reachable mapped custom
-scalar; one inductive, open decoder, and closed encoder per reachable enum; and one structure
-with a shared encoder per reachable input object in dependency order. With operations supplied,
+scalar; one declaration, open decoder, and closed encoder per reachable enum, rendered as an
+inductive up to the Lean constructor limit and as a string-wrapper structure with `Values`
+constants above it; and one structure with a shared encoder per reachable input object in
+dependency order. With operations supplied,
 only enums, input objects, and mapped custom scalars reachable from those operations are emitted;
 with no operations, every enum and input object the schema declares and every mapped custom
 scalar declared by the schema is emitted. An unmapped custom scalar reached from an input-object
@@ -259,33 +261,75 @@ private def mappedScalarBlock (mapping : ScalarMapping) : List String :=
   , s!"def {scalarEncoderName mapping.name} : {typeName} → Except String Json := {mapping.encoder}"
   , "" ]
 
-/-- One enum's inductive, open output decoder, and closed input encoder. The decoder maps a
-declared value string to its constructor and any other string to `other`, carrying the raw
-name; the encoder maps each declared constructor to its exact GraphQL name and refuses `other`
-with a diagnostic. -/
-private def enumBlock (enum : EnumType) : List String :=
+/-- The largest number of constructors a normal enum inductive may declare: the declared values
+plus the open-output `other` constructor. Above this count Lean refuses the inductive, so the
+enum is rendered as a string-wrapper structure instead. -/
+private def enumConstructorLimit : Nat := 244
+
+/-- One enum's string-wrapper structure, `Values` constants, decoder, and encoder used when the
+enum's emitted constructor count exceeds the Lean inductive limit. The structure carries the
+raw GraphQL value; the decoder accepts any JSON string as a raw value; the encoder accepts only
+declared raw values and refuses any other with a diagnostic. -/
+private def wrappedEnumBlock (enum : EnumType) : List String :=
   let typeName := enum.leanType
-  let inductiveLines :=
-    [s!"inductive {typeName} where"]
-    ++ enum.values.map (fun value => s!"  | {escapedConstructorName value}")
-    ++ ["  | other (raw : String)", "deriving Repr, BEq", ""]
-  let decoderArm (value : String) : String :=
-    s!"  | {stringLiteral value} => .ok (.{escapedConstructorName value})"
+  let structureLines :=
+    [s!"structure {typeName} where"
+    , "  raw : String"
+    , "deriving Repr, BEq"
+    , ""]
+  let valueConstant (value : String) : String :=
+    "def " ++ escapedConstructorName value ++ " : " ++ typeName ++
+      " := { raw := " ++ stringLiteral value ++ " }"
+  let constantsLines :=
+    [s!"namespace {typeName}.Values"]
+    ++ enum.values.map valueConstant
+    ++ [s!"end {typeName}.Values", ""]
   let decoderLines :=
     [s!"def GqlDecodeEnum_{enum.name} (gqlJson : Json) : Except DecodeError {typeName} := do"
     , "  let gqlText ← asString gqlJson"
-    , "  match gqlText with"]
-    ++ enum.values.map decoderArm
-    ++ ["  | gqlOther => .ok (.other gqlOther)", ""]
+    , "  return { raw := gqlText }"
+    , ""]
   let encoderArm (value : String) : String :=
-    s!"  | .{escapedConstructorName value} => .ok (Json.str {stringLiteral value})"
+    s!"  | {stringLiteral value} => .ok (Json.str {stringLiteral value})"
   let encoderLines :=
     [s!"def GqlEncodeEnum_{enum.name} (gqlValue : {typeName}) : Except String Json :="
-    , "  match gqlValue with"]
+    , "  match gqlValue.raw with"]
     ++ enum.values.map encoderArm
-    ++ ["  | .other gqlRaw => .error s!\"enum type " ++ enum.name
+    ++ ["  | gqlRaw => .error s!\"enum type " ++ enum.name
         ++ " has no declared value {gqlRaw}; only declared values can be encoded\"", ""]
-  inductiveLines ++ decoderLines ++ encoderLines
+  structureLines ++ constantsLines ++ decoderLines ++ encoderLines
+
+/-- One enum's declaration, open output decoder, and closed input encoder. With at most
+`enumConstructorLimit` emitted constructors the declaration is an inductive whose decoder maps
+a declared value string to its constructor and any other string to `other`, carrying the raw
+name; above the limit it is the string-wrapper structure. In both forms the encoder maps each
+declared value to its exact GraphQL name and refuses any undeclared value with a diagnostic. -/
+private def enumBlock (enum : EnumType) : List String :=
+  if enum.values.length + 1 > enumConstructorLimit then
+    wrappedEnumBlock enum
+  else
+    let typeName := enum.leanType
+    let inductiveLines :=
+      [s!"inductive {typeName} where"]
+      ++ enum.values.map (fun value => s!"  | {escapedConstructorName value}")
+      ++ ["  | other (raw : String)", "deriving Repr, BEq", ""]
+    let decoderArm (value : String) : String :=
+      s!"  | {stringLiteral value} => .ok (.{escapedConstructorName value})"
+    let decoderLines :=
+      [s!"def GqlDecodeEnum_{enum.name} (gqlJson : Json) : Except DecodeError {typeName} := do"
+      , "  let gqlText ← asString gqlJson"
+      , "  match gqlText with"]
+      ++ enum.values.map decoderArm
+      ++ ["  | gqlOther => .ok (.other gqlOther)", ""]
+    let encoderArm (value : String) : String :=
+      s!"  | .{escapedConstructorName value} => .ok (Json.str {stringLiteral value})"
+    let encoderLines :=
+      [s!"def GqlEncodeEnum_{enum.name} (gqlValue : {typeName}) : Except String Json :="
+      , "  match gqlValue with"]
+      ++ enum.values.map encoderArm
+      ++ ["  | .other gqlRaw => .error s!\"enum type " ++ enum.name
+          ++ " has no declared value {gqlRaw}; only declared values can be encoded\"", ""]
+    inductiveLines ++ decoderLines ++ encoderLines
 
 /-! ## Collection and deterministic ordering -/
 

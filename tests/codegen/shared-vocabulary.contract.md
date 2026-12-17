@@ -156,3 +156,49 @@ preservation evidence for the existing checks, the base `tests/codegen/Check.lea
 `all codegen checks passed` and `all generated event checks passed`). The intended vocabulary
 regeneration boundary is absent at base, so no pre-fix red is reconstructed; the migrated
 existing checks are re-run green on the final bytes.
+
+### SV5 — Enum above the constructor limit emits a string-wrapper
+
+Boundary action: the CLI writes a schema-wide vocabulary module `EnumVocab` from a scratch
+schema declaring `BigEnum` with 245 values (`V_1` … `V_245`), `EdgeEnum` with 243 values
+(`E_1` … `E_243`), `SmallEnum` with `A B C`, and
+`type Query { probe(big: BigEnum!, edge: EdgeEnum!, small: SmallEnum!): BigEnum! }`, with no
+scalar mapping; then writes `GeneratedEnumProbe.lean` for operation
+`query EnumProbe($big: BigEnum!, $edge: EdgeEnum!, $small: SmallEnum!) { probe(big: $big, edge: $edge, small: $small) }`
+against `EnumVocab`. The vocabulary module is compiled first and the operation module second
+into the temporary directory with the root build on `LEAN_PATH`, and an embedded Lean consumer
+program imports both modules and exercises the generated public enum, variables, encode, and
+decode declarations.
+
+Then: both modules compile with no constructor-limit error; the vocabulary source contains
+`structure GqlEnum_BigEnum where`, `  raw : String`, `deriving Repr, BEq` as the contiguous
+wrapper declaration, one `namespace GqlEnum_BigEnum.Values` block, exact constants
+`def «V_1» : GqlEnum_BigEnum := { raw := "V_1" }` and
+`def «V_245» : GqlEnum_BigEnum := { raw := "V_245" }`, 245 wrapper constants, and one decoder
+and one encoder for `BigEnum`, with no `inductive GqlEnum_BigEnum`; the source positive
+controls find `inductive GqlEnum_EdgeEnum where` and `inductive GqlEnum_SmallEnum where` with no
+wrapper structure or `Values` namespace for either; the consumer's `GqlEncodeVariables_EnumProbe`
+over `gql_big := GqlEnum_BigEnum.Values.«V_1»`, `gql_edge := .«E_1»`, and
+`gql_small := .«A»` emits member values `"V_1"`, `"E_1"`, and `"A"`; `GqlDecode_EnumProbe` over
+`{"data":{"probe":"V_245"}}` binds `gql_probe` to a value equal to
+`GqlEnum_BigEnum.Values.«V_245»`; decoding `{"data":{"probe":"BOGUS"}}` binds a wrapper equal to
+`{ raw := "BOGUS" }` with raw field `"BOGUS"`; `GqlEncodeEnum_BigEnum` round-trips the declared
+`V_1` constant and refuses `{ raw := "BOGUS" }` with the exact message
+`enum type BigEnum has no declared value BOGUS; only declared values can be encoded`; and the
+inductive `EdgeEnum` and `SmallEnum` round-trip their declared constructors, with an undeclared
+`EdgeEnum` value decoding to `other` and being refused by the encoder with the enum diagnostic.
+
+Classification: `new surface`. Base observation at `3337a828d45904dac0425d131cb04ce8d614233c`:
+`codegen/Codegen/Vocabulary.lean` is absent and `find codegen -type f` lists only
+`codegen/Codegen.lean`, `codegen/Codegen/Model.lean`, `codegen/Codegen/Render.lean`, and
+`codegen/Main.lean` plus package files; base `codegen/Codegen/Render.lean:355-377` emits every
+enum unconditionally as `inductive {typeName} where` (`:358`) with `other (raw : String)`
+(`:360`) and has no constructor limit or wrapper branch; searches over `codegen` and
+`fixtures/codegen` for `wrappedEnumBlock`, `renderVocabulary`, `GqlEnum_[A-Za-z0-9_]*\.Values`,
+and `structure GqlEnum_` find no wrapper surface (exit 1, no output); an equivalent-exposure
+search for `wrapper`, `constructor limit`, `244`, and `Values` finds only unrelated
+type/directive wrapper prose and ordinary GraphQL value identifiers with no numeric 244 limit;
+the same-detector control `grep -rnE '^inductive GqlEnum_' fixtures/codegen` finds ten base
+inductive enum declarations, including `fixtures/codegen/GeneratedTournament.lean:26-31`
+(`inductive GqlEnum_EventStatus where` through `| other (raw : String)`). No pre-fix red is
+reconstructed; the generated wrapper and operation modules are pinned green on the final bytes.

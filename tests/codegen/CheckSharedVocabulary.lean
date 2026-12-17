@@ -910,6 +910,270 @@ private def checkTrackedRegeneration : IO (Except String Unit) := do
             | .error message => return .error message
             | .ok () => pure (.ok ())
 
+/-! ## SV5: enum above the constructor limit emits a string-wrapper -/
+
+private def sv5EnumValues (stem : String) (count : Nat) : List String :=
+  (List.range count).map fun index => s!"{stem}_{index + 1}"
+
+private def sv5EnumDeclaration (name : String) (values : List String) : String :=
+  "enum " ++ name ++ " {\n  " ++ String.intercalate "\n  " values ++ "\n}"
+
+private def sv5SchemaText : String :=
+  String.intercalate "\n\n" [
+    sv5EnumDeclaration "BigEnum" (sv5EnumValues "V" 245),
+    sv5EnumDeclaration "EdgeEnum" (sv5EnumValues "E" 243),
+    "enum SmallEnum {\n  A\n  B\n  C\n}",
+    "type Query {\n  probe(big: BigEnum!, edge: EdgeEnum!, small: SmallEnum!): BigEnum!\n}"
+  ]
+
+private def sv5OperationText : String :=
+  "query EnumProbe($big: BigEnum!, $edge: EdgeEnum!, $small: SmallEnum!) {\n  probe(big: $big, edge: $edge, small: $small)\n}"
+
+private def enumWrapperConsumerProgram : String :=
+  String.intercalate "\n" [
+    "import EnumVocab",
+    "import GeneratedEnumProbe",
+    "",
+    "open Lean (Json)",
+    "open GraphQL.Response",
+    "open EnumVocab",
+    "open Generated_EnumProbe",
+    "",
+    "private def expect (condition : Bool) (message : String) : Except String Unit :=",
+    "  if condition then .ok () else .error message",
+    "",
+    "private def parseJson (label text : String) : Except String Json :=",
+    "  match Json.parse text with",
+    "  | .ok json => .ok json",
+    "  | .error message => .error s!\"{label} is not valid JSON: {message}\"",
+    "",
+    "private def objectMember? (json : Json) (name : String) : Option Json :=",
+    "  (json.getObjVal? name).toOption",
+    "",
+    "private def probeVariables : GqlVariables_EnumProbe := {",
+    "  gql_big := GqlEnum_BigEnum.Values.«V_1»",
+    "  gql_edge := .«E_1»",
+    "  gql_small := .«A»",
+    "}",
+    "",
+    "private def encodedProbeVariables : Except String Json := do",
+    "  let encoded ← GqlEncodeVariables_EnumProbe probeVariables",
+    "  parseJson \"the encoded EnumProbe variables\" encoded.compress",
+    "",
+    "private def encodedMember (name : String) : Except String Json := do",
+    "  let json ← encodedProbeVariables",
+    "  match objectMember? json name with",
+    "  | some value => pure value",
+    "  | none => throw s!\"the encoded EnumProbe variables omit {name}\"",
+    "",
+    "private def checkEncodedBig : Except String Unit := do",
+    "  let value ← encodedMember \"big\"",
+    "  expect (value == Json.str \"V_1\")",
+    "    s!\"the encoded big was {value.compress}, expected V_1\"",
+    "",
+    "private def checkEncodedEdge : Except String Unit := do",
+    "  let value ← encodedMember \"edge\"",
+    "  expect (value == Json.str \"E_1\")",
+    "    s!\"the encoded edge was {value.compress}, expected E_1\"",
+    "",
+    "private def checkEncodedSmall : Except String Unit := do",
+    "  let value ← encodedMember \"small\"",
+    "  expect (value == Json.str \"A\")",
+    "    s!\"the encoded small was {value.compress}, expected A\"",
+    "",
+    "private def probeEnumResponse (text : String) : Except String GqlEnum_BigEnum := do",
+    "  let json ← parseJson \"the EnumProbe response envelope\" text",
+    "  match GqlDecode_EnumProbe json with",
+    "  | .error error => throw s!\"decode failed at {repr error.path}: {error.message}\"",
+    "  | .ok response =>",
+    "    match response.data with",
+    "    | .value root => pure root.gql_probe",
+    "    | .absent => throw \"response data is absent, expected a present value\"",
+    "    | .null => throw \"response data is null, expected a present value\"",
+    "",
+    "private def checkDecodeDeclared : Except String Unit := do",
+    "  let decoded ← probeEnumResponse \"{\\\"data\\\":{\\\"probe\\\":\\\"V_245\\\"}}\"",
+    "  let expected : GqlEnum_BigEnum := GqlEnum_BigEnum.Values.«V_245»",
+    "  expect (decoded == expected)",
+    "    s!\"the decoded probe was {repr decoded}, expected {repr expected}\"",
+    "",
+    "private def checkDecodeUnknown : Except String Unit := do",
+    "  let decoded ← probeEnumResponse \"{\\\"data\\\":{\\\"probe\\\":\\\"BOGUS\\\"}}\"",
+    "  let expected : GqlEnum_BigEnum := { raw := \"BOGUS\" }",
+    "  expect (decoded == expected && decoded.raw == \"BOGUS\")",
+    "    s!\"the decoded probe was {repr decoded}, expected raw BOGUS\"",
+    "",
+    "private def checkEncodeDeclared : Except String Unit := do",
+    "  let constant : GqlEnum_BigEnum := GqlEnum_BigEnum.Values.«V_1»",
+    "  match GqlEncodeEnum_BigEnum constant with",
+    "  | .error message => throw s!\"encoding V_1 failed: {message}\"",
+    "  | .ok json => do",
+    "    let _ ← expect (json == Json.str \"V_1\")",
+    "      s!\"the encoded V_1 was {json.compress}, expected V_1\"",
+    "    match GqlDecodeEnum_BigEnum (Json.str \"V_1\") with",
+    "    | .error error => throw s!\"decoding V_1 failed: {error.message}\"",
+    "    | .ok decoded =>",
+    "      expect (decoded == constant)",
+    "        s!\"the decoded V_1 was {repr decoded}, expected the declared V_1 constant\"",
+    "",
+    "private def checkEncodeUnknownRefusal : Except String Unit := do",
+    "  let unknown : GqlEnum_BigEnum := { raw := \"BOGUS\" }",
+    "  let expectedMessage := \"enum type BigEnum has no declared value BOGUS; only declared values can be encoded\"",
+    "  match GqlEncodeEnum_BigEnum unknown with",
+    "  | .error message =>",
+    "    expect (message == expectedMessage)",
+    "      s!\"the refusal message was {repr message}, expected {repr expectedMessage}\"",
+    "  | .ok json =>",
+    "    throw s!\"encoding BOGUS succeeded with {json.compress}, expected refusal\"",
+    "",
+    "private def checkEdgeRoundTrip : Except String Unit := do",
+    "  let value : GqlEnum_EdgeEnum := GqlEnum_EdgeEnum.«E_243»",
+    "  match GqlEncodeEnum_EdgeEnum value with",
+    "  | .error message => throw s!\"encoding E_243 failed: {message}\"",
+    "  | .ok json => do",
+    "    let _ ← expect (json == Json.str \"E_243\")",
+    "      s!\"the encoded E_243 was {json.compress}, expected E_243\"",
+    "    match GqlDecodeEnum_EdgeEnum (Json.str \"E_243\") with",
+    "    | .error error => throw s!\"decoding E_243 failed: {error.message}\"",
+    "    | .ok decoded =>",
+    "      expect (decoded == value)",
+    "        s!\"the decoded E_243 was {repr decoded}, expected E_243\"",
+    "",
+    "private def checkEdgeUnknown : Except String Unit := do",
+    "  match GqlDecodeEnum_EdgeEnum (Json.str \"UNLISTED\") with",
+    "  | .error error => throw s!\"decoding UNLISTED failed: {error.message}\"",
+    "  | .ok decoded => do",
+    "    let _ ← expect (decoded == GqlEnum_EdgeEnum.other \"UNLISTED\")",
+    "      s!\"the decoded UNLISTED was {repr decoded}, expected other\"",
+    "    match GqlEncodeEnum_EdgeEnum decoded with",
+    "    | .ok json => throw s!\"encoding the undeclared EdgeEnum value succeeded with {json.compress}\"",
+    "    | .error message =>",
+    "      let expectedMessage := \"enum type EdgeEnum has no declared value UNLISTED; only declared values can be encoded\"",
+    "      expect (message == expectedMessage)",
+    "        s!\"the EdgeEnum refusal message was {repr message}, expected {repr expectedMessage}\"",
+    "",
+    "private def checkSmallValue (name : String) (value : GqlEnum_SmallEnum) : Except String Unit := do",
+    "  match GqlEncodeEnum_SmallEnum value with",
+    "  | .error message => throw s!\"encoding {name} failed: {message}\"",
+    "  | .ok json => do",
+    "    let _ ← expect (json == Json.str name)",
+    "      s!\"the encoded {name} was {json.compress}, expected {name}\"",
+    "    match GqlDecodeEnum_SmallEnum (Json.str name) with",
+    "    | .error error => throw s!\"decoding {name} failed: {error.message}\"",
+    "    | .ok decoded =>",
+    "      expect (decoded == value)",
+    "        s!\"the decoded {name} was {repr decoded}, expected {repr value}\"",
+    "",
+    "private def checkSmallRoundTrip : Except String Unit := do",
+    "  let _ ← checkSmallValue \"A\" .«A»",
+    "  let _ ← checkSmallValue \"B\" .«B»",
+    "  checkSmallValue \"C\" .«C»",
+    "",
+    "def main : IO Unit := do",
+    "  let checks : List (String × Except String Unit) := [",
+    "    (\"the wrapper V_1 variable encodes to its declared GraphQL name\", checkEncodedBig),",
+    "    (\"the inductive EdgeEnum E_1 variable encodes to its declared GraphQL name\", checkEncodedEdge),",
+    "    (\"the inductive SmallEnum A variable encodes to its declared GraphQL name\", checkEncodedSmall),",
+    "    (\"the wrapper encoder and decoder round-trip the declared V_1 constant\", checkEncodeDeclared),",
+    "    (\"the wrapper decoder maps the declared V_245 response value to its constant\", checkDecodeDeclared),",
+    "    (\"the wrapper decoder keeps an undeclared response value as its raw string\", checkDecodeUnknown),",
+    "    (\"the wrapper encoder refuses an undeclared value with the enum diagnostic\", checkEncodeUnknownRefusal),",
+    "    (\"the inductive EdgeEnum round-trips its declared constructor\", checkEdgeRoundTrip),",
+    "    (\"the inductive EdgeEnum decodes an undeclared value to other\", checkEdgeUnknown),",
+    "    (\"the inductive SmallEnum round-trips its declared constructors\", checkSmallRoundTrip)",
+    "  ]",
+    "  let mut failures := 0",
+    "  for (label, result) in checks do",
+    "    match result with",
+    "    | .ok () => IO.println s!\"ok   {label}\"",
+    "    | .error message =>",
+    "      failures := failures + 1",
+    "      IO.println s!\"FAIL {label}: {message}\"",
+    "  if failures == 0 then",
+    "    IO.println \"all enum-wrapper assertions passed\"",
+    "  else",
+    "    IO.Process.exit 1"
+  ]
+
+private def checkEnumConstructorWrapper : IO (Except String Unit) := do
+  IO.FS.withTempDir fun directory => do
+    let schemaPath := directory / "schema.graphql"
+    let operationPath := directory / "enum_probe.graphql"
+    let vocabularyPath := directory / "EnumVocab.lean"
+    let generatedOperationPath := directory / "GeneratedEnumProbe.lean"
+    IO.FS.writeFile schemaPath sv5SchemaText
+    IO.FS.writeFile operationPath sv5OperationText
+    let vocabularyResult ← runCli #[
+      "vocabulary", schemaPath.toString, vocabularyPath.toString, "EnumVocab"]
+    match expectZero "the enum wrapper vocabulary generation" vocabularyResult with
+    | .error message => return .error message
+    | .ok () => pure ()
+    if !(← vocabularyPath.pathExists) then
+      return .error s!"the enum wrapper vocabulary CLI exited 0 but wrote no {vocabularyPath}"
+    let operationResult ← runCli #[
+      "operation", schemaPath.toString, operationPath.toString, "EnumProbe",
+      generatedOperationPath.toString, "EnumVocab"]
+    match expectZero "the enum wrapper operation generation" operationResult with
+    | .error message => return .error message
+    | .ok () => pure ()
+    if !(← generatedOperationPath.pathExists) then
+      return .error s!"the enum wrapper operation CLI exited 0 but wrote no {generatedOperationPath}"
+    let vocabularySource ← IO.FS.readFile vocabularyPath
+    let sourceChecks : List (Except String Unit) := [
+      expect (vocabularySource.contains
+          "structure GqlEnum_BigEnum where\n  raw : String\nderiving Repr, BEq")
+        "the BigEnum wrapper is not declared as structure GqlEnum_BigEnum where raw : String deriving Repr, BEq",
+      expect (countPrefixLines vocabularySource "namespace GqlEnum_BigEnum.Values" == 1)
+        s!"the vocabulary module declares namespace GqlEnum_BigEnum.Values {countPrefixLines vocabularySource "namespace GqlEnum_BigEnum.Values"} times, expected once",
+      expect (hasLine vocabularySource "def «V_1» : GqlEnum_BigEnum := { raw := \"V_1\" }")
+        "the vocabulary module does not declare the BigEnum V_1 constant",
+      expect (hasLine vocabularySource "def «V_245» : GqlEnum_BigEnum := { raw := \"V_245\" }")
+        "the vocabulary module does not declare the BigEnum V_245 constant",
+      expect (countPrefixLines vocabularySource "def «V_" == 245)
+        s!"the vocabulary module declares {countPrefixLines vocabularySource "def «V_"} BigEnum value constants, expected 245",
+      expect (countPrefixLines vocabularySource "inductive GqlEnum_BigEnum" == 0)
+        "the vocabulary module declares BigEnum as an inductive instead of a wrapper structure",
+      expect (countPrefixLines vocabularySource "def GqlDecodeEnum_BigEnum" == 1)
+        "the vocabulary module does not declare one wrapper decoder for BigEnum",
+      expect (countPrefixLines vocabularySource "def GqlEncodeEnum_BigEnum" == 1)
+        "the vocabulary module does not declare one wrapper encoder for BigEnum",
+      expect (hasLine vocabularySource "inductive GqlEnum_EdgeEnum where")
+        "the vocabulary module does not declare the EdgeEnum inductive at the 244-constructor boundary",
+      expect (!(hasLine vocabularySource "structure GqlEnum_EdgeEnum where"))
+        "the vocabulary module declares EdgeEnum as a wrapper structure below the limit",
+      expect (countPrefixLines vocabularySource "namespace GqlEnum_EdgeEnum.Values" == 0)
+        "the vocabulary module declares a Values namespace for inductive EdgeEnum",
+      expect (hasLine vocabularySource "inductive GqlEnum_SmallEnum where")
+        "the vocabulary module does not declare the SmallEnum inductive",
+      expect (countPrefixLines vocabularySource "structure GqlEnum_SmallEnum where" == 0)
+        "the vocabulary module declares SmallEnum as a wrapper structure",
+      expect (countPrefixLines vocabularySource "namespace GqlEnum_SmallEnum.Values" == 0)
+        "the vocabulary module declares a Values namespace for inductive SmallEnum"
+    ]
+    match collect sourceChecks with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let vocabularyOlean := directory / "EnumVocab.olean"
+    match ← compileSource directory vocabularyPath vocabularyOlean with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let operationOlean := directory / "GeneratedEnumProbe.olean"
+    match ← compileSource directory generatedOperationPath operationOlean with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let consumer := directory / "UseEnumWrapper.lean"
+    IO.FS.writeFile consumer enumWrapperConsumerProgram
+    match ← runLean directory #["--run", consumer.toString] with
+    | .error message => return .error s!"the enum-wrapper consumer failed: {message}"
+    | .ok (code, out, err) =>
+      if code != 0 then
+        return .error s!"the enum-wrapper consumer exited {code}: {out}{err}"
+      let okLines := (out.splitOn "\n").filter fun line => line.startsWith "ok "
+      match expect (okLines.length == 10)
+          s!"the enum-wrapper consumer printed {okLines.length} ok results, expected 10: {out}{err}" with
+      | .error message => return .error message
+      | .ok () => pure (.ok ())
+
 def main : IO Unit := do
   let checks : List (String × IO (Except String Unit)) := [
     ("SV1 shared vocabulary across two operations", checkSharedVocabulary),
@@ -918,7 +1182,9 @@ def main : IO Unit := do
     ("SV3 unmapped input-referenced scalar refusal and mapped control",
       checkUnmappedScalarRefusal),
     ("SV4 tracked fixtures regenerate byte-identically and share the vocabulary",
-      checkTrackedRegeneration)
+      checkTrackedRegeneration),
+    ("SV5 enum above the constructor limit emits a string wrapper",
+      checkEnumConstructorWrapper)
   ]
   let mut failures := 0
   for (scenario, check) in checks do
