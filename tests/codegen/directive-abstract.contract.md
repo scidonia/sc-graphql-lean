@@ -28,9 +28,13 @@ a bare field (`77f23b6` predates custom directive preservation and refuses `@tra
 `49ca82b2b6990ea528a7bac4d849afd50c362730` (the pre-fix tip after the ABSTR3 fix, where
 ABSTR1/ABSTR2/ABSTR3 are green): covering inline/spread wrappers carrying directives around a
 narrowing abstract selection lose the wrapper's directives and emit bare synthetic variant inline
-fragments. Each scenario is drafted against the worktree and run against its nominated revision
-in an isolated `git archive <revision> | tar -x` copy to record the assertion red, then run green
-on the worktree after the abstract-emission fixes.
+fragments. ABSTR5 is `red` at `59ed17ddd73aeadc32b6b9cfc40cdd19437d3401` (where ABSTR1-ABSTR4
+are green): a type receiving decode-only fields from suppressed covering narrowing plus an
+unsuppressed narrowing whose selection yields no entries is marked emitted and Render falls back
+to the merged fields, leaking the suppressed field as a bare unconditional synthetic variant.
+Each scenario is drafted against the worktree and run against its nominated revision in an
+isolated `git archive <revision> | tar -x` copy to record the assertion red, then run green on
+the worktree after the abstract-emission fixes.
 
 ## Focused commands
 
@@ -453,6 +457,118 @@ Expected failure: the parsed-document AST assertions (covering `Node` wrappers w
 directives and nested narrowing entries, spread wrapper, and absence of bare synthetic variant
 inline fragments), while the CLI exit-status and decoder assertions pass.
 
+### ABSTR5 — partial suppression: an unsuppressed narrowing with no emitted entries does not leak suppressed decode-only variant fields (C2)
+
+Actor: a package consumer invoking the built codegen executable and a package consumer of the
+generated `GeneratedAbstractPartialSuppression` and
+`GeneratedAbstractPartialSuppressionIncluded` modules.
+
+Boundary: the codegen CLI over the `Node`/`AdminUser`/`GuestUser` interface schema (no custom
+directive needed) and two scratch operations written to temporary directories:
+
+Sub-case A — literal-excluded companion:
+
+```graphql
+query AbstractPartialSuppression($wrapAdmin: Boolean!) {
+  node(id: "n1") {
+    ... on Node @include(if: $wrapAdmin) {
+      ... on AdminUser {
+        adminLevel
+      }
+    }
+    ... on AdminUser {
+      label @include(if: false)
+    }
+  }
+}
+```
+
+requested name `AbstractPartialSuppression`, output `GeneratedAbstractPartialSuppression.lean`.
+
+Sub-case B — literal-included companion with a distinct suppressed field:
+
+```graphql
+query AbstractPartialSuppressionIncluded($wrapAdmin: Boolean!) {
+  node(id: "n1") {
+    ... on Node @include(if: $wrapAdmin) {
+      ... on AdminUser {
+        suppressedLevel: adminLevel
+      }
+    }
+    ... on AdminUser {
+      adminLevel @include(if: true)
+    }
+  }
+}
+```
+
+requested name `AbstractPartialSuppressionIncluded`, output
+`GeneratedAbstractPartialSuppressionIncluded.lean`.
+
+Then:
+
+- Both CLI invocations exit 0 and write their output files; the modules declare the exact lines
+  `namespace Generated_AbstractPartialSuppression` and
+  `namespace Generated_AbstractPartialSuppressionIncluded` respectively.
+- Sub-case A parsed document: exactly one operation named `some "AbstractPartialSuppression"`
+  with variable definition `wrapAdmin` of non-null type `Boolean`; the `node` selection's direct
+  field selections are exactly `__typename` with no directives and no bare `adminLevel` or
+  `label`; it contains exactly one inline fragment with type condition `some "Node"` and
+  directives exactly `[include(if: $wrapAdmin)]`, whose nested selections have no direct fields
+  and exactly one inline fragment with type condition `some "AdminUser"`, no directives, whose
+  nested direct field selections are exactly `adminLevel` with no directives; there is no
+  synthetic top-level `AdminUser` inline fragment and no fragment spread or fragment definition.
+- Sub-case A decoder assertions: decoding
+  `{"data":{"node":{"__typename":"AdminUser","adminLevel":7}}}` yields a present `node`
+  matching the `AdminUser` variant whose specific object has
+  `gql_adminLevel = .present 7`; decoding `{"data":{"node":{"__typename":"AdminUser"}}}` yields
+  the `AdminUser` variant with `gql_adminLevel = .omitted`.
+- Sub-case B parsed document: exactly one operation named
+  `some "AbstractPartialSuppressionIncluded"` with variable definition `wrapAdmin` of non-null
+  type `Boolean`; the `node` selection's direct field selections are exactly `__typename` with
+  no directives and no bare `adminLevel` or `suppressedLevel`; it contains exactly two inline
+  fragments in source order:
+  1. a `Node` wrapper with directives exactly `[include(if: $wrapAdmin)]`, no direct fields,
+     and exactly one nested `AdminUser` inline fragment, no directives, whose nested direct
+     field selections are exactly one field with alias `some "suppressedLevel"`, field name
+     `adminLevel`, no directives, no selection set;
+  2. a synthetic `AdminUser` inline fragment with no directives whose direct field selections
+     are exactly `adminLevel` with no directives (no `suppressedLevel` field).
+  There is no fragment spread or fragment definition.
+- Sub-case B decoder assertions:
+  - decoding `{"data":{"node":{"__typename":"AdminUser","adminLevel":7,"suppressedLevel":9}}}`
+    yields a present `node` matching the `AdminUser` variant whose specific object has
+    `gql_adminLevel = 7` (ordinary required `Int`) and
+    `gql_suppressedLevel = .present 9`;
+  - decoding `{"data":{"node":{"__typename":"AdminUser","adminLevel":7}}}` yields the
+    `AdminUser` variant with `gql_adminLevel = 7` and `gql_suppressedLevel = .omitted`;
+  - decoding `{"data":{"node":{"__typename":"AdminUser","suppressedLevel":9}}}` fails to
+    decode (the ordinary required `adminLevel` member is missing).
+- Both generated modules compile with `lean -o` and produce their oleans; each assertion program
+  exits 0 printing one `ok` line per assertion and the check exits 0.
+
+Relation binding: sub-case A binds the single `Node` wrapper directive `include(if: $wrapAdmin)`
+to its nested `AdminUser` adminLevel occurrence and binds the absence of any top-level synthetic
+`AdminUser` inline fragment or bare `adminLevel`; sub-case B binds the suppressed wrapper's
+`suppressedLevel: adminLevel` occurrence inside the `Node` wrapper and the unsuppressed
+`adminLevel` occurrence inside the synthetic `AdminUser` variant, and the decoder assertions
+bind the `GqlPresence` state of `suppressedLevel` and the ordinary required `Int` state of
+`adminLevel`.
+
+Reachability: `red` at `59ed17ddd73aeadc32b6b9cfc40cdd19437d3401`.
+
+Base observation: at `59ed17ddd73aeadc32b6b9cfc40cdd19437d3401` the unsuppressed narrowing's
+selection yields no entries (its only field is literal-excluded), yet the variant is marked
+emitted with empty entries and Render falls back to merged fields, so sub-case A emits a bare
+top-level synthetic `... on AdminUser { adminLevel }` variant alongside the `Node @include`
+wrapper; the CLI exits 0 and decoder presence already holds. Sub-case B assertions hold at that
+revision (its unsuppressed selection yields entries). The scenario fails at sub-case A's
+AST assertions.
+
+Expected failure: sub-case A's parsed-document AST assertions (top-level synthetic `AdminUser`
+inline fragment present and `node` inline-fragment count two instead of one), while CLI exit
+status and decoder assertions pass.
+
 ## Approval and pinning
 
 The scenario check is drafted from this record into
@@ -466,5 +582,7 @@ against an isolated
 `git archive 5a84eb6821e44d578eb2f670ea53c5c5c8885c6b | tar -x` copy for the ABSTR3 red (where
 ABSTR1/ABSTR2 are asserted green and ABSTR3 assertion-red), against an isolated
 `git archive 49ca82b2b6990ea528a7bac4d849afd50c362730 | tar -x` copy for the ABSTR4 red (where
-ABSTR1/ABSTR2/ABSTR3 are asserted green and ABSTR4 assertion-red), and against the fixed
-worktree to record the green runs; the approved bytes are staged before the item commit.
+ABSTR1/ABSTR2/ABSTR3 are asserted green and ABSTR4 assertion-red), against an isolated
+`git archive 59ed17ddd73aeadc32b6b9cfc40cdd19437d3401 | tar -x` copy for the ABSTR5 red (where
+ABSTR1-ABSTR4 are asserted green and ABSTR5 assertion-red), and against the fixed worktree to
+record the green runs; the approved bytes are staged before the item commit.

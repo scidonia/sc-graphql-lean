@@ -369,7 +369,8 @@ structure OutputAbstract where
   bareOccurrences : List (String × List Directive) := []
   /-- Concrete type names whose synthetic variant inline fragments are emitted at the abstract
   level, in first-seen order; narrowing reached under a directive-bearing covering construct is
-  decode-only and emitted through its wrapper. -/
+  decode-only and emitted through its wrapper, and a narrowing whose selections all resolve away
+  leaves only decode fields and no emitted marker. -/
   emittedVariants : List String := []
 deriving Repr, BEq
 
@@ -1197,7 +1198,8 @@ private partial def abstractEntrySelections (schema : Schema) (parentType : Stri
 /-- Expand one narrowing fragment's selection set under each concrete type it matches, merging
 the resulting fields into that concrete type's variant decode shape. Outside a directive-bearing
 covering wrapper, the variant's entries, inline-fragment directives, and emitted-variant marker
-are recorded; under such a wrapper the fields are decode-only and emitted through the wrapper. -/
+are recorded only when the expansion produced entries; under such a wrapper, or when every
+selection resolved away, the fields are decode-only. -/
 private partial def applyAbstractNarrowing (schema : Schema)
     (fragments : List FragmentDefinition) (stack : List String)
     (env : ParameterEnvironment) (enclosing : PresenceCondition) (types : List String)
@@ -1213,7 +1215,7 @@ private partial def applyAbstractNarrowing (schema : Schema)
       expandSelections schema fragments stack typeName env enclosing [] #[] sourced
     let accumulated ← addVariantFields accumulated typeName fields
     let accumulated :=
-      if suppressed then accumulated
+      if suppressed || entries.isEmpty then accumulated
       else
         let accumulated := addVariantEntries accumulated typeName entries
         let accumulated := addVariantDirectives accumulated typeName attachedDirectives

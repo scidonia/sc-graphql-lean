@@ -177,6 +177,38 @@ private def abstractCoveringNestingOperationText : String :=
     "}"
   ]
 
+private def abstractPartialSuppressionOperationText : String :=
+  String.intercalate "\n" [
+    "query AbstractPartialSuppression($wrapAdmin: Boolean!) {",
+    "  node(id: \"n1\") {",
+    "    ... on Node @include(if: $wrapAdmin) {",
+    "      ... on AdminUser {",
+    "        adminLevel",
+    "      }",
+    "    }",
+    "    ... on AdminUser {",
+    "      label @include(if: false)",
+    "    }",
+    "  }",
+    "}"
+  ]
+
+private def abstractPartialSuppressionIncludedOperationText : String :=
+  String.intercalate "\n" [
+    "query AbstractPartialSuppressionIncluded($wrapAdmin: Boolean!) {",
+    "  node(id: \"n1\") {",
+    "    ... on Node @include(if: $wrapAdmin) {",
+    "      ... on AdminUser {",
+    "        suppressedLevel: adminLevel",
+    "      }",
+    "    }",
+    "    ... on AdminUser {",
+    "      adminLevel @include(if: true)",
+    "    }",
+    "  }",
+    "}"
+  ]
+
 /-- Fail unless `condition` holds, reporting `message`. -/
 private def expect (condition : Bool) (message : String) : Except String Unit :=
   if condition then .ok () else .error message
@@ -342,6 +374,49 @@ private def inlineFragmentAt (selections : List Selection) (index : Nat) :
   | none =>
     throw s!"expected an inline fragment at index {index}, found {(inlineFragmentTriples selections).length} inline fragments"
 
+/-- Assert the wrapper at `index` is a `Node` inline fragment with `expectedDirectives` and no
+direct fields or spreads, holding exactly one nested `AdminUser` inline fragment with no
+directives whose sole field has the given alias and field name with no directives and no
+selection set. -/
+private def expectAliasedNodeWrapper (selections : List Selection) (index : Nat)
+    (expectedDirectives : List Directive) (expectedAlias expectedName : String) :
+    Except String Unit := do
+  let (typeCondition, directives, nested) ← inlineFragmentAt selections index
+  let _ ← expect (typeCondition == some "Node")
+    s!"the node inline fragment at index {index} had type condition {repr typeCondition}, expected some Node"
+  let _ ← expect (directives == expectedDirectives)
+    s!"the node inline fragment at index {index} carried directives {repr directives}, expected {repr expectedDirectives}"
+  let directFields := directFieldPairs nested
+  let _ ← expect directFields.isEmpty
+    s!"the Node wrapper at index {index} had direct fields {repr directFields}, expected none"
+  let nestedSpreads := spreadSelections nested
+  let _ ← expect nestedSpreads.isEmpty
+    s!"the Node wrapper at index {index} contained {nestedSpreads.length} fragment spreads, expected none"
+  let innerInlineFragments := inlineFragmentTriples nested
+  let _ ← expect (innerInlineFragments.length == 1)
+    s!"the Node wrapper at index {index} contained {innerInlineFragments.length} inline fragments, expected exactly one"
+  let (innerTypeCondition, innerDirectives, innerNested) ← inlineFragmentAt nested 0
+  let _ ← expect (innerTypeCondition == some "AdminUser")
+    s!"the nested inline fragment in Node wrapper {index} had type condition {repr innerTypeCondition}, expected some AdminUser"
+  let _ ← expect innerDirectives.isEmpty
+    s!"the nested AdminUser inline fragment in Node wrapper {index} carried directives {repr innerDirectives}, expected none"
+  match innerNested with
+  | [selection] =>
+    match selection with
+    | .field alias name _ directives children => do
+      let _ ← expect (alias == some expectedAlias)
+        s!"the nested AdminUser field alias in Node wrapper {index} was {repr alias}, expected some {expectedAlias}"
+      let _ ← expect (name == expectedName)
+        s!"the nested AdminUser field name in Node wrapper {index} was {repr name}, expected {expectedName}"
+      let _ ← expect directives.isEmpty
+        s!"the nested AdminUser field in Node wrapper {index} carried directives {repr directives}, expected none"
+      expect children.isNone
+        s!"the nested AdminUser field in Node wrapper {index} carried a selection set, expected none"
+    | other =>
+      throw s!"the nested AdminUser selection in Node wrapper {index} contained {repr other}, expected one field"
+  | other =>
+    throw s!"the nested AdminUser selection in Node wrapper {index} contained {other.length} selections, expected exactly one field"
+
 /-- The unique directive with the given name carrying exactly one `if` argument bound to the
 named variable. -/
 private def directiveWithVariable (name variableName : String) : Directive :=
@@ -356,6 +431,12 @@ private partial def selectionHasInlineOrSpread : Selection → Bool
   | .field _ _ _ _ children => (children.getD []).any selectionHasInlineOrSpread
   | .fragmentSpread _ => true
   | .inlineFragment .. => true
+
+/-- Whether a selection tree contains any fragment spread. -/
+private partial def selectionHasSpread : Selection → Bool
+  | .field _ _ _ _ children => (children.getD []).any selectionHasSpread
+  | .fragmentSpread _ => true
+  | .inlineFragment _ _ nested => nested.any selectionHasSpread
 
 /-- The `LEAN_PATH` for a spawned `lean` child: the temporary directory, the repository root
 build, and the inherited `LEAN_PATH` entries. -/
@@ -756,6 +837,107 @@ private def coveringNestingAssertionProgram : String :=
     "]"
   ])
 
+private def partialSuppressionAssertionProgram : String :=
+  String.intercalate "\n"
+    (assertionPreludeFor "GeneratedAbstractPartialSuppression" "Generated_AbstractPartialSuppression" ++ [
+    "",
+    "private def decodedRoot (text : String) := do",
+    "  let json ← parseJson text",
+    "  match GqlDecode_AbstractPartialSuppression json with",
+    "  | .error error => throw s!\"the generated decoder rejected the response: {repr error}\"",
+    "  | .ok response =>",
+    "    match response.data with",
+    "    | .value root => pure root",
+    "    | .absent => throw \"response data is absent, expected a present value\"",
+    "    | .null => throw \"response data is null, expected a present value\"",
+    "",
+    "private def decodedNode (text : String) := do",
+    "  let root ← decodedRoot text",
+    "  expectSome root.gql_node \"node decoded to null, expected an object\"",
+    "",
+    "private def adminFullNode := decodedNode \"{\\\"data\\\":{\\\"node\\\":{\\\"__typename\\\":\\\"AdminUser\\\",\\\"adminLevel\\\":7}}}\"",
+    "private def adminEmptyNode := decodedNode \"{\\\"data\\\":{\\\"node\\\":{\\\"__typename\\\":\\\"AdminUser\\\"}}}\"",
+    "",
+    "private def checkAdminFullAdminLevel : Except String Unit := do",
+    "  let node ← adminFullNode",
+    "  match node with",
+    "  | .«AdminUser» _ specific => expectPresent specific.gql_adminLevel 7 \"gql_adminLevel\"",
+    "  | other => throw s!\"the full AdminUser envelope decoded to {repr other}, expected the AdminUser variant\"",
+    "",
+    "private def checkAdminEmptyAdminLevel : Except String Unit := do",
+    "  let node ← adminEmptyNode",
+    "  match node with",
+    "  | .«AdminUser» _ specific => expectOmitted specific.gql_adminLevel \"gql_adminLevel\"",
+    "  | other => throw s!\"the typename-only AdminUser envelope decoded to {repr other}, expected the AdminUser variant\"",
+    "",
+    "def main : IO Unit := report [",
+    "  (\"the full AdminUser envelope decodes gql_adminLevel to present 7\", checkAdminFullAdminLevel),",
+    "  (\"the typename-only AdminUser envelope decodes gql_adminLevel to omitted\", checkAdminEmptyAdminLevel)",
+    "]"
+  ])
+
+private def partialSuppressionIncludedAssertionProgram : String :=
+  String.intercalate "\n"
+    (assertionPreludeFor "GeneratedAbstractPartialSuppressionIncluded" "Generated_AbstractPartialSuppressionIncluded" ++ [
+    "",
+    "private def decodedRoot (text : String) := do",
+    "  let json ← parseJson text",
+    "  match GqlDecode_AbstractPartialSuppressionIncluded json with",
+    "  | .error error => throw s!\"the generated decoder rejected the response: {repr error}\"",
+    "  | .ok response =>",
+    "    match response.data with",
+    "    | .value root => pure root",
+    "    | .absent => throw \"response data is absent, expected a present value\"",
+    "    | .null => throw \"response data is null, expected a present value\"",
+    "",
+    "private def decodedNode (text : String) := do",
+    "  let root ← decodedRoot text",
+    "  expectSome root.gql_node \"node decoded to null, expected an object\"",
+    "",
+    "private def fullNode := decodedNode \"{\\\"data\\\":{\\\"node\\\":{\\\"__typename\\\":\\\"AdminUser\\\",\\\"adminLevel\\\":7,\\\"suppressedLevel\\\":9}}}\"",
+    "private def withoutSuppressedNode := decodedNode \"{\\\"data\\\":{\\\"node\\\":{\\\"__typename\\\":\\\"AdminUser\\\",\\\"adminLevel\\\":7}}}\"",
+    "",
+    "private def checkFullAdminLevel : Except String Unit := do",
+    "  let node ← fullNode",
+    "  match node with",
+    "  | .«AdminUser» _ specific =>",
+    "    expect (specific.gql_adminLevel == 7) s!\"the decoded adminLevel was {specific.gql_adminLevel}, expected 7\"",
+    "  | other => throw s!\"the full AdminUser envelope decoded to {repr other}, expected the AdminUser variant\"",
+    "",
+    "private def checkFullSuppressedLevel : Except String Unit := do",
+    "  let node ← fullNode",
+    "  match node with",
+    "  | .«AdminUser» _ specific => expectPresent specific.gql_suppressedLevel 9 \"gql_suppressedLevel\"",
+    "  | other => throw s!\"the full AdminUser envelope decoded to {repr other}, expected the AdminUser variant\"",
+    "",
+    "private def checkWithoutSuppressedAdminLevel : Except String Unit := do",
+    "  let node ← withoutSuppressedNode",
+    "  match node with",
+    "  | .«AdminUser» _ specific =>",
+    "    expect (specific.gql_adminLevel == 7) s!\"the decoded adminLevel was {specific.gql_adminLevel}, expected 7\"",
+    "  | other => throw s!\"the AdminUser envelope without suppressedLevel decoded to {repr other}, expected the AdminUser variant\"",
+    "",
+    "private def checkWithoutSuppressedLevel : Except String Unit := do",
+    "  let node ← withoutSuppressedNode",
+    "  match node with",
+    "  | .«AdminUser» _ specific => expectOmitted specific.gql_suppressedLevel \"gql_suppressedLevel\"",
+    "  | other => throw s!\"the AdminUser envelope without suppressedLevel decoded to {repr other}, expected the AdminUser variant\"",
+    "",
+    "private def checkMissingAdminLevelFails : Except String Unit := do",
+    "  let json ← parseJson \"{\\\"data\\\":{\\\"node\\\":{\\\"__typename\\\":\\\"AdminUser\\\",\\\"suppressedLevel\\\":9}}}\"",
+    "  match GqlDecode_AbstractPartialSuppressionIncluded json with",
+    "  | .ok _ => throw \"decoding a response without adminLevel succeeded, expected failure\"",
+    "  | .error _ => pure ()",
+    "",
+    "def main : IO Unit := report [",
+    "  (\"the full AdminUser envelope decodes required adminLevel 7\", checkFullAdminLevel),",
+    "  (\"the full AdminUser envelope decodes gql_suppressedLevel to present 9\", checkFullSuppressedLevel),",
+    "  (\"the envelope without suppressedLevel decodes required adminLevel 7\", checkWithoutSuppressedAdminLevel),",
+    "  (\"the envelope without suppressedLevel decodes gql_suppressedLevel to omitted\", checkWithoutSuppressedLevel),",
+    "  (\"a response missing the required adminLevel fails to decode\", checkMissingAdminLevelFails)",
+    "]"
+  ])
+
 private def nestedAssertionProgram : String :=
   String.intercalate "\n"
     (assertionPreludeFor "GeneratedAbstractNestedDirectives" "Generated_AbstractNestedDirectives" ++ [
@@ -1124,6 +1306,90 @@ private def coveringNestingDocumentAssertions (moduleText : String) : Except Str
   ]
   collect checks
 
+/-- The parsed-document AST assertions for ABSTR5 sub-case A. -/
+private def partialSuppressionDocumentAssertions (moduleText : String) : Except String Unit := do
+  let _ ← namespaceDeclared moduleText "namespace Generated_AbstractPartialSuppression"
+  let emittedDocument ← extractGqlDocument moduleText
+  let document ← parseEmittedDocument emittedDocument
+  let operation ← singleOperation document "AbstractPartialSuppression"
+  let nodeSelections ← uniqueFieldSelection operation.selectionSet "node"
+  let variableNames := operation.variableDefinitions.map fun input => input.name
+  let variablesOkay :=
+    variableNames == ["wrapAdmin"] &&
+      operation.variableDefinitions.all fun input =>
+        decide (input.typeRef = .nonNull (.named "Boolean"))
+  let nodeFields := directFieldPairs nodeSelections
+  let bareNames := ["adminLevel", "label"]
+  let noBareFields := !(nodeFields.any fun field => bareNames.contains field.1)
+  let nodeInlineFragments := inlineFragmentTriples nodeSelections
+  let definitions := fragmentDefinitions document
+  let checks : List (Except String Unit) := [
+    expect variablesOkay
+      s!"the variable definitions were {repr (operation.variableDefinitions.map fun input => (input.name, input.typeRef))}, expected wrapAdmin of non-null Boolean",
+    expect (nodeFields == [("__typename", [])])
+      s!"the node selection's direct fields were {repr nodeFields}, expected exactly __typename with no directives",
+    expect noBareFields
+      s!"the node selection carries a bare direct field among {repr bareNames}: {repr nodeFields}",
+    expect (nodeInlineFragments.length == 1)
+      s!"the node selection contained {nodeInlineFragments.length} inline fragments, expected exactly one Node wrapper",
+    expect (!(operation.selectionSet.any selectionHasSpread))
+      "the emitted operation contains a fragment spread",
+    expect definitions.isEmpty
+      s!"the document declared fragment definitions {repr (definitions.map fun definition => definition.name)}, expected none",
+    expectNodeWrapper nodeSelections 0 [directiveWithVariable "include" "wrapAdmin"]
+      "AdminUser" [("adminLevel", [])]
+  ]
+  collect checks
+
+/-- The parsed-document AST assertions for ABSTR5 sub-case B. -/
+private def partialSuppressionIncludedDocumentAssertions (moduleText : String) :
+    Except String Unit := do
+  let _ ← namespaceDeclared moduleText "namespace Generated_AbstractPartialSuppressionIncluded"
+  let emittedDocument ← extractGqlDocument moduleText
+  let document ← parseEmittedDocument emittedDocument
+  let operation ← singleOperation document "AbstractPartialSuppressionIncluded"
+  let nodeSelections ← uniqueFieldSelection operation.selectionSet "node"
+  let variableNames := operation.variableDefinitions.map fun input => input.name
+  let variablesOkay :=
+    variableNames == ["wrapAdmin"] &&
+      operation.variableDefinitions.all fun input =>
+        decide (input.typeRef = .nonNull (.named "Boolean"))
+  let nodeFields := directFieldPairs nodeSelections
+  let bareNames := ["adminLevel", "suppressedLevel"]
+  let noBareFields := !(nodeFields.any fun field => bareNames.contains field.1)
+  let nodeInlineFragments := inlineFragmentTriples nodeSelections
+  let definitions := fragmentDefinitions document
+  let checks : List (Except String Unit) := [
+    expect variablesOkay
+      s!"the variable definitions were {repr (operation.variableDefinitions.map fun input => (input.name, input.typeRef))}, expected wrapAdmin of non-null Boolean",
+    expect (nodeFields == [("__typename", [])])
+      s!"the node selection's direct fields were {repr nodeFields}, expected exactly __typename with no directives",
+    expect noBareFields
+      s!"the node selection carries a bare direct field among {repr bareNames}: {repr nodeFields}",
+    expect (nodeInlineFragments.length == 2)
+      s!"the node selection contained {nodeInlineFragments.length} inline fragments, expected exactly two",
+    expect (!(operation.selectionSet.any selectionHasSpread))
+      "the emitted operation contains a fragment spread",
+    expect definitions.isEmpty
+      s!"the document declared fragment definitions {repr (definitions.map fun definition => definition.name)}, expected none",
+    expectAliasedNodeWrapper nodeSelections 0 [directiveWithVariable "include" "wrapAdmin"]
+      "suppressedLevel" "adminLevel",
+    (do
+      let (typeCondition, directives, nested) ← inlineFragmentAt nodeSelections 1
+      let _ ← expect (typeCondition == some "AdminUser")
+        s!"the second node inline fragment type condition was {repr typeCondition}, expected some AdminUser"
+      let _ ← expect directives.isEmpty
+        s!"the second node inline fragment carried directives {repr directives}, expected none"
+      let nestedFields := directFieldPairs nested
+      let _ ← expect (nestedFields == [("adminLevel", [])])
+        s!"the synthetic AdminUser inline fragment's direct fields were {repr nestedFields}, expected adminLevel with no directives"
+      let _ ← expect (inlineFragmentTriples nested).isEmpty
+        s!"the synthetic AdminUser inline fragment contained nested inline fragments"
+      expect (spreadSelections nested).isEmpty
+        "the synthetic AdminUser inline fragment contained a fragment spread")
+  ]
+  collect checks
+
 /-- Actor: a package consumer invoking the built codegen executable and a package consumer of the
 generated `GeneratedAbstractDirectives` module.
 Boundary: the codegen CLI over the embedded interface schema and AbstractDirectives operation,
@@ -1294,6 +1560,70 @@ private def checkAbstractCoveringNesting : IO (Except String Unit) := do
       expect (okLines.length == 8)
         s!"the assertion program printed {okLines.length} ok results, expected one per assertion (8): {assertionRun.stdout}{assertionRun.stderr}"
 
+/-- Run one embedded sub-case: write its schema and operation to a temporary directory, invoke
+the CLI, verify the module's parsed AST, compile it, and run its assertion program. -/
+private def runAbstractSubcase (operationText operationName outputFileName _namespaceLine : String)
+    (assertions : String → Except String Unit)
+    (assertionProgram : String) (expectedOkLines : Nat) : IO (Except String Unit) := do
+  IO.FS.withTempDir fun directory => do
+    let schema := directory / "schema.graphql"
+    let operation := directory / "operation.graphql"
+    let output := directory / outputFileName
+    IO.FS.writeFile schema abstractDirectivesSchemaText
+    IO.FS.writeFile operation operationText
+    let run ← runCodegen schema.toString operation.toString operationName output.toString
+    if run.exitCode != 0 then
+      return .error s!"the {operationName} operation exited {run.exitCode}, expected 0: {run.stderr}"
+    let wroteOutput ← output.pathExists
+    if !wroteOutput then
+      return .error s!"the CLI exited 0 but wrote no {output}"
+    let moduleText ← IO.FS.readFile output
+    let _ ← match assertions moduleText with
+      | .error message => return .error message
+      | .ok () => pure ()
+    let olean := directory / (outputFileName.replace ".lean" ".olean")
+    let compileRun ← compileModule directory output olean
+    if compileRun.exitCode != 0 then
+      return .error s!"the generated module did not compile (exit {compileRun.exitCode}): {compileRun.stderr}"
+    let oleanExists ← olean.pathExists
+    if !oleanExists then
+      return .error s!"the generated module compiled with exit 0 but produced no {olean}"
+    let program := directory / "assertion.lean"
+    IO.FS.writeFile program assertionProgram
+    let assertionRun ← runAssertionProgram directory program
+    let okLines := (assertionRun.stdout.splitOn "\n").filter fun line => line.startsWith "ok "
+    pure do
+      let _ ← expect (assertionRun.exitCode == 0)
+        s!"the assertion program exited {assertionRun.exitCode}, expected 0: {assertionRun.stdout}{assertionRun.stderr}"
+      let _ ← expect (okLines.length == expectedOkLines)
+        s!"the assertion program printed {okLines.length} ok results, expected one per assertion ({expectedOkLines}): {assertionRun.stdout}{assertionRun.stderr}"
+      pure ()
+
+/-- Actor: a package consumer invoking the built codegen executable and a package consumer of the
+generated `GeneratedAbstractPartialSuppression` and
+`GeneratedAbstractPartialSuppressionIncluded` modules.
+Boundary: the codegen CLI over the embedded interface schema and both ABSTR5 operations, each
+module compiled and exercised by its assertion program.
+Outcome: ABSTR5 — an unsuppressed narrowing with no emitted entries does not leak suppressed
+decode-only variant fields, and a suppressed wrapper with an aliased field coexists with an
+unsuppressed literal-included narrowing whose required field stays ordinary. -/
+private def checkAbstractPartialSuppression : IO (Except String Unit) := do
+  let first ← runAbstractSubcase abstractPartialSuppressionOperationText
+    "AbstractPartialSuppression" "GeneratedAbstractPartialSuppression.lean"
+    "namespace Generated_AbstractPartialSuppression"
+    partialSuppressionDocumentAssertions partialSuppressionAssertionProgram 2
+  let second ← runAbstractSubcase abstractPartialSuppressionIncludedOperationText
+    "AbstractPartialSuppressionIncluded" "GeneratedAbstractPartialSuppressionIncluded.lean"
+    "namespace Generated_AbstractPartialSuppressionIncluded"
+    partialSuppressionIncludedDocumentAssertions partialSuppressionIncludedAssertionProgram 5
+  let combined : Except String Unit := match first, second with
+    | .ok (), .ok () => .ok ()
+    | .error message, .ok () => .error s!"sub-case A: {message}"
+    | .ok (), .error message => .error s!"sub-case B: {message}"
+    | .error firstMessage, .error secondMessage =>
+      .error s!"sub-case A: {firstMessage}; sub-case B: {secondMessage}"
+  pure combined
+
 def main : IO Unit := do
   let checks : List (String × IO (Except String Unit)) := [
     ("ABSTR1 directive-bearing covering and narrowing constructs on an abstract parent are emitted conditionally without unconditional copies",
@@ -1303,7 +1633,9 @@ def main : IO Unit := do
     ("ABSTR3 repeated response-key occurrences on an abstract common field preserve each occurrence's directives without moving conditions onto a bare field",
       checkAbstractRepeatedFields),
     ("ABSTR4 directive-bearing covering constructs wrapping a narrowing abstract selection keep the covering directive and suppress bare synthetic variants",
-      checkAbstractCoveringNesting)
+      checkAbstractCoveringNesting),
+    ("ABSTR5 partial suppression: an unsuppressed narrowing with no emitted entries does not leak suppressed decode-only variant fields",
+      checkAbstractPartialSuppression)
   ]
   let mut failures := 0
   for (scenario, check) in checks do

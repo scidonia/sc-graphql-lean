@@ -29,7 +29,9 @@ only inside those directive-bearing covering selections are emitted inside the r
 constructs rather than as bare common fields, repeated occurrences of one bare common response
 key each emit a selection carrying that occurrence's preserved directives in source order, and a
 concrete variant emits its recorded selection entries so directive-bearing constructs nested
-inside a narrowing selection keep their directives inside the variant. Every
+inside a narrowing selection keep their directives inside the variant, and a synthetic variant
+inline fragment is never emitted from merged decode fields when its recorded entries are empty.
+Every
 declaration is scoped to a namespace named after the requested operation name, and every response
 key and variable name is emitted as a structure field through `fieldLabel`, which puts the
 `gql_` category prefix in front of the unchanged GraphQL spelling and so cannot collide with a
@@ -669,12 +671,12 @@ is the common object's bare fields filtered to the shape's emitted-common key se
 field order, with the discriminator always emitted), with one selection per distinct recorded
 occurrence directive list for each key in source order (falling back to the merged field's
 directives once when no occurrence is recorded), any retained direct selection entries, and one
-inline fragment per selected concrete variant, whose selection set is the variant object's
-recorded entries when it has any and its merged fields otherwise; synthetic variant inline
-fragments are emitted only for the concrete type names recorded in the shape's emitted-variant
-set, so narrowing reached under a directive-bearing covering wrapper stays inside that wrapper.
-The fuel bounds the selection tree by the model's shape count, so the recursion is structural
-over the fuel. -/
+inline fragment per emitted concrete variant, whose selection set comes from that variant
+object's recorded entries; a synthetic variant inline fragment is emitted only for a concrete
+type name recorded in the shape's emitted-variant set whose variant object has nonempty entries,
+so narrowing reached under a directive-bearing covering wrapper, or a narrowing whose selections
+all resolved away, never falls back to bare merged decode fields. The fuel bounds the selection
+tree by the model's shape count, so the recursion is structural over the fuel. -/
 private partial def documentFieldSelection (fuel : Nat) (operation : TypedOperation)
     (field : OutputField) (directives : List Directive) : Selection :=
   let alias := if field.key == field.fieldName then none else some field.key
@@ -691,6 +693,18 @@ private partial def documentFieldSelection (fuel : Nat) (operation : TypedOperat
         | some id =>
           match operation.abstracts.find? (fun abstract => abstract.id == id) with
           | some abstract =>
+            let switchObject (current : OutputObject) (typeCondition : Option String) :
+                OutputObject :=
+              match typeCondition with
+              | some typeName =>
+                match abstract.variants.find? fun variant => variant.typeName == typeName with
+                | some variant =>
+                  match operation.objects.find? fun specific =>
+                      specific.id == variant.specificId with
+                  | some specific => specific
+                  | none => current
+                | none => current
+              | none => current
             let common :=
               match operation.objects.find? (fun object => object.id == abstract.commonId) with
               | some object =>
@@ -704,29 +718,22 @@ private partial def documentFieldSelection (fuel : Nat) (operation : TypedOperat
                     else distinctDirectiveLists occurrences
                   directiveLists.map fun directives =>
                     documentFieldSelection fuel operation field directives
-                let switchObject (current : OutputObject) (typeCondition : Option String) :
-                    OutputObject :=
-                  match typeCondition with
-                  | some typeName =>
-                    match abstract.variants.find? fun variant => variant.typeName == typeName with
-                    | some variant =>
-                      match operation.objects.find? fun specific =>
-                          specific.id == variant.specificId with
-                      | some specific => specific
-                      | none => current
-                    | none => current
-                  | none => current
                 commonFields ++
                   entrySelections fuel operation object switchObject object.entries.toList
               | none => []
             let variants := abstract.variants.toList.filterMap fun variant =>
               if !abstract.emittedVariants.contains variant.typeName then none
               else
-                let specific :=
-                  match operation.objects.find? (fun object => object.id == variant.specificId) with
-                  | some object => objectEntrySelections fuel operation object
-                  | none => []
-                some (.inlineFragment (some variant.typeName) variant.directives specific)
+                match operation.objects.find? (fun object =>
+                    object.id == variant.specificId) with
+                | none => none
+                | some object =>
+                  if object.entries.isEmpty then none
+                  else
+                    let specific :=
+                      entrySelections fuel operation object switchObject object.entries.toList
+                    if specific.isEmpty then none
+                    else some (.inlineFragment (some variant.typeName) variant.directives specific)
             some (common ++ variants)
           | none => none
         | none => none
