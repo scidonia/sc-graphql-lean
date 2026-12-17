@@ -585,21 +585,31 @@ custom scalars, input objects
 with presence-aware variable encoders, list and nested variable types, aliases, inline and
 compatible named fragments, parameterized fragments with spread-site argument binding (the
 draft fragment-arguments syntax), abstract interface/union selections (with an injected
-`__typename` and a `__typename`-discriminated sum type plus an `other` fallback), and a
-variable-controlled `@include`/`@skip` on a field; it emits the operation's types, decoders,
-variable encoder, and `gqlDocument` text. Thirteen fixtures with their generated modules and
-check files are tracked under `fixtures/codegen/` and `tests/codegen/` (including
+`__typename` and a `__typename`-discriminated sum type plus an `other` fallback), and
+executable directives - `@include`/`@skip` conditions on fields, inline fragments, and
+fragment spreads (literal conditions resolved at generation, variable conditions combined
+into presence), custom directives on the operation, fragment definitions, fields, spreads, and
+inline fragments preserved in `gqlDocument`, `@defer`/`@stream` refused as shape-changing, and
+unsupported placements refused; it emits the operation's types, decoders, variable encoder,
+and `gqlDocument` text. Fourteen fixtures with their generated modules and check files are
+tracked under `fixtures/codegen/` and `tests/codegen/` (including
 `get_user_card.graphql`/`GeneratedUserCard.lean`/`CheckUserCard.lean` for parameterized
-fragments and `anonymous_event.graphql`/`event_added.graphql`/`multi_operation.graphql` for
-operation selection and subscriptions), as is the tracked GitHub schema snapshot
+fragments, `anonymous_event.graphql`/`event_added.graphql`/`multi_operation.graphql` for
+operation selection and subscriptions, and
+`directives_schema.graphql`/`directives.graphql`/`GeneratedDirectives.lean`/`CheckDirectives.lean`
+for directives), as is the tracked GitHub schema snapshot
 (`fixtures/codegen/github-schema.graphql`, provenance and the scalar mapping in
 `fixtures/codegen/github-schema.md`) with generated GitHub query and mutation operations. The
 broader design in this section is the intended full-generator direction; at the CG4 sweep
 the corpus harness classified 278 tracked spec-corpus cases (75 generated and rendered, 203
-refused with a recorded stage, category, and diagnostic, 8 sampled generated modules compiled;
-G8 re-measures and re-pins the records after the remaining codegen items), with the remaining
-unsupported features listed in `tests/codegen-corpus/README.md`. The generator does not map
-transports.
+refused with a recorded stage, category, and diagnostic, 8 sampled generated modules compiled).
+After the directive coverage the same sweep measures 278 classified, 0 unhandled, 128
+generated and rendered (8 of 128 sampled modules compiled, all 8 ok), and 150 refused (133
+anonymous/multiple operations, 16 model-build other - 11 `@defer`/`@stream` refusals and 5
+empty abstract selections, and 1 validation other on the outside-spec
+`experimental_disableErrorPropagation` fixture). G8 re-measures and re-pins the records; the
+remaining unsupported features are listed in `tests/codegen-corpus/README.md`. The generator
+does not map transports.
 
 Generation is an ordinary Lean program, not a macro. A Lake executable in its own package
 (`codegen`) imports the core's parser, schema model, and validator, reads the pinned SDL
