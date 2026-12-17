@@ -581,11 +581,14 @@ well-understood and small.
 Status: the generator covers named query and mutation operations over the built-in scalars,
 enums (open output decode, closed input encode), caller-mapped custom scalars, input objects
 with presence-aware variable encoders, list and nested variable types, aliases, inline and
-compatible named fragments, abstract interface/union selections (with an injected `__typename`
-and a `__typename`-discriminated sum type plus an `other` fallback), and a variable-controlled
-`@include`/`@skip` on a field; it emits the operation's types, decoders, variable encoder, and
-`gqlDocument` text. Nine fixtures with their generated modules and check files are tracked
-under `fixtures/codegen/` and `tests/codegen/`, including the tracked GitHub schema snapshot
+compatible named fragments, parameterized fragments with spread-site argument binding (the
+draft fragment-arguments syntax), abstract interface/union selections (with an injected
+`__typename` and a `__typename`-discriminated sum type plus an `other` fallback), and a
+variable-controlled `@include`/`@skip` on a field; it emits the operation's types, decoders,
+variable encoder, and `gqlDocument` text. Ten fixtures with their generated modules and check
+files are tracked under `fixtures/codegen/` and `tests/codegen/` (including
+`get_user_card.graphql`/`GeneratedUserCard.lean`/`CheckUserCard.lean` for parameterized
+fragments), as is the tracked GitHub schema snapshot
 (`fixtures/codegen/github-schema.graphql`, provenance and the scalar mapping in
 `fixtures/codegen/github-schema.md`) with generated GitHub query and mutation operations. The
 broader design in this section is the intended full-generator direction; the codegen corpus
