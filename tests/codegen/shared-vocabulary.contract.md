@@ -202,3 +202,52 @@ the same-detector control `grep -rnE '^inductive GqlEnum_' fixtures/codegen` fin
 inductive enum declarations, including `fixtures/codegen/GeneratedTournament.lean:26-31`
 (`inductive GqlEnum_EventStatus where` through `| other (raw : String)`). No pre-fix red is
 reconstructed; the generated wrapper and operation modules are pinned green on the final bytes.
+
+### SV6 — Scalar mapping import/module compiles generated module
+
+Boundary action: the CLI writes a schema-wide vocabulary module `ImportedVocab` and an
+operation module `GeneratedProbeEvent` from a scratch schema declaring `scalar DateTime`,
+`input EventProbeInput { at: DateTime! }`, `type Event { id: ID!, startsAt: DateTime! }`, and
+`type Query { probe(input: EventProbeInput!, when: DateTime): Event! }`, and the operation
+`query ProbeEvent($input: EventProbeInput!, $when: DateTime) { probe(input: $input, when: $when) { id startsAt } }`,
+with a mapping entry `{"name":"DateTime","leanType":"TestScalars.Timestamp","decoder":"TestScalars.decodeTimestamp","encoder":"TestScalars.encodeTimestamp","import":"TestScalars"}`.
+A temporary `TestScalars.lean` module defines `TestScalars.Timestamp` (a structure carrying
+`millis : Int`), `decodeTimestamp` reading an integral JSON number, and `encodeTimestamp`
+writing one; it is compiled first into the temporary directory. The vocabulary and operation
+modules are compiled next with the temporary directory and the root build on `LEAN_PATH`, and
+an embedded Lean consumer program imports `TestScalars`, `ImportedVocab`, and
+`GeneratedProbeEvent` and exercises the generated public declarations. Three refusal mappings
+run into fresh temporary outputs with the same schema: one adding an unknown member `bogus`,
+one with `"import":"9Bad.Module"`, and one with `"import":7`.
+
+Then: the vocabulary source starts with the import lines `import GraphQL.Response` followed by
+`import TestScalars`, with each header import line unique, and declares
+`abbrev GqlScalar_DateTime := TestScalars.Timestamp`,
+`def GqlDecodeScalar_DateTime : Json → Except DecodeError GqlScalar_DateTime := TestScalars.decodeTimestamp`,
+and
+`def GqlEncodeScalar_DateTime : GqlScalar_DateTime → Except String Json := TestScalars.encodeTimestamp`;
+the operation module contains no `TestScalars` token while the vocabulary source contains it as
+the affirmative control, and the operation module references `GqlScalar_DateTime`,
+`GqlDecodeScalar_DateTime`, and `GqlEncodeScalar_DateTime`; both modules compile with the mapped
+module on `LEAN_PATH`; the consumer's `GqlEncodeVariables_ProbeEvent` encodes a
+`TestScalars.Timestamp` value `{ millis := 1000 }` in `gql_input.gql_at` and in the nullable
+`gql_when` as JSON numbers `1000`, `GqlDecode_ProbeEvent` over
+`{"data":{"probe":{"id":"e1","startsAt":2000}}}` decodes `gql_startsAt` equal to `{ millis := 2000 }`
+and re-encodes it as the number `2000`, and the mapped scalar encoder/decoder round-trip a
+`Timestamp` value; each refusal control exits nonzero, writes no output file, and prints
+exactly one nonempty `error:` stderr line — the unknown-member refusal naming `bogus` as an
+unknown member, the malformed-import refusal naming `9Bad.Module` and the dotted Lean module
+name expectation, and the non-string-import refusal naming that `import` must be a string.
+
+Classification: `new surface`. Base observation at `3337a828d45904dac0425d131cb04ce8d614233c`:
+`codegen/Codegen/Model.lean:161-170` declares `ScalarMapping` with only `name`, `leanType`,
+`decoder`, and `encoder`; `codegen/Main.lean:56-60` accepts exactly those four mapping members
+and refuses any other as an unknown member; searches over `codegen/` for `importModule`,
+`validateModuleName`, and the JSON member `"import"` (including a `git grep` over the base
+revision) find no mapping-import surface; `codegen/Codegen/Render.lean:214` emits only
+`import GraphQL.Response` and every base `fixtures/codegen/Generated*.lean` module has only that
+single import line; and `fixtures/codegen/Generated*Schema*.lean` does not exist. Same-detector
+control: the base CLI accepts a four-member mapping (exit 0, output written) and refuses a
+mapping carrying `"import"` with exit 1, no output, and the single stderr line
+`error: scalar mapping entry 0 has unknown member(s): import`. No pre-fix red is reconstructed;
+the generated vocabulary and operation modules are pinned green on the final bytes.

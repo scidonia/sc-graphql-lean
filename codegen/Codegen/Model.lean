@@ -156,8 +156,9 @@ def ScalarKind.leanType : ScalarKind → String
 
 /-- A caller-supplied mapping for one custom GraphQL scalar type: its GraphQL type name, the
 Lean type the generated module carries the value in, a decoder expression of type
-`Json → Except DecodeError <leanType>`, and an encoder expression of type
-`<leanType> → Except String Json`. -/
+`Json → Except DecodeError <leanType>`, an encoder expression of type
+`<leanType> → Except String Json`, and an optional Lean module the shared vocabulary imports to
+provide those declarations. -/
 structure ScalarMapping where
   /-- The custom GraphQL scalar type name. -/
   name : String
@@ -167,6 +168,8 @@ structure ScalarMapping where
   decoder : String
   /-- A Lean expression of type `<leanType> → Except String Json`. -/
   encoder : String
+  /-- An optional dotted Lean module name imported by the shared vocabulary module. -/
+  importModule : Option String := none
 deriving Repr, BEq
 
 /-- An enum type with its GraphQL name and its declared value names in declared order. -/

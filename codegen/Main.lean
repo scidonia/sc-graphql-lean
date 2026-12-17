@@ -18,8 +18,9 @@ with an optional `--mapping <scalar-mapping.json>` spec. Directive definitions, 
 repeatability, and argument legality are checked by validation; the model processes
 `@include`/`@skip` conditions on selections, preserves declared or custom directives, and
 refuses `@defer`/`@stream` and unsupported directive placements with one diagnostic. A scalar
-mapping spec is a JSON array of objects with exactly the members `name`, `leanType`, `decoder`,
-and `encoder`. A failure prints one diagnostic and exits nonzero; nothing is written on failure.
+mapping spec is a JSON array of objects with the members `name`, `leanType`, `decoder`, and
+`encoder`, plus an optional `import` naming a dotted Lean module the vocabulary module imports.
+A failure prints one diagnostic and exits nonzero; nothing is written on failure.
 -/
 
 namespace Codegen
@@ -51,18 +52,20 @@ private def validationLayerName : GraphQL.Validation.ValidationLayer → String
   | .variables => "variable"
   | .fragments => "fragment"
 
-/-- Parse one scalar-mapping JSON entry, requiring an object with exactly the members `name`,
-`leanType`, `decoder`, and `encoder`, all strings. -/
+/-- Parse one scalar-mapping JSON entry: an object with the required string members `name`,
+`leanType`, `decoder`, and `encoder` and the optional string member `import`, which must be a
+dotted Lean module name. -/
 private def parseMappingEntry (index : Nat) (entry : Json) : Except String ScalarMapping := do
   let members ← match Json.getObj? entry with
     | .ok members => pure members.toList
     | .error _ => .error s!"scalar mapping entry {index} must be a JSON object"
-  let expected : List String := ["name", "leanType", "decoder", "encoder"]
+  let required : List String := ["name", "leanType", "decoder", "encoder"]
+  let expected : List String := required ++ ["import"]
   let names := members.map Prod.fst
   let unknown := names.filter fun name => !expected.contains name
   if !unknown.isEmpty then
     .error s!"scalar mapping entry {index} has unknown member(s): {String.intercalate ", " unknown}"
-  for name in expected do
+  for name in required do
     if !names.contains name then
       .error s!"scalar mapping entry {index} is missing the member {name}"
   let member (name : String) : Except String String :=
@@ -70,10 +73,19 @@ private def parseMappingEntry (index : Nat) (entry : Json) : Except String Scala
     | some (_, .str value) => .ok value
     | some (_, _) => .error s!"scalar mapping entry {index} member {name} must be a string"
     | none => .error s!"scalar mapping entry {index} is missing the member {name}"
+  let importModule : Option String ←
+    match members.find? (fun member => member.1 == "import") with
+    | none => pure none
+    | some (_, .str value) =>
+      match validateModuleName "import" value with
+      | .ok () => pure (some value)
+      | .error message => .error s!"scalar mapping entry {index}: {message}"
+    | some (_, _) => .error s!"scalar mapping entry {index} member import must be a string"
   .ok { name := ← member "name"
         leanType := ← member "leanType"
         decoder := ← member "decoder"
-        encoder := ← member "encoder" }
+        encoder := ← member "encoder"
+        importModule := importModule }
 
 /-- Parse a scalar-mapping spec: a JSON array of mapping objects. -/
 private def parseMappingEntries (index : Nat) (entries : List Json) :

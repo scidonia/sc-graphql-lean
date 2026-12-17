@@ -1174,6 +1174,311 @@ private def checkEnumConstructorWrapper : IO (Except String Unit) := do
       | .error message => return .error message
       | .ok () => pure (.ok ())
 
+/-! ## SV6: scalar mapping import/module compiles generated module -/
+
+private def sv6SchemaText : String :=
+  String.intercalate "\n" [
+    "scalar DateTime",
+    "input EventProbeInput {",
+    "  at: DateTime!",
+    "}",
+    "type Event {",
+    "  id: ID!",
+    "  startsAt: DateTime!",
+    "}",
+    "type Query {",
+    "  probe(input: EventProbeInput!, when: DateTime): Event!",
+    "}"
+  ]
+
+private def sv6OperationText : String :=
+  "query ProbeEvent($input: EventProbeInput!, $when: DateTime) {\n  probe(input: $input, when: $when) {\n    id\n    startsAt\n  }\n}"
+
+private def sv6TestScalarsSource : String :=
+  String.intercalate "\n" [
+    "import Lean.Data.Json",
+    "import GraphQL.Response",
+    "",
+    "namespace TestScalars",
+    "",
+    "open Lean (Json)",
+    "open GraphQL.Response",
+    "",
+    "structure Timestamp where",
+    "  millis : Int",
+    "deriving Repr, BEq",
+    "",
+    "def decodeTimestamp (gqlJson : Json) : Except DecodeError Timestamp := do",
+    "  let gqlMillis ← asInt gqlJson",
+    "  pure { millis := gqlMillis }",
+    "",
+    "def encodeTimestamp (gqlValue : Timestamp) : Except String Json :=",
+    "  .ok (Json.num gqlValue.millis)",
+    "",
+    "end TestScalars"
+  ]
+
+private def sv6MappingText : String :=
+  "[{\"name\":\"DateTime\",\"leanType\":\"TestScalars.Timestamp\",\"decoder\":\"TestScalars.decodeTimestamp\",\"encoder\":\"TestScalars.encodeTimestamp\",\"import\":\"TestScalars\"}]"
+
+private def sv6UnknownMemberMappingText : String :=
+  "[{\"name\":\"DateTime\",\"leanType\":\"TestScalars.Timestamp\",\"decoder\":\"TestScalars.decodeTimestamp\",\"encoder\":\"TestScalars.encodeTimestamp\",\"import\":\"TestScalars\",\"bogus\":\"ignored\"}]"
+
+private def sv6MalformedImportMappingText : String :=
+  "[{\"name\":\"DateTime\",\"leanType\":\"TestScalars.Timestamp\",\"decoder\":\"TestScalars.decodeTimestamp\",\"encoder\":\"TestScalars.encodeTimestamp\",\"import\":\"9Bad.Module\"}]"
+
+private def sv6NonStringImportMappingText : String :=
+  "[{\"name\":\"DateTime\",\"leanType\":\"TestScalars.Timestamp\",\"decoder\":\"TestScalars.decodeTimestamp\",\"encoder\":\"TestScalars.encodeTimestamp\",\"import\":7}]"
+
+private def importedScalarConsumerProgram : String :=
+  String.intercalate "\n" [
+    "import TestScalars",
+    "import ImportedVocab",
+    "import GeneratedProbeEvent",
+    "",
+    "open Lean (Json)",
+    "open GraphQL.Response",
+    "open ImportedVocab",
+    "open Generated_ProbeEvent",
+    "",
+    "private def expect (condition : Bool) (message : String) : Except String Unit :=",
+    "  if condition then .ok () else .error message",
+    "",
+    "private def parseJson (label text : String) : Except String Json :=",
+    "  match Json.parse text with",
+    "  | .ok json => .ok json",
+    "  | .error message => .error s!\"{label} is not valid JSON: {message}\"",
+    "",
+    "private def objectMember? (json : Json) (name : String) : Option Json :=",
+    "  (json.getObjVal? name).toOption",
+    "",
+    "private def expectMember (json : Json) (name : String) : Except String Json :=",
+    "  match objectMember? json name with",
+    "  | some value => pure value",
+    "  | none => throw s!\"the encoded variables omit {name}\"",
+    "",
+    "private def timestampAt (millis : Int) : TestScalars.Timestamp :=",
+    "  { millis := millis }",
+    "",
+    "private def probeVariables : GqlVariables_ProbeEvent := {",
+    "  gql_input := { gql_at := timestampAt 1000 }",
+    "  gql_when := .present (some (timestampAt 1000))",
+    "}",
+    "",
+    "private def encodedProbeVariables : Except String Json := do",
+    "  let encoded ← GqlEncodeVariables_ProbeEvent probeVariables",
+    "  parseJson \"the encoded ProbeEvent variables\" encoded.compress",
+    "",
+    "private def checkEncodedInput : Except String Unit := do",
+    "  let json ← encodedProbeVariables",
+    "  let inputValue ← expectMember json \"input\"",
+    "  let atValue ← expectMember inputValue \"at\"",
+    "  expect (atValue == Json.num (1000 : Int))",
+    "    s!\"the encoded input.at was {atValue.compress}, expected 1000\"",
+    "",
+    "private def checkEncodedWhen : Except String Unit := do",
+    "  let json ← encodedProbeVariables",
+    "  let whenValue ← expectMember json \"when\"",
+    "  expect (whenValue == Json.num (1000 : Int))",
+    "    s!\"the encoded when was {whenValue.compress}, expected 1000\"",
+    "",
+    "private def checkDecodedEvent : Except String Unit := do",
+    "  let json ← parseJson \"the ProbeEvent response envelope\"",
+    "    \"{\\\"data\\\":{\\\"probe\\\":{\\\"id\\\":\\\"e1\\\",\\\"startsAt\\\":2000}}}\"",
+    "  match GqlDecode_ProbeEvent json with",
+    "  | .error error => throw s!\"decode failed at {repr error.path}: {error.message}\"",
+    "  | .ok response =>",
+    "    match response.data with",
+    "    | .value root =>",
+    "      let event := root.gql_probe",
+    "      let _ ← expect (event.gql_id == \"e1\")",
+    "        s!\"the decoded id was {event.gql_id}, expected e1\"",
+    "      let _ ← expect (event.gql_startsAt == timestampAt 2000)",
+    "        s!\"the decoded startsAt was {event.gql_startsAt.millis}, expected 2000\"",
+    "      match GqlEncodeScalar_DateTime event.gql_startsAt with",
+    "      | .error message => throw s!\"re-encoding the decoded startsAt failed: {message}\"",
+    "      | .ok reencoded =>",
+    "        expect (reencoded == Json.num (2000 : Int))",
+    "          s!\"the re-encoded startsAt was {reencoded.compress}, expected 2000\"",
+    "    | .absent => throw \"response data is absent, expected a present value\"",
+    "    | .null => throw \"response data is null, expected a present value\"",
+    "",
+    "private def checkScalarRoundTrip : Except String Unit := do",
+    "  let original := timestampAt 2000",
+    "  match GqlEncodeScalar_DateTime original with",
+    "  | .error message => throw s!\"encoding the mapped timestamp failed: {message}\"",
+    "  | .ok json =>",
+    "    let _ ← expect (json == Json.num (2000 : Int))",
+    "      s!\"the encoded timestamp was {json.compress}, expected 2000\"",
+    "    match GqlDecodeScalar_DateTime json with",
+    "    | .error error => throw s!\"decoding the mapped timestamp failed: {error.message}\"",
+    "    | .ok decoded =>",
+    "      expect (decoded == original)",
+    "        s!\"the decoded timestamp was {decoded.millis}, expected 2000\"",
+    "",
+    "def main : IO Unit := do",
+    "  let checks : List (String × Except String Unit) := [",
+    "    (\"the mapped timestamp encodes the input object at member as a number\", checkEncodedInput),",
+    "    (\"the mapped timestamp encodes the nullable when variable as a number\", checkEncodedWhen),",
+    "    (\"the mapped timestamp decodes the response startsAt and re-encodes it\", checkDecodedEvent),",
+    "    (\"the mapped scalar declarations round-trip a Timestamp value\", checkScalarRoundTrip)",
+    "  ]",
+    "  let mut failures := 0",
+    "  for (label, result) in checks do",
+    "    match result with",
+    "    | .ok () => IO.println s!\"ok   {label}\"",
+    "    | .error message =>",
+    "      failures := failures + 1",
+    "      IO.println s!\"FAIL {label}: {message}\"",
+    "  if failures == 0 then",
+    "    IO.println \"all imported-scalar assertions passed\"",
+    "  else",
+    "    IO.Process.exit 1"
+  ]
+
+private def checkImportRefusal (label : String) (output : System.FilePath)
+    (run : Except String (UInt32 × String × String)) (wroteOutput : Bool)
+    (tokens : List String) : Except String Unit := do
+  match run with
+  | .error message => throw s!"{label}: {message}"
+  | .ok (code, _out, err) =>
+    let _ ← expect (code != 0) s!"{label} exited 0, expected nonzero"
+    let _ ← expect (!wroteOutput) s!"{label} wrote {output}"
+    let lines := (err.splitOn "\n").filter fun line => !line.trimAscii.toString.isEmpty
+    let _ ← expect (lines.length == 1)
+      s!"{label} printed {lines.length} nonempty diagnostic lines, expected exactly one: {err}"
+    let diagnostic := (lines[0]?).getD ""
+    let _ ← expect (diagnostic.contains "error:")
+      s!"{label} diagnostic was not an error line: {err}"
+    let tokenChecks := tokens.map fun token =>
+      expect (diagnostic.contains token)
+        s!"{label} diagnostic {repr diagnostic} does not contain {repr token}"
+    match collect tokenChecks with
+    | .error message => throw message
+    | .ok () => pure ()
+
+private def checkImportedScalarMapping : IO (Except String Unit) := do
+  IO.FS.withTempDir fun directory => do
+    let schemaPath := directory / "schema.graphql"
+    let operationPath := directory / "probe_event.graphql"
+    let testScalarsPath := directory / "TestScalars.lean"
+    let mappingPath := directory / "mapping.json"
+    let vocabularyPath := directory / "ImportedVocab.lean"
+    let generatedOperationPath := directory / "GeneratedProbeEvent.lean"
+    IO.FS.writeFile schemaPath sv6SchemaText
+    IO.FS.writeFile operationPath sv6OperationText
+    IO.FS.writeFile testScalarsPath sv6TestScalarsSource
+    IO.FS.writeFile mappingPath sv6MappingText
+    let testScalarsOlean := directory / "TestScalars.olean"
+    match ← compileSource directory testScalarsPath testScalarsOlean with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let vocabularyResult ← runCli #[
+      "vocabulary", schemaPath.toString, vocabularyPath.toString, "ImportedVocab",
+      "--mapping", mappingPath.toString]
+    match expectZero "the imported-scalar vocabulary generation" vocabularyResult with
+    | .error message => return .error message
+    | .ok () => pure ()
+    if !(← vocabularyPath.pathExists) then
+      return .error s!"the imported-scalar vocabulary CLI exited 0 but wrote no {vocabularyPath}"
+    let operationResult ← runCli #[
+      "operation", schemaPath.toString, operationPath.toString, "ProbeEvent",
+      generatedOperationPath.toString, "ImportedVocab", mappingPath.toString]
+    match expectZero "the imported-scalar operation generation" operationResult with
+    | .error message => return .error message
+    | .ok () => pure ()
+    if !(← generatedOperationPath.pathExists) then
+      return .error s!"the imported-scalar operation CLI exited 0 but wrote no {generatedOperationPath}"
+    let vocabularySource ← IO.FS.readFile vocabularyPath
+    let operationSource ← IO.FS.readFile generatedOperationPath
+    let importLines :=
+      (vocabularySource.splitOn "\n").filter fun line => line.startsWith "import "
+    let uniqueImports := importLines.foldl (fun kept line =>
+      if kept.contains line then kept else kept ++ [line]) []
+    let sourceChecks : List (Except String Unit) := [
+      expect (importLines == ["import GraphQL.Response", "import TestScalars"])
+        s!"the vocabulary header imports were {repr importLines}, expected GraphQL.Response then TestScalars",
+      expect (uniqueImports.length == importLines.length)
+        s!"the vocabulary header repeats an import line: {repr importLines}",
+      expect (countPrefixLines vocabularySource "import TestScalars" == 1)
+        s!"the vocabulary module declares import TestScalars {countPrefixLines vocabularySource "import TestScalars"} times, expected once",
+      expect (hasLine vocabularySource
+          "abbrev GqlScalar_DateTime := TestScalars.Timestamp")
+        "the vocabulary module does not alias GqlScalar_DateTime to TestScalars.Timestamp",
+      expect (hasLine vocabularySource
+          "def GqlDecodeScalar_DateTime : Json → Except DecodeError GqlScalar_DateTime := TestScalars.decodeTimestamp")
+        "the vocabulary module does not declare the mapped DateTime decoder",
+      expect (hasLine vocabularySource
+          "def GqlEncodeScalar_DateTime : GqlScalar_DateTime → Except String Json := TestScalars.encodeTimestamp")
+        "the vocabulary module does not declare the mapped DateTime encoder",
+      expect (vocabularySource.contains "TestScalars")
+        "the vocabulary affirmative control does not find TestScalars",
+      expect (!(operationSource.contains "TestScalars"))
+        "the operation module contains a TestScalars token",
+      expect (operationSource.contains "GqlScalar_DateTime")
+        "the operation module does not reference GqlScalar_DateTime",
+      expect (operationSource.contains "GqlDecodeScalar_DateTime")
+        "the operation module does not reference GqlDecodeScalar_DateTime",
+      expect (operationSource.contains "GqlEncodeScalar_DateTime")
+        "the operation module does not reference GqlEncodeScalar_DateTime"
+    ]
+    match collect sourceChecks with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let vocabularyOlean := directory / "ImportedVocab.olean"
+    match ← compileSource directory vocabularyPath vocabularyOlean with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let operationOlean := directory / "GeneratedProbeEvent.olean"
+    match ← compileSource directory generatedOperationPath operationOlean with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let consumer := directory / "UseImportedScalar.lean"
+    IO.FS.writeFile consumer importedScalarConsumerProgram
+    match ← runLean directory #["--run", consumer.toString] with
+    | .error message => return .error s!"the imported-scalar consumer failed: {message}"
+    | .ok (code, out, err) =>
+      if code != 0 then
+        return .error s!"the imported-scalar consumer exited {code}: {out}{err}"
+      let okLines := (out.splitOn "\n").filter fun line => line.startsWith "ok "
+      match expect (okLines.length == 4)
+          s!"the imported-scalar consumer printed {okLines.length} ok results, expected 4: {out}{err}" with
+      | .error message => return .error message
+      | .ok () => pure ()
+    let unknownMappingPath := directory / "unknown-mapping.json"
+    let malformedMappingPath := directory / "malformed-mapping.json"
+    let nonStringMappingPath := directory / "non-string-mapping.json"
+    IO.FS.writeFile unknownMappingPath sv6UnknownMemberMappingText
+    IO.FS.writeFile malformedMappingPath sv6MalformedImportMappingText
+    IO.FS.writeFile nonStringMappingPath sv6NonStringImportMappingText
+    let unknownOutput := directory / "RefusedUnknown.lean"
+    let unknownResult ← runCli #[
+      "vocabulary", schemaPath.toString, unknownOutput.toString, "ImportedVocab",
+      "--mapping", unknownMappingPath.toString]
+    let unknownWrote ← unknownOutput.pathExists
+    match checkImportRefusal "the unknown-member mapping refusal" unknownOutput
+        unknownResult unknownWrote ["bogus", "unknown member"] with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let malformedOutput := directory / "RefusedMalformed.lean"
+    let malformedResult ← runCli #[
+      "vocabulary", schemaPath.toString, malformedOutput.toString, "ImportedVocab",
+      "--mapping", malformedMappingPath.toString]
+    let malformedWrote ← malformedOutput.pathExists
+    match checkImportRefusal "the malformed-import mapping refusal" malformedOutput
+        malformedResult malformedWrote ["import", "9Bad.Module", "dotted Lean module name"] with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let nonStringOutput := directory / "RefusedNonString.lean"
+    let nonStringResult ← runCli #[
+      "vocabulary", schemaPath.toString, nonStringOutput.toString, "ImportedVocab",
+      "--mapping", nonStringMappingPath.toString]
+    let nonStringWrote ← nonStringOutput.pathExists
+    match checkImportRefusal "the non-string-import mapping refusal" nonStringOutput
+        nonStringResult nonStringWrote ["import", "must be a string"] with
+    | .error message => return .error message
+    | .ok () => pure (.ok ())
+
 def main : IO Unit := do
   let checks : List (String × IO (Except String Unit)) := [
     ("SV1 shared vocabulary across two operations", checkSharedVocabulary),
@@ -1184,7 +1489,9 @@ def main : IO Unit := do
     ("SV4 tracked fixtures regenerate byte-identically and share the vocabulary",
       checkTrackedRegeneration),
     ("SV5 enum above the constructor limit emits a string wrapper",
-      checkEnumConstructorWrapper)
+      checkEnumConstructorWrapper),
+    ("SV6 scalar mapping import compiles the generated module",
+      checkImportedScalarMapping)
   ]
   let mut failures := 0
   for (scenario, check) in checks do
