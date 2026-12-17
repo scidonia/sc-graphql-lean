@@ -464,3 +464,221 @@ absent under any name (`meta/Main.lean` absent, no `lean_exe` target, no product
 `schema-module-gen`), so the refusal protocol has no pre-change observation; the same detector
 finds `codegen/Main.lean` and `codegen/lakefile.lean:16:lean_exe codegen where` as positive
 controls. No cut was staged; the contract is pinned green on the current worktree bytes.
+
+## C3 base observation (SM14–SM18)
+
+Nominated pre-item base revision: `7ea4021be680cc16258d0a3e188df5c490db7d8e` (the C2 tip; the C3
+generated fixture modules sit uncommitted in the worktree on top of it). All base observation
+commands below ran against that revision from the repository root; no cut was staged.
+
+Worktree state observed at `7ea4021be680cc16258d0a3e188df5c490db7d8e`:
+
+- `git rev-parse HEAD` → `7ea4021be680cc16258d0a3e188df5c490db7d8e` (exit 0).
+- `git status --porcelain` →
+  ```
+  ?? fixtures/schema-module/
+  ```
+
+Absence evidence at `7ea4021be680cc16258d0a3e188df5c490db7d8e`:
+
+- `git ls-tree -r --name-only 7ea4021be680cc16258d0a3e188df5c490db7d8e -- fixtures/schema-module`
+  → no output (exit 0); the tracked fixture-module directory is absent.
+- `git show 7ea4021be680cc16258d0a3e188df5c490db7d8e:fixtures/schema-module/FixtureSchema.lean`
+  →
+  ```
+  fatal: path 'fixtures/schema-module/FixtureSchema.lean' exists on disk, but not in '7ea4021be680cc16258d0a3e188df5c490db7d8e'
+  ```
+  (exit 128).
+- `git show 7ea4021be680cc16258d0a3e188df5c490db7d8e:fixtures/schema-module/ServiceNeutralSchema.lean`
+  →
+  ```
+  fatal: path 'fixtures/schema-module/ServiceNeutralSchema.lean' exists on disk, but not in '7ea4021be680cc16258d0a3e188df5c490db7d8e'
+  ```
+  (exit 128).
+- `git grep -n -E 'FixtureSchema|ServiceNeutralSchema' 7ea4021be680cc16258d0a3e188df5c490db7d8e`
+  (exit 0) matches only check-package scaffolding that names the future modules and temp files:
+  `tests/schema-module/SchemaModuleCheck/C2.lean` (SM8–SM10 generation scenarios and embedded
+  consumer sources), `tests/schema-module/SchemaModuleCheck/Harness.lean` lines 121 and 125 (the
+  future tracked-module paths), and `tests/schema-module/schema-module.contract.md` (SM8–SM11 and
+  the contract prose). No tracked fixture schema module source matches.
+
+Detector-validity positive control (same `git ls-tree`/`git show`/`git grep` detector at the same
+base):
+
+- `git ls-tree -r --name-only 7ea4021be680cc16258d0a3e188df5c490db7d8e -- fixtures/codegen | grep 'Generated'`
+  (exit 0) finds the existing tracked generated operation modules:
+  `fixtures/codegen/Generated.lean`, `fixtures/codegen/GeneratedAbstractTypes.lean`,
+  `fixtures/codegen/GeneratedAddEvent.lean`, `fixtures/codegen/GeneratedAnonymousEvent.lean`,
+  `fixtures/codegen/GeneratedCreateIssue.lean`, `fixtures/codegen/GeneratedDirectives.lean`,
+  `fixtures/codegen/GeneratedEvent.lean`, `fixtures/codegen/GeneratedEventAdded.lean`,
+  `fixtures/codegen/GeneratedFilteredEvents.lean`, `fixtures/codegen/GeneratedListOps.lean`,
+  `fixtures/codegen/GeneratedRepositoryIssues.lean`,
+  `fixtures/codegen/GeneratedSelectedOperation.lean`,
+  `fixtures/codegen/GeneratedTournament.lean`, `fixtures/codegen/GeneratedUserCard.lean`.
+- `git ls-tree -r --name-only 7ea4021be680cc16258d0a3e188df5c490db7d8e -- meta` (exit 0) →
+  `meta/Main.lean`, `meta/SchemaModule.lean`, `meta/SchemaModule/Facts.lean`,
+  `meta/lake-manifest.json`, `meta/lakefile.lean`, `meta/lean-toolchain`.
+- `git show <base>:<path> >/dev/null` (all exit 0) for `codegen/Main.lean`,
+  `codegen/lakefile.lean`, `meta/Main.lean`, `meta/lakefile.lean`,
+  `fixtures/codegen/schema.graphql`, `fixtures/schema/introspection/service-neutral.json`, and
+  `fixtures/schema/introspection/service-neutral.graphql`.
+- `git grep -n 'schema-module-gen' 7ea4021be680cc16258d0a3e188df5c490db7d8e -- meta/Main.lean`
+  (exit 0) matches the generator usage text and argument diagnostic at lines 7, 13, 14, 15, 32,
+  33, 34, and 198.
+
+Equivalent-exposure search under another name at the same base:
+
+- `git grep -n -E 'namespace FixtureSchema|namespace ServiceNeutralSchema|def schema : GraphQL.Schema.Schema = SchemaModule.Facts.decodeOrEmpty' 7ea4021be680cc16258d0a3e188df5c490db7d8e`
+  → no output (exit 1).
+- `git ls-tree -r --name-only 7ea4021be680cc16258d0a3e188df5c490db7d8e | grep -E 'Schema\.lean$|schema-module'`
+  (exit 0) → `GraphQL/Schema.lean` and the check-package files `tests/schema-module/Main.lean`,
+  `tests/schema-module/SchemaModuleCheck/C1.lean`,
+  `tests/schema-module/SchemaModuleCheck/C2.lean`,
+  `tests/schema-module/SchemaModuleCheck/Harness.lean`,
+  `tests/schema-module/lake-manifest.json`, `tests/schema-module/lakefile.lean`,
+  `tests/schema-module/lean-toolchain`, `tests/schema-module/schema-module.contract.md`; no
+  tracked generated schema module exists.
+- `git grep -n 'def moduleSource\|schema-module' 7ea4021be680cc16258d0a3e188df5c490db7d8e -- ':!ROADMAP.md'`
+  (exit 0) matches only the generator template `meta/Main.lean:106:private def moduleSource`,
+  the generator usage/diagnostic lines in `meta/Main.lean`, `meta/SchemaModule.lean` prose,
+  `meta/lakefile.lean` package/exe names, and the check-package files. The generator template
+  emits into a caller-chosen output path; it supplies the generator, not a tracked fixture
+  module constant.
+- `git grep -n -i -E 'fixture schema module|tracked.*schema.*module|namespace.*Schema' 7ea4021be680cc16258d0a3e188df5c490db7d8e -- ':!ROADMAP.md'`
+  (exit 0) matches the `GraphQL.Schema` namespaces, the `meta/Main.lean` generated-module
+  template text, the `SchemaModuleCheck` modules, and `tests/codegen/CheckDirectives.lean`
+  prose; no tracked fixture schema module exists.
+
+The intended external boundary — the tracked generated fixture modules
+`fixtures/schema-module/FixtureSchema.lean` and
+`fixtures/schema-module/ServiceNeutralSchema.lean` and their `FixtureSchema`/
+`ServiceNeutralSchema` module constants — is absent at the base under any name, so no assertion
+red is reconstructed and no staged cut is made. The C2 generator's ability to emit equivalent
+bytes into a scratch path does not supply the tracked fixture module boundary; classification is
+`new surface`, not `red`, `prerequisite-blocked`, or `vacuous`. On the current worktree bytes
+(C3 fixture modules uncommitted on top of `7ea4021be680cc16258d0a3e188df5c490db7d8e`), SM14–SM18
+run green alongside C1+C2's sixteen cases.
+
+### SM14 — regeneration of both tracked fixture modules is byte-identical
+
+Actor: a developer regenerating the tracked fixture modules with the documented command.
+
+Boundary: `schema-module-gen sdl fixtures/codegen/schema.graphql <temp>/FixtureSchema.lean FixtureSchema`
+and `schema-module-gen introspection fixtures/schema/introspection/service-neutral.json
+<temp>/ServiceNeutralSchema.lean ServiceNeutralSchema`, plus byte comparison with
+`fixtures/schema-module/FixtureSchema.lean` and
+`fixtures/schema-module/ServiceNeutralSchema.lean`.
+
+Observable outcome: both tracked files exist and are non-empty (positive control); each
+generator invocation exits 0; the generated temp files are byte-identical
+(`IO.FS.readBinFile` equality, with non-empty generated bytes asserted) to the corresponding
+tracked files; a second regeneration of each into another temp file is also byte-identical
+(deterministic no-diff).
+
+Reachability: `new surface`.
+
+Base observation: at `7ea4021be680cc16258d0a3e188df5c490db7d8e`, `fixtures/schema-module` is
+absent from the tree (`git ls-tree` empty for the directory; `git show` fails for both module
+paths with "exists on disk, but not in ..."), so there is no tracked module to compare generated
+bytes against; the same detector finds the tracked `fixtures/codegen/Generated*.lean` modules
+and the tracked generator source `meta/Main.lean` and fixtures as positive controls. No cut was
+staged.
+
+### SM15 — both tracked fixture modules compile and carry no Lean meta import
+
+Actor: a consumer Lean package compiling the tracked fixture modules.
+
+Boundary: `lean <tracked path> -o <temp>/<Module>.olean` for both
+`fixtures/schema-module/FixtureSchema.lean` and
+`fixtures/schema-module/ServiceNeutralSchema.lean` (with `LEAN_PATH` root `graphql` and `meta`
+libraries plus the temp dir), and the tracked source `import ` lines.
+
+Observable outcome: both tracked-file compilations exit 0 without passing any
+`maxRecDepth`/`maxHeartbeats` option; for each tracked source, lines starting with `import `
+number at least one with the positive control `import SchemaModule.Facts`, every `import ` line
+is exactly `import SchemaModule.Facts`, and no import names `Lean` or a `Lean.*` module.
+
+Reachability: `new surface`.
+
+Base observation: at `7ea4021be680cc16258d0a3e188df5c490db7d8e`, both tracked module paths are
+absent from the tree (`git ls-tree ... -- fixtures/schema-module` empty; `git show` fails), so
+there is no tracked fixture module to compile; the same detector finds `meta/Main.lean`,
+`meta/SchemaModule/Facts.lean`, and the existing tracked modules as positive controls. No cut
+was staged.
+
+### SM16 — `FixtureSchema` module decodes to the fixture schema
+
+Actor: a consumer importing the compiled `FixtureSchema` module.
+
+Boundary: public constants `FixtureSchema.encoded`, `FixtureSchema.decode`,
+`FixtureSchema.schema`.
+
+Observable outcome: a consumer program importing `FixtureSchema` (and `SchemaModule.Facts`)
+compiles and runs via `lean --run`, exits 0, and prints `ok` after asserting: `encoded : String`
+is non-empty; `decode : Except String GraphQL.Schema.Schema` returns `.ok decoded`; `schema`
+equals `decoded` and equals `decodeFacts encoded`; `encodeFacts schema = encoded`;
+`schema.types.length = 8`; `schema.queryRoot = some "Query"`,
+`schema.mutationRoot = some "Mutation"`, `schema.subscriptionRoot = none`; `findType "Event"`,
+`findType "User"`, `findType "EventStatus"`, and `findType "EventFilter"` are `some`.
+
+Reachability: `new surface`.
+
+Base observation: at `7ea4021be680cc16258d0a3e188df5c490db7d8e`, the tracked
+`fixtures/schema-module/FixtureSchema.lean` and the `FixtureSchema` module constant are absent
+(`git show` fails; equivalent-exposure grep for `namespace FixtureSchema` has no match), while
+the same detector finds `meta/SchemaModule/Facts.lean` and the tracked SDL fixture
+`fixtures/codegen/schema.graphql` as positive controls. No cut was staged.
+
+### SM17 — `FixtureSchema.schema` validates operations identically to the SDL-parsed fixture schema
+
+Actor: a validator validating operations against the decoded fixture module schema and
+`GraphQL.Schema.SDL.parse fixtures/codegen/schema.graphql`.
+
+Boundary: `FixtureSchema.schema` → `GraphQL.Validation.validate` versus the SDL-parsed fixture
+schema.
+
+Observable outcome: a consumer program binds the tracked fixture SDL source parsed with
+`SDL.parse` and `FixtureSchema.schema`, then validates: valid
+`query { user(id: "1") { id name nickname } }` accepted under both; invalid
+`query { user(id: "1") { missingField } }` refused under both with equal `ValidationError` at
+the `.fields` layer; invalid `query { users(first: "ten") { id } }` refused under both with
+equal `ValidationError` at the `.fields` layer; invalid `query { event(id: "1") { id } }`
+refused under both with equal `ValidationError` at the `.fields` layer. Both operands bind to
+the tracked SDL source and the module constant, the full error value is compared, and each
+refusal is observed as a validation error rather than a parse error. The consumer prints `ok`
+and exits 0.
+
+Reachability: `new surface`.
+
+Base observation: at `7ea4021be680cc16258d0a3e188df5c490db7d8e`, `fixtures/schema-module/
+FixtureSchema.lean` and `FixtureSchema.schema` are absent (`git ls-tree` empty for the fixture
+directory; `git show` fails; the equivalent-exposure grep finds no `namespace FixtureSchema`),
+while the same detector finds `GraphQL/Schema/SDL.lean` and `fixtures/codegen/schema.graphql`
+at the same base. No cut was staged.
+
+### SM18 — `ServiceNeutralSchema` module decodes to the introspection fixture schema
+
+Actor: a consumer importing the compiled `ServiceNeutralSchema` module.
+
+Boundary: public constants `ServiceNeutralSchema.encoded`, `.decode`, `.schema`, plus validation
+agreement against `fixtures/schema/introspection/service-neutral.graphql`.
+
+Observable outcome: a consumer program importing `ServiceNeutralSchema` compiles and runs via
+`lean --run`, exits 0, and prints `ok` after asserting: `encoded : String` is non-empty; `decode`
+returns `.ok decoded`; `schema` equals `decoded` and `decodeFacts encoded`; `encodeFacts schema =
+encoded`; `schema.types.length = 18`; roots Query, Mutation, and Subscription
+(`subscriptionRoot = some "Subscription"`); parsing the SDL twin
+`fixtures/schema/introspection/service-neutral.graphql` with `SDL.parse` and validating a valid
+`query { entry(id: "1") { id name } }` (accepted under both) and an invalid
+`query { entry(id: "1") { missingField } }` (refused under both with equal `ValidationError`)
+yields identical validation outcomes under `ServiceNeutralSchema.schema` and the SDL-parsed
+twin, with each refusal a validation error rather than a parse error.
+
+Reachability: `new surface`.
+
+Base observation: at `7ea4021be680cc16258d0a3e188df5c490db7d8e`,
+`fixtures/schema-module/ServiceNeutralSchema.lean` and the `ServiceNeutralSchema` module constant
+are absent (`git show` fails; the equivalent-exposure grep for `namespace ServiceNeutralSchema`
+has no match), while the same detector finds `fixtures/schema/introspection/service-neutral.json`,
+`fixtures/schema/introspection/service-neutral.graphql`, and `meta/SchemaModule/Facts.lean` at
+the same base. No cut was staged.

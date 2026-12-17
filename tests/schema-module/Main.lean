@@ -1,6 +1,7 @@
 import SchemaModuleCheck.Harness
 import SchemaModuleCheck.C1
 import SchemaModuleCheck.C2
+import SchemaModuleCheck.C3
 
 /-!
 # The schema-module check executable
@@ -26,4 +27,5 @@ open SchemaModuleCheck
 def main : IO UInt32 := do
   let c1 ← SchemaModuleCheck.C1.cases
   let c2 ← SchemaModuleCheck.C2.cases
-  reportCases (c1 ++ c2)
+  let c3 ← SchemaModuleCheck.C3.cases
+  reportCases (c1 ++ c2 ++ c3)
