@@ -25,5 +25,7 @@ The parser is pure and total. It accepts operations, variables, selections and
 aliases, arguments, fragments, directives, every value form, and type
 references, with the specification's string rules: quoted escapes, `\uXXXX`
 escapes, combined surrogate pairs, rejected lone surrogates, and dedented block
-strings.
+strings. Under the draft fragment-arguments proposal (graphql-spec#1081),
+outside every released edition, a fragment definition may declare a parameter
+list and a fragment spread may supply an argument list.
 -/

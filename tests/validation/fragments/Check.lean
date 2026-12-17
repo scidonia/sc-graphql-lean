@@ -19,9 +19,11 @@ and fragment definitions under present, absent, and unresolved static parents;
 spread applicability, including the interface that implements the parent
 interface without an implementing object and an untyped inline fragment on an
 abstract parent with no possible object types; spread-target resolution,
-document-wide definition targeting, and duplicate fragment names; the
-fragment-spread graph's acyclicity predicate and the validator's cycle
-rejection position; and fragment-driven field merging with
+document-wide definition targeting, and duplicate fragment names; spread
+argument matching against the target fragment's parameters and unused
+parameter detection in emission order; the fragment-spread graph's acyclicity
+predicate and the validator's cycle rejection position; and fragment-driven
+field merging with
 each pair side's origin chain retained through nested comparisons, including a
 same-shape field-name conflict, a same-field argument conflict, and response
 keys shared by mutually exclusive object parents, accepted when their response
@@ -45,7 +47,8 @@ private def fragmentQueryType : ObjectTypeDefinition :=
       , { name := "result", typeRef := .named "SearchResult" }
       , { name := "container", typeRef := .named "Container" }
       , { name := "value", typeRef := .named "String" }
-      , { name := "count", typeRef := .named "Int" } ] }
+      , { name := "count", typeRef := .named "Int" }
+      , { name := "user", typeRef := .named "User" } ] }
 
 /-- An interface that no declared object implements. -/
 private def fragmentNodeType : InterfaceTypeDefinition :=
@@ -92,6 +95,14 @@ private def fragmentSearchResultType : UnionTypeDefinition :=
   { name := "SearchResult"
     members := ["Dog", "Cat"] }
 
+/-- The object type the fragment-argument cases spread onto, with the leaf
+fields those fragment bodies select. -/
+private def fragmentUserType : ObjectTypeDefinition :=
+  { name := "User"
+    fields :=
+      [ { name := "name", typeRef := .named "String" }
+      , { name := "email", typeRef := .named "String" } ] }
+
 /-- The shared schema: `Query` is the query root, `Node` and `Resource` have no
 implementing object, and `NotComposite`, `OuterMissing`, and `InnerMissing` are
 undeclared. -/
@@ -104,7 +115,8 @@ private def fragmentSchema : Schema :=
       , .object fragmentDogType
       , .object fragmentCatType
       , .object fragmentContainerType
-      , .union fragmentSearchResultType ] }
+      , .union fragmentSearchResultType
+      , .object fragmentUserType ] }
 
 /-- The shared schema with no query root. -/
 private def rootlessFragmentSchema : Schema :=
@@ -143,6 +155,50 @@ private def expectErrors
       .error s!"validation failed at the location path {repr failure.path} for `{source}`"
     | .ok errors =>
       let actual := errors.toList
+      if actual = expected then
+        .ok ()
+      else
+        .error s!"`{source}` reported {repr actual}, expected {repr expected}"
+
+/-- One fragment error observed as complete field values: the rule's
+constructor name, the full typed subject rendering, and the source position. -/
+private structure FragmentObservation where
+  rule : String
+  subject : String
+  position : SourcePosition
+deriving Repr, DecidableEq
+
+/-- The final dot-separated segment of a rendered value, which drops the module
+qualification `repr` adds to a constructor. -/
+private def lastRenderedSegment (text : String) : String :=
+  match text.splitOn "." |>.getLast? with
+  | some segment => segment
+  | none => text
+
+/-- The canonical constructor rendering of a value. -/
+private def renderedLast {α : Type} [Repr α] (value : α) : String :=
+  lastRenderedSegment s!"{repr value}"
+
+/-- Observe each error by its complete field values. -/
+private def observeFragment (error : FragmentError) : FragmentObservation :=
+  { rule := renderedLast error.rule
+    subject := renderedLast error.subject
+    position := error.position }
+
+/-- Parse `source`, validate it against `schema`, and observe that the reported
+errors have exactly the expected complete field values in order. -/
+private def expectObservedErrors
+    (schema : Schema) (source : String) (expected : List FragmentObservation) :
+    Except String Unit :=
+  match parseLocated source with
+  | .error error =>
+    .error s!"the source `{source}` did not parse: {error.message} at {repr error.position}"
+  | .ok located =>
+    match validateFragments schema located with
+    | .error failure =>
+      .error s!"validation failed at the location path {repr failure.path} for `{source}`"
+    | .ok errors =>
+      let actual := errors.toList.map observeFragment
       if actual = expected then
         .ok ()
       else
@@ -322,6 +378,64 @@ private def mutuallyExclusiveResponseShapeMismatch : Except String Unit :=
         subject := .field "x" [.inlineFragment (some "Dog")] [.inlineFragment (some "Cat")]
         position := { line := 4, column := 18 } } ]
 
+/-! ## Fragment-argument observations -/
+
+private def fragmentArgumentsAccepted : Except String Unit :=
+  expectObservedErrors fragmentSchema
+    "query Q($flag: Boolean!) {\n  user {\n    ...Card(flag: $flag)\n  }\n}\n\nfragment Card($email: Boolean! = false, $flag: Boolean! = true) on User {\n  name @skip(if: $flag)\n  email @include(if: $email)\n}"
+    []
+
+private def unknownSpreadArgumentRefused : Except String Unit :=
+  expectObservedErrors fragmentSchema
+    "query Q {\n  user {\n    ...Card(bogus: true)\n  }\n}\n\nfragment Card on User {\n  name\n}"
+    [ { rule := "spreadArgumentExists"
+        subject := "fragmentSpread \"Card\""
+        position := { line := 3, column := 13 } } ]
+
+private def duplicateSpreadArgumentRefused : Except String Unit :=
+  expectObservedErrors fragmentSchema
+    "query Q {\n  user {\n    ...Card(email: true, email: false)\n  }\n}\n\nfragment Card($email: Boolean) on User {\n  name @include(if: $email)\n}"
+    [ { rule := "duplicateSpreadArgument"
+        subject := "fragmentSpread \"Card\""
+        position := { line := 3, column := 26 } } ]
+
+private def requiredParameterRefused : Except String Unit :=
+  expectObservedErrors fragmentSchema
+    "query Q {\n  user {\n    ...A\n  }\n}\n\nfragment A($x: Boolean!) on User {\n  name\n}"
+    [ { rule := "requiredParameter"
+        subject := "fragmentSpread \"A\""
+        position := { line := 3, column := 5 } }
+    , { rule := "unusedParameter"
+        subject := "fragmentParameter \"A\" \"x\""
+        position := { line := 7, column := 12 } } ]
+
+private def spreadArgumentTypeRefused : Except String Unit :=
+  expectObservedErrors fragmentSchema
+    "query Q {\n  user {\n    ...A(x: 3)\n  }\n}\n\nfragment A($x: Boolean!) on User {\n  name @skip(if: $x)\n}"
+    [ { rule := "spreadArgumentType"
+        subject := "fragmentSpread \"A\""
+        position := { line := 3, column := 10 } } ]
+
+private def unusedParameterReportedAfterUsedFragment : Except String Unit :=
+  expectObservedErrors fragmentSchema
+    "query Q {\n  user {\n    ...A\n  }\n}\n\nfragment A($x: Boolean! = true) on User {\n  name\n}\n\nfragment Unused on User {\n  name\n}"
+    [ { rule := "fragmentUsed"
+        subject := "fragmentDefinition \"Unused\""
+        position := { line := 11, column := 1 } }
+    , { rule := "unusedParameter"
+        subject := "fragmentParameter \"A\" \"x\""
+        position := { line := 7, column := 12 } } ]
+
+private def spreadArgumentErrorBeforeApplicability : Except String Unit :=
+  expectObservedErrors fragmentSchema
+    "query Q {\n  dog {\n    ...CatFrag(bogus: true)\n  }\n}\n\nfragment CatFrag on Cat {\n  name\n}"
+    [ { rule := "spreadArgumentExists"
+        subject := "fragmentSpread \"CatFrag\""
+        position := { line := 3, column := 16 } }
+    , { rule := "spreadPossible"
+        subject := "fragmentSpread \"CatFrag\""
+        position := { line := 3, column := 5 } } ]
+
 /-! ## Check groups -/
 
 private def checkConditionsAndApplicability : List (String × Except String Unit) :=
@@ -376,6 +490,23 @@ private def checkFragmentMerge : List (String × Except String Unit) :=
       mutuallyExclusiveResponseShapeMismatch)
   ]
 
+private def checkFragmentArguments : List (String × Except String Unit) :=
+  [ ("a spread whose arguments match its target parameters and whose parameters are used is accepted",
+      fragmentArgumentsAccepted)
+  , ("a spread argument naming no parameter is refused at the argument",
+      unknownSpreadArgumentRefused)
+  , ("a repeated spread argument is refused at its second occurrence",
+      duplicateSpreadArgumentRefused)
+  , ("an omitted required parameter is refused at the spread, and an unused parameter is reported for the same fragment",
+      requiredParameterRefused)
+  , ("a spread argument literal incompatible with its parameter type is refused at the argument",
+      spreadArgumentTypeRefused)
+  , ("an unused fragment parameter is reported after unused-fragment errors",
+      unusedParameterReportedAfterUsedFragment)
+  , ("a spread with both an unknown argument and an inapplicable type condition reports the argument error first",
+      spreadArgumentErrorBeforeApplicability)
+  ]
+
 def main : IO Unit := do
   let checks : List (String × List (String × Except String Unit)) :=
     [ ("Fragment conditions and every spread resolve against valid static schema contexts",
@@ -386,6 +517,8 @@ def main : IO Unit := do
         checkSpreadGraph)
     , ("Fragment-driven field merging follows the pair and nested-selection rules",
         checkFragmentMerge)
+    , ("Spread arguments match target parameters and declared parameters are used",
+        checkFragmentArguments)
     ]
   let mut failures := 0
   for (scenario, observations) in checks do

@@ -265,6 +265,37 @@ private def checkLoc4 : List (String × Except String Unit) :=
     [ ( "the comment-prefixed layout parses through the located entry point"
       , .error s!"parseLocated failed at {describePosition error.position}: {error.message}" ) ]
 
+private def loc5Source : String :=
+  "query {\n  ...Card(email: true, flag: $flag)\n  ...Bio\n}\n\nfragment Card($email: Boolean! = false, $flag: Boolean! = true) on User {\n  name @skip(if: $flag)\n  ...Bio(show: $flag)\n}\n\nfragment Bio($show: Boolean!) on User {\n  bio\n}"
+
+/-- Scenario LOC5: fragment parameters and spread arguments anchor their token positions.
+
+Given an executable document whose query spreads `Card(email: true, flag: $flag)` and `Bio`, whose
+`Card` fragment declares the parameters `$email: Boolean! = false` and `$flag: Boolean! = true`, and
+whose `Bio` spread inside `Card` supplies `show: $flag`; when a validator calls `parseLocated`; then
+the `.parameter` paths resolve the `$` of the first parameter, its default, and the second
+parameter's named type, the spread `.argument` values resolve `true` and `$flag`, and a parameter
+index past the declared list resolves no position. -/
+private def checkLoc5 : List (String × Except String Unit) :=
+  match parseLocated loc5Source with
+  | .error error =>
+    [ ( "the source parses through the located entry point"
+      , .error s!"parseLocated failed at {describePosition error.position}: {error.message}" ) ]
+  | .ok located =>
+    [ expectPath located "the first fragment parameter is anchored at its dollar"
+        [.definition 1, .parameter 0] ⟨6, 15⟩
+    , expectPath located "the first parameter default is at its boolean keyword"
+        [.definition 1, .parameter 0, .defaultValue] ⟨6, 34⟩
+    , expectPath located "the second parameter type is at its named type"
+        [.definition 1, .parameter 1, .typeRef] ⟨6, 48⟩
+    , expectPath located "the first spread argument value is at its boolean keyword"
+        [.definition 0, .selectionSet, .selection 0, .argument 0, .value] ⟨2, 18⟩
+    , expectPath located "the second spread argument value is at its dollar"
+        [.definition 0, .selectionSet, .selection 0, .argument 1, .value] ⟨2, 30⟩
+    , expectNoPosition "a parameter index past the declared parameters resolves no position"
+        (located.positionAt? [.definition 1, .parameter 2])
+    ]
+
 def main : IO Unit := do
   let checks : List (String × List (String × Except String Unit)) :=
     [ ("LOC1 — A located document resolves executable-document paths to token positions",
@@ -272,6 +303,7 @@ def main : IO Unit := do
     , ("LOC2 — Unicode and CRLF retain source-coordinate semantics", checkLoc2)
     , ("LOC3 — Equal path suffixes under different parents remain distinct", checkLoc3)
     , ("LOC4 — Equivalent source layouts keep their own position projection", checkLoc4)
+    , ("LOC5 — Fragment parameters and spread arguments anchor their token positions", checkLoc5)
     ]
   let mut failures := 0
   for (scenario, observations) in checks do

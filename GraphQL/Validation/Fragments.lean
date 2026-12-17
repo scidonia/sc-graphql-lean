@@ -2,6 +2,7 @@ import GraphQL.Language
 import GraphQL.Schema.Type
 import GraphQL.Schema.WellFormed
 import GraphQL.Validation.Fields
+import GraphQL.Validation.Coercion
 
 /-!
 # `GraphQL.Validation.Fragments`
@@ -21,6 +22,12 @@ The validator walks the document and checks the rules that concern fragments:
 * fragment definitions have unambiguous names, every named spread resolves to
   a definition, and every definition is the target of at least one spread
   anywhere in the document, whether or not an operation reaches that spread;
+* a named spread's supplied arguments match the target fragment's parameters:
+  every required parameter is supplied, every supplied name is a declared
+  parameter and appears once, and every supplied value is compatible with the
+  parameter's declared type;
+* every declared fragment parameter is referenced in its fragment body by a
+  field argument, a directive, or a spread's forwarded argument;
 * the fragment-spread graph is acyclic; a cycle is reported at the spread that
   closes it, including cycles beneath field and inline-fragment selections and
   cycles among definitions no operation reaches;
@@ -80,6 +87,17 @@ inductive FragmentRule where
   | fragmentCycle
   /-- Fragment-contributed fields sharing a response key do not merge. -/
   | fieldMerge
+  /-- A fragment spread supplies an argument that names no declared parameter of
+  the target fragment. -/
+  | spreadArgumentExists
+  /-- A fragment spread supplies the same argument name more than once. -/
+  | duplicateSpreadArgument
+  /-- A fragment spread omits a required parameter of its target fragment. -/
+  | requiredParameter
+  /-- A supplied argument value is not coercible to the parameter's declared type. -/
+  | spreadArgumentType
+  /-- A declared fragment parameter is never referenced in its fragment body. -/
+  | unusedParameter
 deriving Repr, BEq, DecidableEq
 
 /-- One fragment form on the path from a definition's selection set to a field
@@ -108,6 +126,8 @@ inductive FragmentErrorSubject where
   chain by which the side was reached. A side written directly in an
   operation's selection set carries the empty chain. -/
   | field (responseKey : String) (firstOrigin secondOrigin : List FragmentOrigin)
+  /-- A declared fragment parameter, named by its fragment and its own name. -/
+  | fragmentParameter (fragmentName parameterName : String)
 deriving Repr, DecidableEq
 
 /-- One fragment-validation rejection: a typed rule, its subject, and the
@@ -856,6 +876,179 @@ private structure Context where
   /-- The budget for merge pair comparisons. -/
   mergeFuel : Nat
 
+/-- Whether a fragment parameter is required: non-null and without a default. -/
+private def parameterIsRequired (parameter : VariableDefinition) : Bool :=
+  match parameter.typeRef with
+  | .nonNull _ => parameter.defaultValue.isNone
+  | _ => false
+
+/-- The errors for required parameters that a spread omits, in declaration
+order. A missing required parameter is reported at the spread. -/
+private def requiredParameterErrors (context : Context) (spreadPath : List LocationStep)
+    (spread : FragmentSpread) (parameters : List VariableDefinition) :
+    Except LocationPathFailure (List FragmentError) :=
+  go parameters
+where
+  go : List VariableDefinition → Except LocationPathFailure (List FragmentError)
+    | [] => .ok []
+    | parameter :: rest => do
+      let here ←
+        if parameterIsRequired parameter &&
+            !spread.arguments.any (fun argument => argument.name == parameter.name) then do
+          let position ← positionAt context.located spreadPath
+          pure [{ rule := .requiredParameter
+                  subject := .fragmentSpread spread.name
+                  position := position }]
+        else
+          pure []
+      let there ← go rest
+      .ok (here ++ there)
+
+/-- The errors for the arguments a spread supplies: a name that is no declared
+parameter, a repeated name, and a literal incompatible with the declared
+parameter type. Each supplied error is reported at its argument's token, and a
+duplicate occurrence's value is not checked again. -/
+private def suppliedSpreadArgumentErrors (context : Context)
+    (spreadPath : List LocationStep) (spread : FragmentSpread)
+    (parameters : List VariableDefinition) :
+    Except LocationPathFailure (List FragmentError) :=
+  go 0 [] spread.arguments
+where
+  go : Nat → List String → List Argument → Except LocationPathFailure (List FragmentError)
+    | _, _, [] => .ok []
+    | index, seen, argument :: rest => do
+      let position ← positionAt context.located (spreadPath ++ [.argument index])
+      let declared? := parameters.find? fun parameter => parameter.name == argument.name
+      let unknownErrors :=
+        match declared? with
+        | none =>
+          [{ rule := .spreadArgumentExists
+             subject := .fragmentSpread spread.name
+             position := position }]
+        | some _ => []
+      let duplicate := seen.contains argument.name
+      let duplicateErrors :=
+        if duplicate then
+          [{ rule := .duplicateSpreadArgument
+             subject := .fragmentSpread spread.name
+             position := position }]
+        else
+          []
+      let typeErrors :=
+        match declared? with
+        | some parameter =>
+          if duplicate then
+            []
+          else if Coercion.valueCompatible context.schema parameter.typeRef argument.value then
+            []
+          else
+            [{ rule := .spreadArgumentType
+               subject := .fragmentSpread spread.name
+               position := position }]
+        | none => []
+      let there ← go (index + 1) (argument.name :: seen) rest
+      .ok (unknownErrors ++ duplicateErrors ++ typeErrors ++ there)
+
+/-- The argument errors of one named spread against its target fragment's
+parameters: omitted required parameters, then supplied argument errors. -/
+private def spreadArgumentErrors (context : Context) (spreadPath : List LocationStep)
+    (spread : FragmentSpread) (fragment : FragmentDefinition) :
+    Except LocationPathFailure (List FragmentError) := do
+  let required ← requiredParameterErrors context spreadPath spread fragment.parameters
+  let supplied ← suppliedSpreadArgumentErrors context spreadPath spread fragment.parameters
+  .ok (required ++ supplied)
+
+mutual
+
+/-- Every variable name referenced by a value. -/
+private def valueVariableNames : Value → List String
+  | .variable name => [name]
+  | .list values => valuesVariableNames values
+  | .object fields => objectFieldsVariableNames fields
+  | _ => []
+
+/-- Every variable name referenced by a list of values. -/
+private def valuesVariableNames : List Value → List String
+  | [] => []
+  | value :: rest => valueVariableNames value ++ valuesVariableNames rest
+
+/-- Every variable name referenced by an object literal's field values. -/
+private def objectFieldsVariableNames : List (String × Value) → List String
+  | [] => []
+  | (_, value) :: rest => valueVariableNames value ++ objectFieldsVariableNames rest
+
+end
+
+/-- Every variable name referenced by an argument list. -/
+private def argumentVariableNames : List Argument → List String
+  | [] => []
+  | argument :: rest => valueVariableNames argument.value ++ argumentVariableNames rest
+
+/-- Every variable name referenced by a directive list. -/
+private def directiveVariableNames : List Directive → List String
+  | [] => []
+  | directive :: rest =>
+    argumentVariableNames directive.arguments ++ directiveVariableNames rest
+
+/-- Every variable name referenced in a fragment body's selection set, through
+field and spread arguments, directives, and nested selections. -/
+private def selectionSetVariableNames : List Selection → List String
+  | [] => []
+  | .field _ _ arguments directives selectionSet :: rest =>
+    argumentVariableNames arguments ++ directiveVariableNames directives ++
+      (match selectionSet with
+       | none => []
+       | some inner => selectionSetVariableNames inner) ++
+      selectionSetVariableNames rest
+  | .inlineFragment _ directives inner :: rest =>
+    directiveVariableNames directives ++ selectionSetVariableNames inner ++
+      selectionSetVariableNames rest
+  | .fragmentSpread spread :: rest =>
+    argumentVariableNames spread.arguments ++ directiveVariableNames spread.directives ++
+      selectionSetVariableNames rest
+
+mutual
+
+/-- The errors for fragment definitions whose parameters no reference in their
+body uses, in definition and declaration order. A parameter is used by a field
+argument, a directive, or a spread's forwarded argument. -/
+private def unusedParameterErrorsGo (context : Context) :
+    List (Nat × FragmentDefinition) → Except LocationPathFailure (List FragmentError)
+  | [] => .ok []
+  | (index, fragment) :: rest => do
+    let used := selectionSetVariableNames fragment.selectionSet
+    let here ← unusedParameterErrorsForFragment context index fragment used 0
+      fragment.parameters
+    let there ← unusedParameterErrorsGo context rest
+    .ok (here ++ there)
+
+/-- The unused-parameter errors of one fragment definition, in declaration
+order, each reported at its parameter's own token. -/
+private def unusedParameterErrorsForFragment (context : Context) (index : Nat)
+    (fragment : FragmentDefinition) (used : List String) :
+    Nat → List VariableDefinition → Except LocationPathFailure (List FragmentError)
+  | _, [] => .ok []
+  | parameterIndex, parameter :: rest => do
+    let here ←
+      if used.contains parameter.name then
+        pure []
+      else do
+        let position ← positionAt context.located
+          [.definition index, .parameter parameterIndex]
+        pure [{ rule := .unusedParameter
+                subject := .fragmentParameter fragment.name parameter.name
+                position := position }]
+    let there ← unusedParameterErrorsForFragment context index fragment used
+      (parameterIndex + 1) rest
+    .ok (here ++ there)
+
+end
+
+/-- The unused-parameter errors for every fragment definition in the document. -/
+private def unusedParameterErrors (context : Context) :
+    Except LocationPathFailure (List FragmentError) :=
+  unusedParameterErrorsGo context context.fragments
+
 /-- The errors for named spreads whose target the document does not define, in
 document and source order. -/
 private def spreadTargetErrors (context : Context) :
@@ -1062,20 +1255,23 @@ private def validateSelection (context : Context) :
     | .fragmentSpread spread =>
       match findFragment context.fragments spread.name with
       | none => .ok []
-      | some (_, fragment) =>
-        if isCompositeTypeName context.schema fragment.typeCondition then
-          match parentType with
-          | some parent =>
-            if spreadPossible context.schema parent fragment.typeCondition then
-              .ok []
-            else do
-              let position ← positionAt context.located path
-              .ok [{ rule := .spreadPossible
-                     subject := .fragmentSpread spread.name
-                     position := position }]
-          | none => .ok []
-        else
-          .ok []
+      | some (_, fragment) => do
+        let argumentErrors ← spreadArgumentErrors context path spread fragment
+        let applicabilityErrors ←
+          if isCompositeTypeName context.schema fragment.typeCondition then
+            match parentType with
+            | some parent =>
+              if spreadPossible context.schema parent fragment.typeCondition then
+                pure []
+              else do
+                let position ← positionAt context.located path
+                pure [{ rule := .spreadPossible
+                        subject := .fragmentSpread spread.name
+                        position := position }]
+            | none => pure []
+          else
+            pure []
+        .ok (argumentErrors ++ applicabilityErrors)
 
 end
 
@@ -1165,10 +1361,12 @@ earlier error are removed, in this emission order:
 2. each definition's fragment checks in document order: a fragment
    definition's type condition, then each selection set's fragment-driven
    merge conflicts followed by each selection's inline condition, spread
-   applicability, and nested checks;
+   argument matching, spread applicability, and nested checks;
 3. the fragment-spread graph's cycle closures in discovery order;
 4. fragment definitions that repeat an earlier name;
-5. fragment definitions that no spread targets.
+5. fragment definitions that no spread targets;
+6. fragment parameters that no reference in their fragment body uses, in
+   definition and parameter order.
 
 A position lookup that fails for a path the traversal generated is returned as
 a `LocationPathFailure` instead. -/
@@ -1191,8 +1389,10 @@ def validateFragments (schema : Schema) (located : LocatedDocument) :
   let cycleErrors ← cycleErrorsOf context
   let duplicateErrors ← duplicateFragmentNameErrors context
   let unusedErrors ← unusedFragmentErrors context
+  let unusedParameterErrorsList ← unusedParameterErrors context
   .ok (dedupeErrors
-    (targetErrors ++ definitionErrors ++ cycleErrors ++ duplicateErrors ++ unusedErrors)).toArray
+    (targetErrors ++ definitionErrors ++ cycleErrors ++ duplicateErrors ++ unusedErrors ++
+      unusedParameterErrorsList)).toArray
 
 /-! ## Acceptance of field-only documents -/
 
@@ -1563,6 +1763,12 @@ private theorem unusedFragmentErrors_eq_ok (context : Context)
   rw [h]
   rfl
 
+private theorem unusedParameterErrors_eq_ok (context : Context)
+    (h : context.fragments = []) :
+    unusedParameterErrors context = .ok [] := by
+  unfold unusedParameterErrors unusedParameterErrorsGo
+  rw [h]
+
 private theorem mergeConflicts_eq_ok (schema : Schema) (located : LocatedDocument)
     (collectFuel mergeFuel : Nat) (fields : List MergedField)
     (h : ∀ field ∈ fields, field.origins = [] ∧ fieldOnlySelectionSet field.selectionSet) :
@@ -1704,21 +1910,25 @@ theorem validateFragments_ok_of_no_fragments (schema : Schema) (located : Locate
     let cycleErrors ← cycleErrorsOf context
     let duplicateErrors ← duplicateFragmentNameErrors context
     let unusedErrors ← unusedFragmentErrors context
+    let unusedParameterErrorsList ← unusedParameterErrors context
     .ok (dedupeErrors
-      (targetErrors ++ definitionErrors ++ cycleErrors ++ duplicateErrors ++ unusedErrors)).toArray)
+      (targetErrors ++ definitionErrors ++ cycleErrors ++ duplicateErrors ++ unusedErrors ++
+        unusedParameterErrorsList)).toArray)
     = .ok #[]
   have htarget : spreadTargetErrors context = .ok [] := spreadTargetErrors_eq_ok context rfl
   have hcycle : cycleErrorsOf context = .ok [] := cycleErrorsOf_eq_ok context rfl
   have hduplicate : duplicateFragmentNameErrors context = .ok [] :=
     duplicateFragmentNameErrors_eq_ok context rfl
   have hunused : unusedFragmentErrors context = .ok [] := unusedFragmentErrors_eq_ok context rfl
+  have hunusedParameters : unusedParameterErrors context = .ok [] :=
+    unusedParameterErrors_eq_ok context rfl
   have hdefs : validateDefinitions context
       (8 * (located.document.definitions.length + documentSelectionCount located.document + 1) + 8)
       0 located.document.definitions = .ok [] :=
     validateDefinitions_eq_ok context
       (8 * (located.document.definitions.length + documentSelectionCount located.document + 1) + 8)
       rfl 0 located.document.definitions hope hfrag
-  simp [bindOk, htarget, hcycle, hduplicate, hunused, hdefs]
+  simp [bindOk, htarget, hcycle, hduplicate, hunused, hunusedParameters, hdefs]
   rfl
 
 end GraphQL.Validation
