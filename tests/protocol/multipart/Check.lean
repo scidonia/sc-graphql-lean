@@ -524,6 +524,92 @@ private def checkMappingAndClassification : Except String Unit :=
     , checkNonMultipartClassifications
     , checkMalformedClassifications ]
 
+/-! ## MP6 — whole-body convenience and accept constant -/
+
+/-- One response carrying the quoted-boundary multipart Content-Type and the given body bytes. -/
+private def responseWithMultipartBody (body : ByteArray) : _root_.Http.Response :=
+  { status := { code := 200 }, headers := #[quotedBoundaryContentType], body := body }
+
+/-- The composition `readResponse` must equal: boundary extraction, reader initialisation, one
+`feed` of the whole body, then `finish`. -/
+private def readResponseByComposition (response : _root_.Http.Response) :
+    Except GraphQL.Protocol.Multipart.FrameError (Array GraphQL.Protocol.Multipart.Payload) := do
+  let boundary ← GraphQL.Protocol.Multipart.boundaryOf? response
+  let reader := GraphQL.Protocol.Multipart.Reader.initial boundary
+  let (reader, first) ← GraphQL.Protocol.Multipart.Reader.feed reader response.body
+  let (_, rest) ← GraphQL.Protocol.Multipart.Reader.finish reader
+  return first ++ rest
+
+/-- `readResponse` over the MP1 response returns the composition's payload array and the same
+merge state. -/
+private def checkReadResponseMatchesComposition : Except String Unit := do
+  let response := responseWithMultipartBody multipartBodyText.toUTF8
+  let composed ←
+    match readResponseByComposition response with
+    | .ok payloads => pure payloads
+    | .error error => throw s!"composition refused the MP1 response with {repr error}"
+  let read ←
+    match GraphQL.Protocol.Multipart.readResponse response with
+    | .ok payloads => pure payloads
+    | .error error => throw s!"readResponse refused the MP1 response with {repr error}"
+  if read != composed then
+    throw s!"readResponse returned {describePayloads read}, composition returned {describePayloads composed}"
+  let composedState ←
+    match GraphQL.Protocol.Multipart.merge composed with
+    | .ok state => pure state
+    | .error error => throw s!"merge of the composition refused with {repr error}"
+  let readState ←
+    match GraphQL.Protocol.Multipart.merge read with
+    | .ok state => pure state
+    | .error error => throw s!"merge of readResponse refused with {repr error}"
+  if readState != composedState then
+    throw "merge of readResponse produced a different state than merge of the composition"
+
+/-- `readResponse` over the truncated MP1 response refuses with the same `FrameError` the
+composition refuses with, and that error is `truncated`. -/
+private def checkReadResponseTruncatedParity : Except String Unit := do
+  let response := responseWithMultipartBody truncatedBody.toUTF8
+  let read := GraphQL.Protocol.Multipart.readResponse response
+  let composed := readResponseByComposition response
+  match read, composed with
+  | .error readError, .error composedError =>
+    if readError != composedError then
+      throw s!"readResponse refused with {repr readError}, composition refused with {repr composedError}"
+    match readError with
+    | .truncated _ => pure ()
+    | _ => throw s!"both entry points refused with {repr readError}, expected truncated"
+  | .ok readPayloads, .ok composedPayloads =>
+    throw s!"both accepted the truncated body: readResponse {describePayloads readPayloads}, composition {describePayloads composedPayloads}"
+  | .ok readPayloads, .error composedError =>
+    throw s!"readResponse accepted the truncated body as {describePayloads readPayloads}, composition refused with {repr composedError}"
+  | .error readError, .ok composedPayloads =>
+    throw s!"readResponse refused the truncated body with {repr readError}, composition accepted it as {describePayloads composedPayloads}"
+
+/-- `accept` equals `multipartMediaType` and equals the parsed `Accept` value `postRequest`
+writes for the fixed mapping request. -/
+private def checkAcceptBinding : Except String Unit := do
+  let accepted := GraphQL.Protocol.Multipart.accept
+  if accepted != GraphQL.Protocol.Multipart.multipartMediaType then
+    throw s!"accept was {repr accepted}, multipartMediaType was {repr GraphQL.Protocol.Multipart.multipartMediaType}"
+  let sent := GraphQL.Protocol.Multipart.postRequest mappingEndpoint mappingRequest
+  match mappingHeaderValue? sent.headers "Accept" with
+  | none => throw "the multipart POST carries no Accept header"
+  | some wire =>
+    if accepted != wire then
+      throw s!"accept was {repr accepted}, the postRequest Accept header was {repr wire}"
+
+/-- Actor: a Lean package consumer holding a complete `Http.Response` and the mapping's public
+constants. Boundary: `Multipart.readResponse` and `Multipart.accept`, bound against the
+`boundaryOf?` + `Reader.initial`/`feed`/`finish` composition and against the wire `Accept` value
+`postRequest` writes. Outcome: `readResponse` over the MP1 response yields the composition's
+payload array and merge state, refuses a truncated body with the composition's same `truncated`
+`FrameError`, and `accept` equals `multipartMediaType` and the POST's parsed `Accept` value. -/
+private def checkReadResponseAndAccept : Except String Unit :=
+  combineAssertions
+    [ checkReadResponseMatchesComposition
+    , checkReadResponseTruncatedParity
+    , checkAcceptBinding ]
+
 /-! ## Entry point -/
 
 private def report (label : String) (result : Except String Unit) : IO Bool := do
@@ -542,12 +628,14 @@ unsafe def main : IO Unit := do
   let payloadResult := checkPayloadDiagnostics
   let byteAtATimeResult := checkByteAtATime
   let mappingResult := checkMappingAndClassification
+  let readResponseResult := checkReadResponseAndAccept
   let orderedOk ← report "OrderedPayloadsAndMerge" orderedResult
   let framingOk ← report "FramingDiagnostics" framingResult
   let payloadOk ← report "PayloadDiagnostics" payloadResult
   let byteAtATimeOk ← report "ByteAtATimeFeeding" byteAtATimeResult
   let mappingOk ← report "HttpMappingAndClassification" mappingResult
-  if orderedOk && framingOk && payloadOk && byteAtATimeOk && mappingOk then
+  let readResponseOk ← report "ReadResponseAndAccept" readResponseResult
+  if orderedOk && framingOk && payloadOk && byteAtATimeOk && mappingOk && readResponseOk then
     IO.println "all multipart protocol checks passed"
   else
     IO.println "multipart protocol checks failed"
