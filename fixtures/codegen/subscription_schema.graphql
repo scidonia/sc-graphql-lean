@@ -1,0 +1,19 @@
+enum EventStatus {
+  SCHEDULED
+  LIVE
+  CONCLUDED
+}
+
+type Event {
+  id: ID!
+  title: String!
+  status: EventStatus!
+}
+
+type Query {
+  event(id: ID!): Event
+}
+
+type Subscription {
+  eventAdded(status: EventStatus!): Event
+}
