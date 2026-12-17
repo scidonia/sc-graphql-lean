@@ -21,7 +21,7 @@ theorem wellFormed_implies_typeReferencesWellFormed
   have hTypeReferenceErrors : schema.typeReferenceErrors = [] := by
     rw [Schema.errors] at hErrors
     simp only [List.append_eq_nil_iff] at hErrors
-    rcases hErrors with ⟨⟨⟨⟨⟨⟨_, hTref⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+    rcases hErrors with ⟨⟨⟨⟨⟨⟨⟨_, hTref⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
     exact hTref
   rw [Schema.typeReferencesWellFormed, hTypeReferenceErrors]
   rfl

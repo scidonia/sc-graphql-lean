@@ -1,10 +1,14 @@
 # Type-system directive applications
 
-Boundary: one invocation of the schema well-formedness entry — `Schema.directiveApplicationErrors`
-and `Schema.errors`, asserted together by the check's `expectDirectiveErrors` helper, or
-`Schema.errors` alone, or `Schema.wellFormed` — over an inline programmatically constructed
-`Schema`. The actor is a downstream Lean module client that imports `GraphQL.Schema.Type` and
-`GraphQL.Schema.WellFormed`.
+Boundary: one invocation of the schema well-formedness entry — `Schema.directiveApplicationErrors`,
+`Schema.directiveArgumentErrors`, and `Schema.errors`, asserted together by the check's
+`expectDirectiveErrors`/`expectDirectiveArgumentErrors` helpers, or `Schema.errors`, or
+`Schema.wellFormed` — over an inline programmatically constructed `Schema`. The actor is a
+downstream Lean module client that imports `GraphQL.Schema.Type` and `GraphQL.Schema.WellFormed`.
+A resolved application's arguments are checked against its effective definition: an unknown
+argument name, a repeated argument name, an omitted required argument (a non-null type without a
+default), and an incompatible constant literal are each reported. A variable inside an applied
+directive's argument is not a schema default and is not type-checked here.
 
 A directive application attached to a type-system site is resolved against its effective directive
 definition: the schema's own declaration when it declares one under that name, and otherwise the
@@ -24,10 +28,11 @@ directives is visited in declaration order.
 ### G1C1
 
 Boundary action: `Schema.errors` is invoked once for a schema that applies the built-in directives at
-their specification locations: `@specifiedBy` on scalar `DateTime`; `@deprecated` on the fields and
-arguments of object `Query` and interface `Node`, on enum value `MEMBER` of `Role`, on input field
-`legacy` of `Filter`, and on the argument and definition itself of directive definition `auth`; and
-`@oneOf` on input object `Filter`.
+their specification locations: `@specifiedBy(url: "https://example.test")` on scalar `DateTime`;
+`@deprecated` — bare, since its `reason` argument has a default — on the fields and arguments of
+object `Query` and interface `Node`, on enum value `MEMBER` of `Role`, on input field `legacy` of
+`Filter`, and on the argument and definition itself of directive definition `auth`; and `@oneOf` on
+input object `Filter`.
 
 Then: the schema errors are empty (zero errors).
 
@@ -94,7 +99,8 @@ Then: both report exactly `[.directiveApplication "deprecated" .fieldDefinition 
 ### G1C10
 
 Boundary action: `Schema.directiveApplicationErrors` and `Schema.errors` are invoked once for a
-schema whose scalar `DateTime` applies `@specifiedBy` twice.
+schema whose scalar `DateTime` applies `@specifiedBy` twice; the two `@specifiedBy` applications
+each supply `url: "https://example.test"`.
 
 Then: both report exactly `[.directiveApplication "specifiedBy" .scalar .repeated]`.
 
@@ -137,7 +143,8 @@ Boundary action: `Schema.directiveApplicationErrors` and `Schema.errors` are inv
 schema that applies `@specifiedBy` at all fourteen type-system sites: the schema definition; object
 `Query`, its field `f`, and that field's argument `a`; interface `Node`, its field `g`, and that
 field's argument `b`; union `Result`; enum `Role` and its value `ADMIN`; input object `Filter` and
-its input field `x`; directive definition `mark` and its argument `y`.
+its input field `x`; directive definition `mark` and its argument `y`. The application `app` is
+`@specifiedBy(url: "https://example.test")` at every site.
 
 Then: both report exactly fourteen misplaced errors in declaration order, each of the form
 `.directiveApplication "specifiedBy" <location> .misplaced`, with locations in this order:
@@ -148,8 +155,8 @@ Then: both report exactly fourteen misplaced errors in declaration order, each o
 ### G1C16
 
 Boundary action: `Schema.errors` is invoked once for a schema whose object `Query` has field `lookup`
-with argument `token` defaulting to the variable `token` and with `@skip` applied on the field, and
-whose input objects `First` and `Second` reference each other through required singular fields
+with argument `token` defaulting to the variable `token` and with the field application
+`@skip(if: true)`, and whose input objects `First` and `Second` reference each other through required singular fields
 (`First.second: Second!` and `Second.first: First!`).
 
 Then: the schema errors are exactly
@@ -164,3 +171,87 @@ Boundary action: `Schema.wellFormed` is invoked once for a schema whose object `
 
 Then: `Schema.wellFormed` is true; a variable inside an applied directive's argument is not a schema
 default, and `@deprecated` is valid at the field-definition location.
+
+### G1D1
+
+Boundary action: `Schema.directiveApplicationErrors`, `Schema.directiveArgumentErrors`, and
+`Schema.errors` are invoked once for a schema whose scalar `DateTime` applies `@specifiedBy` with
+no arguments.
+
+Then: the directive-application errors are empty, and the directive-argument errors and schema
+errors are exactly `[.directiveArgument "specifiedBy" "url" .missingRequired]`.
+
+### G1D2
+
+Boundary action: `Schema.directiveApplicationErrors`, `Schema.directiveArgumentErrors`, and
+`Schema.errors` are invoked once for a schema whose object `Holder` applies
+`@deprecated(reason: "a", reason: "b")` on its field `id` of type `String`.
+
+Then: the directive-application errors are empty, and the directive-argument errors and schema
+errors are exactly `[.directiveArgument "deprecated" "reason" .duplicate]`.
+
+### G1D3
+
+Boundary action: `Schema.directiveApplicationErrors`, `Schema.directiveArgumentErrors`, and
+`Schema.errors` are invoked once for a schema whose input object `Filter` applies
+`@oneOf(extra: true)`.
+
+Then: the directive-application errors are empty, and the directive-argument errors and schema
+errors are exactly `[.directiveArgument "oneOf" "extra" .unknown]`.
+
+### G1D4
+
+Boundary action: `Schema.directiveApplicationErrors`, `Schema.directiveArgumentErrors`, and
+`Schema.errors` are invoked once for a schema whose object `Holder` applies
+`@deprecated(reason: "use current", since: "1.0")` on its field `id` of type `String`.
+
+Then: the directive-application errors are empty, and the directive-argument errors and schema
+errors are exactly `[.directiveArgument "deprecated" "since" .unknown]`.
+
+### G1D5
+
+Boundary action: `Schema.directiveApplicationErrors`, `Schema.directiveArgumentErrors`, and
+`Schema.errors` are invoked once for a schema whose scalar `DateTime` applies
+`@specifiedBy(url: 3)`.
+
+Then: the directive-application errors are empty, and the directive-argument errors and schema
+errors are exactly `[.directiveArgument "specifiedBy" "url" .incompatibleType]`.
+
+### G1D6
+
+Boundary action: `Schema.directiveApplicationErrors`, `Schema.directiveArgumentErrors`, and
+`Schema.errors` are invoked once for a schema declaring
+`@limit(count: Int!, label: String, unit: String! = "items")` with locations `[.fieldDefinition]`
+and applying `@limit(label: 3, extra: true)` to field `items` of object `Query`.
+
+Then: the directive-application errors are empty, and the directive-argument errors and schema
+errors are exactly
+`[.directiveArgument "limit" "count" .missingRequired, .directiveArgument "limit" "label" .incompatibleType, .directiveArgument "limit" "extra" .unknown]`
+in that order.
+
+### G1D7
+
+Boundary action: `Schema.directiveApplicationErrors`, `Schema.directiveArgumentErrors`, and
+`Schema.errors` are invoked once for a schema declaring `@tag(label: String, count: Int! = 1)` with
+locations `[.fieldDefinition]` and applying `@tag(label: "x", count: 2)` to field `id` of object
+`Holder`.
+
+Then: all three report zero errors.
+
+### G1D8
+
+Boundary action: `Schema.directiveApplicationErrors`, `Schema.directiveArgumentErrors`, and
+`Schema.errors` are invoked once for a schema declaring `@specifiedBy(url: Int!)` with locations
+`[.scalar]` and applying `@specifiedBy(url: 3)` to scalar `DateTime`.
+
+Then: all three report zero errors — the declared argument list replaces the built-in definition's
+argument list entirely.
+
+### G1D9
+
+Boundary action: `Schema.errors` is invoked once for the G1C16 schema shape with a bare `@skip`
+application on field `lookup` of object `Query` instead of `@skip(if: true)`.
+
+Then: the schema errors are exactly
+`[.nonConstantDefault "token", .directiveApplication "skip" .fieldDefinition .misplaced, .directiveArgument "skip" "if" .missingRequired, .requiredInputCycle ["First", "Second", "First"]]`
+in that order.
