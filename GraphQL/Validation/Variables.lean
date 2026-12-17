@@ -500,17 +500,6 @@ private def findDeclaration
     (definitions : List VariableDefinition) (name : String) : Option VariableDefinition :=
   definitions.find? fun definition => definition.name == name
 
-/-- The built-in `@skip` and `@include` definitions, which a schema need not
-declare. Each takes `if: Boolean!`. A schema declaration of the same name
-takes precedence over this fallback. -/
-private def builtinDirective? (name : String) : Option DirectiveDefinition :=
-  if name == "skip" || name == "include" then
-    some
-      { name := name
-        arguments := [{ name := "if", typeRef := .nonNull (.named "Boolean") }] }
-  else
-    none
-
 /-- Collect the variable references of a value, given the expected input type
 of its location, whether the nearest argument or input-object field supplies a
 default, and whether the reference would be a `@oneOf` direct field.
@@ -588,9 +577,9 @@ where
           false
       here ++ go (index + 1) rest
 
-/-- Collect the variable references of a directive list. A declared directive
-supplies its argument types; the built-in `@skip` and `@include` definitions
-stand in when the schema does not declare them. An unknown directive or an
+/-- Collect the variable references of a directive list. A directive's
+effective definition supplies its argument types, whether declared by the
+schema or one of the specification's built-ins. An unknown directive or an
 undeclared argument carries no type, but its value is still traversed. -/
 private def collectDirectiveUses
     (schema : Schema) (basePath : List LocationStep) (directives : List Directive) :
@@ -600,12 +589,8 @@ where
   go : Nat → List Directive → List VariableUse
     | _, [] => []
     | index, directive :: rest =>
-      let definition? :=
-        match schema.findDirectiveDefinition directive.name with
-        | some definition => some definition
-        | none => builtinDirective? directive.name
       let declared :=
-        match definition? with
+        match effectiveDirectiveDefinition schema directive.name with
         | some definition => definition.arguments
         | none => []
       collectArgumentUses schema (basePath ++ [.directive index]) directive.arguments declared

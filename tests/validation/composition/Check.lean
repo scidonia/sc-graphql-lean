@@ -323,6 +323,15 @@ private def acceptedDocument : Except String Unit :=
     (.ok ())
     none
 
+private def builtinDirectivePlacementAccepted : Except String Unit :=
+  expectComposed compositionSchema
+    "query {\n  lookup(a: 1) @skip(if: false) @include(if: true)\n  holder @skip(if: false) {\n    ok\n    ...F @skip(if: false) @include(if: true)\n    ... on Holder @include(if: true) { ok }\n  }\n}\nfragment F on Holder { ok }"
+    { fields := .empty
+      variables := .empty
+      fragments := .empty }
+    (.ok ())
+    none
+
 /-! ## Unresolved location paths -/
 
 private def unresolvedFieldFailure : ValidationError :=
@@ -386,6 +395,8 @@ private def checkLayerPriority : List (String × Except String Unit) :=
       crossChainPriorityRejected)
   , ("a document every layer accepts returns `.ok ()`",
       acceptedDocument)
+  , ("an operation applying @skip and @include on fields, a fragment spread, and an inline fragment is accepted",
+      builtinDirectivePlacementAccepted)
   ]
 
 private def checkLocationPaths : List (String × Except String Unit) :=
