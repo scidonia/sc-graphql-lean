@@ -1,0 +1,44 @@
+# Outside every release: fragment arguments (graphql-spec#1081), and which
+# variables a selection reads. The request's $show is true. Under `user`,
+# Outer is spread without an argument, so its own $show has no value, and
+# still hides the request's: passed on to Inner, it leaves Inner's $show
+# its default, false, and `email` isn't collected. `email` is inside an
+# inline fragment, which reads the variables of the fragment it is written
+# in. Under `viewer`, the spread's own @skip is read where the spread is
+# written, in the operation, so the spread is skipped; its arguments are
+# then never coerced, and the null that Inner's Non-Null $show would refuse
+# raises nothing. The fixture cites no section, and the kit reports its
+# failures under the informational fragmentArguments check.
+# maxListLength: 0
+
+type Query {
+  user: User
+  viewer: User
+}
+
+type User {
+  name: String
+  email: String
+  bio: String
+}
+
+query ($show: Boolean! = true) {
+  user {
+    ...Outer
+  }
+  viewer {
+    bio
+    ...Outer(show: null) @skip(if: $show)
+  }
+}
+
+fragment Outer($show: Boolean) on User {
+  name
+  ...Inner(show: $show)
+}
+
+fragment Inner($show: Boolean! = false) on User {
+  ... on User {
+    email @include(if: $show)
+  }
+}

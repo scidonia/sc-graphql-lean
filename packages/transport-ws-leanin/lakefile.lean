@@ -26,7 +26,7 @@ portable: a consumer inherits the git pins rather than a path into a build direc
 -/
 
 package «transport-ws-leanin» where
-  version := v!"0.1.0"
+  version := v!"0.2.0"
   description := "The graphql-transport-ws driver over the websocket-leanin client."
   license := "Apache-2.0"
   fixedToolchain := true

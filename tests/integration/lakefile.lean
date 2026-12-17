@@ -12,7 +12,7 @@ compiled from the tracked `fixtures/codegen/Generated.lean` source, which stays 
 -/
 
 package integration where
-  version := v!"0.1.0"
+  version := v!"0.2.0"
   description := "End-to-end GraphQL-over-HTTP evidence for a generated operation."
   license := "Apache-2.0"
   fixedToolchain := true

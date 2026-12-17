@@ -1,0 +1,8 @@
+query GetTournament($status: EventStatus, $requiredStatus: EventStatus!) {
+  events(status: $status, requiredStatus: $requiredStatus) {
+    id
+    status
+    previousStatus
+    statusHistory
+  }
+}

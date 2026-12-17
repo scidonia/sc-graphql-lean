@@ -14,7 +14,7 @@ libraries the pinned TLS bridge wrapped by that client needs at link time.
 -/
 
 package «transport-ws-leanin-check» where
-  version := v!"0.1.0"
+  version := v!"0.2.0"
   description := "Loopback evidence for the graphql-transport-ws LeanIn adapter."
   license := "Apache-2.0"
   fixedToolchain := true

@@ -112,3 +112,5 @@ def GqlEncodeVariables_GetUser (gqlVariables : GqlVariables_GetUser) :
 def GqlDecode_GetUser (gqlJson : Json) :
     Except DecodeError (Response GqlObject_0) :=
   decodeResponse GqlDecodeObject_0 gqlJson
+
+def gqlDocument : String := "query GetUser($id: ID!, $withNickname: Boolean!, $limit: Int! = 10, $status: String) {\n  user(id: $id) {\n    id\n    displayName: name\n    nickname @include(if: $withNickname)\n    friends {\n      id\n      displayName: name\n    }\n    pal: bestFriend {\n      id\n    }\n  }\n  users(first: $limit, status: $status) {\n    id\n  }\n}"

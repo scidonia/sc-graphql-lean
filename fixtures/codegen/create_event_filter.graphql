@@ -1,0 +1,6 @@
+query GetFilteredEvents($filter: EventFilter!, $alt: EventWindow) {
+  filterEvents(filter: $filter, alt: $alt) {
+    id
+    status
+  }
+}

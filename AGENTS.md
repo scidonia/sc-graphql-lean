@@ -24,9 +24,18 @@
 
 - A check lives under `tests/<area>/` and is run with
   `nix develop "path:$PWD" -c lake env lean --run tests/<area>/Check.lean`.
-- The codegen check is the exception: build `codegen` (`lake -d codegen build`), compile
-  `fixtures/codegen/Generated.lean` into a directory on `LEAN_PATH`, then run the check, which
-  invokes `codegen/.lake/build/bin/codegen`. The stock command above cannot resolve `Generated`.
+- The codegen check is the exception: build `codegen` (`lake -d codegen build`), compile the
+  tracked generated modules `fixtures/codegen/Generated*.lean` into a directory `<dir>` on
+  `LEAN_PATH` (for example `LEAN_PATH="$PWD/.lake/build/lib/lean" lean -o <dir>/Generated.olean
+  fixtures/codegen/Generated.lean`), then run each matching check file with `<dir>` and the root
+  build on `LEAN_PATH` (`LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean" lean --run
+  tests/codegen/CheckEvent.lean`). The nine pairs are `Generated`/`Check`, `Event`/`CheckEvent`,
+  `Tournament`/`CheckTournament`, `ListOps`/`CheckListOps`,
+  `FilteredEvents`/`CheckFilteredEvents`, `AddEvent`/`CheckAddEvent`,
+  `AbstractTypes`/`CheckAbstractTypes`, `RepositoryIssues`/`CheckRepositoryIssues`, and
+  `CreateIssue`/`CheckCreateIssue`. The checks invoke
+  `codegen/.lake/build/bin/codegen`; `Check.lean` also compile-verifies every tracked generated
+  module itself. The stock command above cannot resolve `Generated`.
 - The integration check is a second exception: `tests/integration` is its own Lake package whose
   default target is the `integration-check` executable. Build it with
   `nix develop "path:$PWD" -c lake -d tests/integration build`, then run
@@ -60,6 +69,15 @@
   `tests/service/.lake/build/bin/service-check` from the repository root or from the package
   directory; the check compiles the tracked `fixtures/service/peer.c` with `cc` and starts it
   on `127.0.0.1`.
+- The codegen-corpus check is an eighth exception: `tests/codegen-corpus` is its own Lake
+  package whose default target is the `codegen-corpus-check` executable. Build it with
+  `nix develop "path:$PWD" -c lake -d tests/codegen-corpus build`, then run
+  `nix develop "path:$PWD" -c ./tests/codegen-corpus/.lake/build/bin/codegen-corpus-check` from
+  the repository root, because the check reads `fixtures/codegen-corpus/` by relative path and
+  needs the built `graphql` and `codegen` libraries on its sample-compilation path (root
+  `lake build` and `lake -d codegen build` first). Three standalone contract files beside it
+  (`ProvenanceContract.lean`, `CorpusContract.lean`, `CompileContract.lean`) run with
+  `nix develop "path:$PWD" -c lake env lean --run tests/codegen-corpus/<file>`.
 - A check names the actor, the boundary, and the observable outcome. It exits nonzero on a
   mismatch and prints one result per case.
 - A public route is proved by an executed check over its public entry point. A build or a type

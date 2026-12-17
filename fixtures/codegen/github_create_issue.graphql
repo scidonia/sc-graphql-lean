@@ -1,0 +1,12 @@
+mutation CreateIssue($input: CreateIssueInput!) {
+  createIssue(input: $input) {
+    clientMutationId
+    issue {
+      id
+      number
+      title
+      url
+      createdAt
+    }
+  }
+}

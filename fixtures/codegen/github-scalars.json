@@ -1,0 +1,14 @@
+[
+  {
+    "name": "DateTime",
+    "leanType": "String",
+    "decoder": "asString",
+    "encoder": "fun gqlValue => .ok (Json.str gqlValue)"
+  },
+  {
+    "name": "URI",
+    "leanType": "String",
+    "decoder": "asString",
+    "encoder": "fun gqlValue => .ok (Json.str gqlValue)"
+  }
+]

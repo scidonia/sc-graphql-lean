@@ -1,0 +1,8 @@
+query GetEvent($id: ID!, $since: DateTime, $until: DateTime!) {
+  event(id: $id, since: $since, until: $until) {
+    id
+    startsAt
+    recordedAt
+    milestones
+  }
+}
