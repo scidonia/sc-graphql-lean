@@ -578,24 +578,28 @@ well-understood and small.
 
 ### 7.1 How code generation works in Lean
 
-Status: the generator covers named query and mutation operations over the built-in scalars,
-enums (open output decode, closed input encode), caller-mapped custom scalars, input objects
+Status: the generator covers query, mutation, and subscription operations (one selected by
+name from a multi-operation document, or a sole anonymous operation under the requested name)
+over the built-in scalars, enums (open output decode, closed input encode), caller-mapped
+custom scalars, input objects
 with presence-aware variable encoders, list and nested variable types, aliases, inline and
 compatible named fragments, parameterized fragments with spread-site argument binding (the
 draft fragment-arguments syntax), abstract interface/union selections (with an injected
 `__typename` and a `__typename`-discriminated sum type plus an `other` fallback), and a
 variable-controlled `@include`/`@skip` on a field; it emits the operation's types, decoders,
-variable encoder, and `gqlDocument` text. Ten fixtures with their generated modules and check
-files are tracked under `fixtures/codegen/` and `tests/codegen/` (including
+variable encoder, and `gqlDocument` text. Thirteen fixtures with their generated modules and
+check files are tracked under `fixtures/codegen/` and `tests/codegen/` (including
 `get_user_card.graphql`/`GeneratedUserCard.lean`/`CheckUserCard.lean` for parameterized
-fragments), as is the tracked GitHub schema snapshot
+fragments and `anonymous_event.graphql`/`event_added.graphql`/`multi_operation.graphql` for
+operation selection and subscriptions), as is the tracked GitHub schema snapshot
 (`fixtures/codegen/github-schema.graphql`, provenance and the scalar mapping in
 `fixtures/codegen/github-schema.md`) with generated GitHub query and mutation operations. The
-broader design in this section is the intended full-generator direction; the codegen corpus
-sweep (CG4) classifies 278 tracked spec-corpus cases (75 generate and render, 203 refused with
-a recorded stage, category, and diagnostic, and 8 sampled generated modules compile), with the
-remaining unsupported features listed in `tests/codegen-corpus/README.md`. The generator does
-not map transports.
+broader design in this section is the intended full-generator direction; at the CG4 sweep
+the corpus harness classified 278 tracked spec-corpus cases (75 generated and rendered, 203
+refused with a recorded stage, category, and diagnostic, 8 sampled generated modules compiled;
+G8 re-measures and re-pins the records after the remaining codegen items), with the remaining
+unsupported features listed in `tests/codegen-corpus/README.md`. The generator does not map
+transports.
 
 Generation is an ordinary Lean program, not a macro. A Lake executable in its own package
 (`codegen`) imports the core's parser, schema model, and validator, reads the pinned SDL
