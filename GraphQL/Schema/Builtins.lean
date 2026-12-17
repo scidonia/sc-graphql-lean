@@ -33,10 +33,15 @@ def builtinDirectiveDefinitions : List DirectiveDefinition :=
   , { name := "deprecated"
       arguments :=
         [ { name := "reason"
-            typeRef := .named "String"
+            typeRef := .nonNull (.named "String")
             defaultValue := some (.string "No longer supported") } ]
       repeatable := false
-      locations := [.fieldDefinition, .argumentDefinition] }
+      locations :=
+        [ .fieldDefinition
+        , .argumentDefinition
+        , .inputFieldDefinition
+        , .enumValue
+        , .directiveDefinition ] }
   , { name := "specifiedBy"
       arguments := [{ name := "url", typeRef := .nonNull (.named "String") }]
       repeatable := false

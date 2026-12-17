@@ -22,9 +22,15 @@ rules that concern fields:
   carry a non-empty one;
 * fields that share a response key must merge, including fields contributed by
   inline fragments and named fragments and fields on abstract parent types;
-* every executable directive application must resolve to a declared definition or
-  a specification built-in definition and must list the location at which it is
-  applied.
+* every executable directive application must resolve through the effective
+  directive definition — the schema's declared definition when it has one, the
+  specification's built-in definition otherwise — and must list the location at
+  which it is applied;
+* a non-repeatable directive must not be applied more than once at the same
+  location, and a directive application's arguments follow the same rules as a
+  field's: declared names, distinct names, required arguments without a default,
+  and literal compatibility with the declared argument type, with variable
+  references left to variable validation.
 
 Every reported error carries the typed rule, its subject, and the source
 position of the occurrence from the located document. A position lookup that
@@ -58,6 +64,16 @@ inductive FieldRule where
   | fieldMerge
   /-- A directive is unknown or is applied at a location its definition omits. -/
   | directiveLocation
+  /-- A non-repeatable directive is applied more than once at one location. -/
+  | duplicateDirective
+  /-- A directive applies an argument its definition does not declare. -/
+  | directiveArgumentExists
+  /-- A directive applies an argument name more than once. -/
+  | duplicateDirectiveArgument
+  /-- A directive omits a required argument its definition declares. -/
+  | requiredDirectiveArgument
+  /-- A directive supplies a literal incompatible with the argument's declared type. -/
+  | directiveArgumentType
   /-- The operation's root type is absent or is not an object type. -/
   | operationRoot
 deriving Repr, BEq, DecidableEq
@@ -69,6 +85,8 @@ inductive FieldErrorSubject where
   | field (name : String)
   /-- An argument occurrence, named by its owning field and its own name. -/
   | argument (fieldName argumentName : String)
+  /-- A directive argument occurrence, named by its directive and its own name. -/
+  | directiveArgument (directiveName argumentName : String)
   /-- A directive application, named by the directive and its actual location. -/
   | directive (name : String) (location : DirectiveLocation)
   /-- An operation whose root cannot be resolved. -/
@@ -621,11 +639,38 @@ where
 
 /-! ## Arguments -/
 
-/-- The errors for declared arguments that the field does not supply. A
-missing required argument is reported at the owning field occurrence. -/
+/-- The rule variants an argument check reports, so field arguments and
+directive arguments share the argument-validation machinery. -/
+private structure ArgumentRules where
+  /-- The rule for an undeclared argument name. -/
+  argumentExists : FieldRule
+  /-- The rule for a repeated argument name. -/
+  duplicateArgument : FieldRule
+  /-- The rule for an omitted required argument. -/
+  requiredArgument : FieldRule
+  /-- The rule for a literal incompatible with the declared type. -/
+  argumentType : FieldRule
+
+/-- The rule variants field arguments report. -/
+private def fieldArgumentRules : ArgumentRules :=
+  { argumentExists := .argumentExists
+    duplicateArgument := .duplicateArgument
+    requiredArgument := .requiredArgument
+    argumentType := .argumentType }
+
+/-- The rule variants directive arguments report. -/
+private def directiveArgumentRules : ArgumentRules :=
+  { argumentExists := .directiveArgumentExists
+    duplicateArgument := .duplicateDirectiveArgument
+    requiredArgument := .requiredDirectiveArgument
+    argumentType := .directiveArgumentType }
+
+/-- The errors for declared arguments that the application does not supply. A
+missing required argument is reported at the owning occurrence. -/
 private def requiredArgumentErrors
-    (schema : Schema) (located : LocatedDocument) (fieldPath : List LocationStep)
-    (fieldName : String) (arguments : List Argument)
+    (rules : ArgumentRules) (subjectFor : String → FieldErrorSubject)
+    (located : LocatedDocument) (ownerPath : List LocationStep)
+    (arguments : List Argument)
     (declared : List InputValueDefinition) :
     Except LocationPathFailure (List FieldError) :=
   match declared with
@@ -633,41 +678,42 @@ private def requiredArgumentErrors
   | input :: rest => do
     let here ←
       if inputIsRequired input && !arguments.any (fun argument => argument.name == input.name) then do
-        let position ← positionAt located fieldPath
-        pure [{ rule := .requiredArgument,
-                subject := .argument fieldName input.name,
+        let position ← positionAt located ownerPath
+        pure [{ rule := rules.requiredArgument,
+                subject := subjectFor input.name,
                 position := position }]
       else
         pure []
-    let there ← requiredArgumentErrors schema located fieldPath fieldName arguments rest
+    let there ← requiredArgumentErrors rules subjectFor located ownerPath arguments rest
     .ok (here ++ there)
 
 /-- The errors for supplied arguments: an undeclared name, a repeated name, and
 a literal incompatible with the declared argument type. A duplicate
 occurrence is reported once and its literal is not checked again. -/
 private def suppliedArgumentErrors
-    (schema : Schema) (located : LocatedDocument) (fieldPath : List LocationStep)
-    (fieldName : String) (declared : List InputValueDefinition)
+    (rules : ArgumentRules) (subjectFor : String → FieldErrorSubject)
+    (schema : Schema) (located : LocatedDocument) (ownerPath : List LocationStep)
+    (declared : List InputValueDefinition)
     (arguments : List Argument) : Except LocationPathFailure (List FieldError) :=
   go 0 [] arguments
 where
   go : Nat → List String → List Argument → Except LocationPathFailure (List FieldError)
     | _, _, [] => .ok []
     | index, seen, argument :: rest => do
-      let position ← positionAt located (fieldPath ++ [.argument index])
+      let position ← positionAt located (ownerPath ++ [.argument index])
       let declared? := declared.find? fun input => input.name == argument.name
       let unknownErrors :=
         match declared? with
         | none =>
-          [{ rule := .argumentExists,
-             subject := .argument fieldName argument.name,
+          [{ rule := rules.argumentExists,
+             subject := subjectFor argument.name,
              position := position }]
         | some _ => []
       let duplicate := seen.contains argument.name
       let duplicateErrors :=
         if duplicate then
-          [{ rule := .duplicateArgument,
-             subject := .argument fieldName argument.name,
+          [{ rule := rules.duplicateArgument,
+             subject := subjectFor argument.name,
              position := position }]
         else
           []
@@ -679,8 +725,8 @@ where
           else if valueCompatible schema input.typeRef argument.value then
             []
           else
-            [{ rule := .argumentType,
-               subject := .argument fieldName argument.name,
+            [{ rule := rules.argumentType,
+               subject := subjectFor argument.name,
                position := position }]
         | none => []
       let there ← go (index + 1) (argument.name :: seen) rest
@@ -691,10 +737,28 @@ private def validateFieldArguments
     (schema : Schema) (located : LocatedDocument) (fieldPath : List LocationStep)
     (fieldName : String) (arguments : List Argument)
     (definition : FieldDefinition) : Except LocationPathFailure (List FieldError) := do
+  let subjectFor := fun name => FieldErrorSubject.argument fieldName name
   let required ←
-    requiredArgumentErrors schema located fieldPath fieldName arguments definition.arguments
+    requiredArgumentErrors fieldArgumentRules subjectFor located fieldPath arguments
+      definition.arguments
   let supplied ←
-    suppliedArgumentErrors schema located fieldPath fieldName definition.arguments arguments
+    suppliedArgumentErrors fieldArgumentRules subjectFor schema located fieldPath
+      definition.arguments arguments
+  .ok (required ++ supplied)
+
+/-- The argument errors of one resolved directive application, using the same
+argument rules as a field's arguments. -/
+private def validateDirectiveArguments
+    (schema : Schema) (located : LocatedDocument) (directivePath : List LocationStep)
+    (directiveName : String) (arguments : List Argument)
+    (definition : DirectiveDefinition) : Except LocationPathFailure (List FieldError) := do
+  let subjectFor := fun name => FieldErrorSubject.directiveArgument directiveName name
+  let required ←
+    requiredArgumentErrors directiveArgumentRules subjectFor located directivePath arguments
+      definition.arguments
+  let supplied ←
+    suppliedArgumentErrors directiveArgumentRules subjectFor schema located directivePath
+      definition.arguments arguments
   .ok (required ++ supplied)
 
 /-- The selection-shape errors of one resolved field. A leaf output type must
@@ -736,20 +800,24 @@ private structure Context where
   mergeFuel : Nat
 
 /-- Validate every executable directive application at `basePath` against the
-location at which it is applied. A directive whose effective definition is
-absent is unknown; a resolved directive is misplaced when it does not list the
-location. -/
+location at which it is applied and against its effective directive
+definition. A directive whose effective definition is absent is unknown; a
+resolved directive is misplaced when it does not list the location, a second
+application of a non-repeatable directive at the same location is refused, and
+its arguments are checked against the definition's declared arguments. -/
 private def validateDirectivesAt
     (context : Context) (basePath : List LocationStep) (directives : List Directive)
     (location : DirectiveLocation) : Except LocationPathFailure (List FieldError) :=
-  go 0 directives
+  go 0 [] directives
 where
-  go : Nat → List Directive → Except LocationPathFailure (List FieldError)
-    | _, [] => .ok []
-    | index, directive :: rest => do
-      let position ← positionAt context.located (basePath ++ [.directive index])
-      let error? :=
-        match effectiveDirectiveDefinition context.schema directive.name with
+  go : Nat → List String → List Directive → Except LocationPathFailure (List FieldError)
+    | _, _, [] => .ok []
+    | index, seen, directive :: rest => do
+      let directivePath := basePath ++ [.directive index]
+      let position ← positionAt context.located directivePath
+      let definition? := effectiveDirectiveDefinition context.schema directive.name
+      let locationError? :=
+        match definition? with
         | none =>
           some { rule := .directiveLocation,
                  subject := .directive directive.name location,
@@ -761,10 +829,32 @@ where
             some { rule := .directiveLocation,
                    subject := .directive directive.name location,
                    position := position }
-      let tail ← go (index + 1) rest
-      .ok (match error? with
-        | some error => error :: tail
-        | none => tail)
+      let repeatError? :=
+        match definition? with
+        | some definition =>
+          if !definition.repeatable && seen.contains directive.name then
+            some { rule := .duplicateDirective,
+                   subject := .directive directive.name location,
+                   position := position }
+          else
+            none
+        | none => none
+      let argumentErrors ←
+        match definition? with
+        | some definition =>
+          validateDirectiveArguments context.schema context.located directivePath directive.name
+            directive.arguments definition
+        | none => pure []
+      let here :=
+        (match locationError? with
+         | some error => [error]
+         | none => []) ++
+        (match repeatError? with
+         | some error => [error]
+         | none => []) ++
+        argumentErrors
+      let tail ← go (index + 1) (directive.name :: seen) rest
+      .ok (here ++ tail)
 
 /-- The directive errors of an operation's variable definitions, in source
 order. -/
@@ -966,8 +1056,9 @@ private def dedupeErrors (errors : List FieldError) : List FieldError :=
         error :: go (error :: seen) rest
   go [] errors
 
-/-- Validate the fields, arguments, selection shapes, field merging, and
-directive placements of a located executable document against `schema`.
+/-- Validate the fields, arguments, selection shapes, field merging, directive
+placements, directive repeatability, and directive arguments of a located
+executable document against `schema`.
 
 The result is the array of rule errors in validation-pass emission order,
 after later exact duplicates of an earlier error are removed. A position
@@ -2091,12 +2182,14 @@ private theorem collectFields_sameKeyPairs_eq_nil (schema : Schema)
 
 /-- The required-argument check reports no error when every required declared argument is
 supplied. -/
-private theorem requiredArgumentErrors_eq_ok (schema : Schema) (located : LocatedDocument)
+private theorem requiredArgumentErrors_eq_ok (located : LocatedDocument)
     (fieldPath : List LocationStep) (fieldName : String) (arguments : List Argument) :
     ∀ (declared : List InputValueDefinition),
       (∀ input, input ∈ declared → inputIsRequired input = true →
         arguments.any (fun argument => argument.name == input.name) = true) →
-      requiredArgumentErrors schema located fieldPath fieldName arguments declared = .ok [] := by
+      requiredArgumentErrors fieldArgumentRules
+          (fun name => FieldErrorSubject.argument fieldName name)
+          located fieldPath arguments declared = .ok [] := by
   intro declared
   induction declared with
   | nil => intro _; rfl
@@ -2129,7 +2222,9 @@ private theorem suppliedArgumentErrors_go_eq_ok (schema : Schema) (located : Loc
         valueCompatible schema input.typeRef argument.value = true) →
       (arguments.map (fun argument => argument.name)).Nodup →
       (∀ name, name ∈ seen → ∀ argument ∈ arguments, argument.name ≠ name) →
-      suppliedArgumentErrors.go schema located fieldPath fieldName declared index seen arguments =
+      suppliedArgumentErrors.go fieldArgumentRules
+          (fun name => FieldErrorSubject.argument fieldName name)
+          schema located fieldPath declared index seen arguments =
         .ok [] := by
   intro index seen arguments
   induction arguments generalizing index seen with
@@ -2181,7 +2276,9 @@ private theorem suppliedArgumentErrors_eq_ok (schema : Schema) (located : Locate
     (fieldPath : List LocationStep) (fieldName : String) (definition : FieldDefinition)
     (arguments : List Argument)
     (h : ArgumentsAccepted schema located fieldPath definition arguments) :
-    suppliedArgumentErrors schema located fieldPath fieldName definition.arguments arguments =
+    suppliedArgumentErrors fieldArgumentRules
+        (fun name => FieldErrorSubject.argument fieldName name)
+        schema located fieldPath definition.arguments arguments =
       .ok [] := by
   obtain ⟨hpos, hnodup, _hrequired, hdeclared⟩ := h
   refine suppliedArgumentErrors_go_eq_ok schema located fieldPath fieldName definition.arguments
@@ -2207,7 +2304,7 @@ private theorem validateFieldArguments_eq_ok (schema : Schema) (located : Locate
     (h : ArgumentsAccepted schema located path definition arguments) :
     validateFieldArguments schema located path fieldName arguments definition = .ok [] := by
   obtain ⟨hpos, hnodup, hrequired, hdeclared⟩ := h
-  have hrequiredOk := requiredArgumentErrors_eq_ok schema located path fieldName arguments
+  have hrequiredOk := requiredArgumentErrors_eq_ok located path fieldName arguments
     definition.arguments hrequired
   have hsuppliedOk := suppliedArgumentErrors_eq_ok schema located path fieldName definition
     arguments ⟨hpos, hnodup, hrequired, hdeclared⟩

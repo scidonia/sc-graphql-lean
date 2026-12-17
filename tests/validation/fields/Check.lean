@@ -15,9 +15,11 @@ The checks cover static-parent field existence and `__typename` on composite typ
 absent, undeclared, or non-object operation roots; declared argument names, duplicate and
 required arguments, and literal compatibility; leaf/composite selection shape; response-key
 merging across direct selections, named fragments, abstract and mutually exclusive object
-branches; and executable directive placement at all supported locations, including the
-specification's built-in directives when the schema does not declare them. Selected rejection
-cases compare the complete error, including rule, typed subject, and exact source position.
+branches; executable directive placement at all supported locations, including the
+specification's built-in directives when the schema does not declare them; directive
+repeatability; and directive-argument validity through the directive's effective definition.
+Selected rejection cases compare the complete error, including rule, typed subject, and exact
+source position.
 Schemas and source text are inline; checks are pure and deterministic, with no clock or
 network.
 -/
@@ -351,6 +353,77 @@ private def undeclaredNonBuiltinRefused : Except String Unit :=
   expectErrors (directiveSchema []) "query { known @scheduled(at: \"noon\") }"
     [(.directiveLocation, .directive "scheduled" .field)]
 
+private def nonRepeatableBuiltinAppliedTwiceRefused : Except String Unit :=
+  expectErrors (directiveSchema []) "query { known @skip(if: true) @skip(if: false) }"
+    [(.duplicateDirective, .directive "skip" .field)]
+
+private def nonRepeatableDeclaredAppliedTwiceRefused : Except String Unit :=
+  expectErrors (directiveSchema [{ name := "mark", locations := [.field] }])
+    "query { known @mark @mark }"
+    [(.duplicateDirective, .directive "mark" .field)]
+
+private def repeatableDeclaredAppliedTwiceAccepted : Except String Unit :=
+  expectErrors
+    (directiveSchema
+      [{ name := "tag", repeatable := true, locations := [.field] }])
+    "query { known @tag @tag }" []
+
+private def nonRepeatableAtDistinctLocationsAccepted : Except String Unit :=
+  expectErrors (directiveSchema [])
+    "query { known @skip(if: true) ...F @skip(if: true) } fragment F on Query { known }" []
+
+/-- A schema declaring `@limit(min: Int!, label: String = "none")` on fields. -/
+private def limitSchema : Schema :=
+  directiveSchema
+    [ { name := "limit"
+        arguments :=
+          [ { name := "min", typeRef := .nonNull (.named "Int") }
+          , { name := "label"
+              typeRef := .named "String"
+              defaultValue := some (.string "none") } ]
+        locations := [.field] } ]
+
+private def builtinDirectiveUnknownArgumentRefused : Except String Unit :=
+  expectErrors (directiveSchema []) "query { known @skip(if: true, bogus: 1) }"
+    [(.directiveArgumentExists, .directiveArgument "skip" "bogus")]
+
+private def builtinDirectiveDuplicateArgumentRefused : Except String Unit :=
+  expectErrors (directiveSchema []) "query { known @include(if: true, if: false) }"
+    [(.duplicateDirectiveArgument, .directiveArgument "include" "if")]
+
+private def builtinDirectiveRequiredArgumentOmitted : Except String Unit :=
+  expectErrors (directiveSchema []) "query { known @skip }"
+    [(.requiredDirectiveArgument, .directiveArgument "skip" "if")]
+
+private def builtinDirectiveIncompatibleArgumentRefused : Except String Unit :=
+  expectErrors (directiveSchema []) "query { known @skip(if: \"yes\") }"
+    [(.directiveArgumentType, .directiveArgument "skip" "if")]
+
+private def builtinDirectiveVariableArgumentAccepted : Except String Unit :=
+  expectErrors (directiveSchema []) "query Q($v: Boolean!) { known @skip(if: $v) }" []
+
+private def declaredDirectiveUnknownArgumentRefused : Except String Unit :=
+  expectErrors limitSchema "query { known @limit(min: 1, max: 2) }"
+    [(.directiveArgumentExists, .directiveArgument "limit" "max")]
+
+private def declaredDirectiveDuplicateArgumentRefused : Except String Unit :=
+  expectErrors limitSchema "query { known @limit(min: 1, min: 2) }"
+    [(.duplicateDirectiveArgument, .directiveArgument "limit" "min")]
+
+private def declaredDirectiveRequiredArgumentOmitted : Except String Unit :=
+  expectErrors limitSchema "query { known @limit(label: \"x\") }"
+    [(.requiredDirectiveArgument, .directiveArgument "limit" "min")]
+
+private def declaredDirectiveIncompatibleArgumentRefused : Except String Unit :=
+  expectErrors limitSchema "query { known @limit(min: \"x\") }"
+    [(.directiveArgumentType, .directiveArgument "limit" "min")]
+
+private def declaredDirectiveDefaultedArgumentOmittedAccepted : Except String Unit :=
+  expectErrors limitSchema "query { known @limit(min: 1) }" []
+
+private def declaredDirectiveVariableArgumentAccepted : Except String Unit :=
+  expectErrors limitSchema "query Q($n: Int!) { known @limit(min: $n) }" []
+
 private def checkDirectivePlacements : List (String × Except String Unit) :=
   [ ("a directive defined for the query operation location is accepted there",
       directiveAcceptedAtQueryOperation)
@@ -394,6 +467,42 @@ private def checkDirectivePlacements : List (String × Except String Unit) :=
       declaredSkipRefusedAtFragmentSpread)
   , ("an undeclared non-built-in directive is still refused",
       undeclaredNonBuiltinRefused)
+  ]
+
+private def checkDirectiveRepeatability : List (String × Except String Unit) :=
+  [ ("a non-repeatable built-in directive applied twice at one location is refused",
+      nonRepeatableBuiltinAppliedTwiceRefused)
+  , ("a non-repeatable declared directive applied twice at one location is refused",
+      nonRepeatableDeclaredAppliedTwiceRefused)
+  , ("a repeatable declared directive applied twice at one location is accepted",
+      repeatableDeclaredAppliedTwiceAccepted)
+  , ("a non-repeatable directive applied once at each of two locations is accepted",
+      nonRepeatableAtDistinctLocationsAccepted)
+  ]
+
+private def checkDirectiveArguments : List (String × Except String Unit) :=
+  [ ("a built-in directive argument name the definition omits is refused",
+      builtinDirectiveUnknownArgumentRefused)
+  , ("a built-in directive argument name supplied twice is refused",
+      builtinDirectiveDuplicateArgumentRefused)
+  , ("a required built-in directive argument the application omits is refused",
+      builtinDirectiveRequiredArgumentOmitted)
+  , ("a literal incompatible with a built-in directive argument's type is refused",
+      builtinDirectiveIncompatibleArgumentRefused)
+  , ("a variable reference in a built-in directive argument is left to variable validation",
+      builtinDirectiveVariableArgumentAccepted)
+  , ("a declared directive argument name the definition omits is refused",
+      declaredDirectiveUnknownArgumentRefused)
+  , ("a declared directive argument name supplied twice is refused",
+      declaredDirectiveDuplicateArgumentRefused)
+  , ("a required declared directive argument the application omits is refused",
+      declaredDirectiveRequiredArgumentOmitted)
+  , ("a literal incompatible with a declared directive argument's type is refused",
+      declaredDirectiveIncompatibleArgumentRefused)
+  , ("a declared directive argument with a default may be omitted",
+      declaredDirectiveDefaultedArgumentOmittedAccepted)
+  , ("a variable reference in a declared directive argument is left to variable validation",
+      declaredDirectiveVariableArgumentAccepted)
   ]
 
 /-! ## Selection-shape schema -/
@@ -742,6 +851,26 @@ private def directiveOnVariableDefinitionPosition : Except String Unit :=
       subject := .directive "missing" .variableDefinition
       position := { line := 1, column := 19 } }
 
+private def duplicateDirectivePosition : Except String Unit :=
+  expectCompleteError directivePositionSchema
+    "query { item @skip(if: true) @skip(if: false) }"
+    { rule := .duplicateDirective
+      subject := .directive "skip" .field
+      position := { line := 1, column := 30 } }
+
+private def directiveUnknownArgumentPosition : Except String Unit :=
+  expectCompleteError directivePositionSchema
+    "query { item @skip(if: true, bogus: 1) }"
+    { rule := .directiveArgumentExists
+      subject := .directiveArgument "skip" "bogus"
+      position := { line := 1, column := 30 } }
+
+private def directiveRequiredArgumentPosition : Except String Unit :=
+  expectCompleteError directivePositionSchema "query { item @skip }"
+    { rule := .requiredDirectiveArgument
+      subject := .directiveArgument "skip" "if"
+      position := { line := 1, column := 14 } }
+
 private def checkErrorPositions : List (String × Except String Unit) :=
   [ ("a field absent from its parent type is reported at the field's own token",
       missingFieldPosition)
@@ -777,6 +906,12 @@ private def checkErrorPositions : List (String × Except String Unit) :=
       directiveOnInlineFragmentPosition)
   , ("an undeclared directive on a variable definition is reported at its `@`",
       directiveOnVariableDefinitionPosition)
+  , ("a repeated non-repeatable directive is reported at the second application's `@`",
+      duplicateDirectivePosition)
+  , ("an unknown directive argument is reported at the argument name",
+      directiveUnknownArgumentPosition)
+  , ("an omitted required directive argument is reported at the directive's `@`",
+      directiveRequiredArgumentPosition)
   ]
 
 def main : IO Unit := do
@@ -786,6 +921,10 @@ def main : IO Unit := do
     , ("Field arguments resolve against the declared argument types", checkArguments)
     , ("Executable directives resolve to a declared or built-in definition listing the applied location",
         checkDirectivePlacements)
+    , ("Executable directives respect their effective definition's repeatability",
+        checkDirectiveRepeatability)
+    , ("Directive arguments follow the effective definition's argument rules",
+        checkDirectiveArguments)
     , ("Field selections match their output type's leaf or composite shape",
         checkSelectionShape)
     , ("Selections sharing a response key merge compatibly", checkResponseKeyMerging)
