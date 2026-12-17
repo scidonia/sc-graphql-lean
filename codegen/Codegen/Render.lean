@@ -15,8 +15,8 @@ spreads with their supplied arguments — followed by the fragment definitions t
 spreads reach, each carrying its declared parameters. An abstract selection
 shape renders a `GqlAbstract_<id>` sum discriminated by `__typename`, with one variant per
 selected concrete type plus an `other` fallback carrying the common object's typename and
-common fields. Every declaration is scoped to a namespace named after the operation, and every
-response key and variable name is emitted as a structure field through
+common fields. Every declaration is scoped to a namespace named after the requested operation
+name, and every response key and variable name is emitted as a structure field through
 `fieldLabel`, which puts the `gql_` category prefix in front of the unchanged GraphQL spelling
 and so cannot collide with a Lean keyword or another generated name. A response key inside the
 JSON it addresses is emitted through `stringLiteral`, so the key never becomes source syntax.

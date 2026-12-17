@@ -338,7 +338,7 @@ structure TypedOperation where
   /-- The requested operation name, used for the namespace, module header, and generated
   identifiers. -/
   name : String
-  /-- Whether the operation is a query or a mutation. -/
+  /-- Whether the operation is a query, a mutation, or a subscription. -/
   operationType : OperationKind := .query
   /-- The id of the root operation object shape. -/
   root : Nat
@@ -1311,7 +1311,6 @@ def buildOperation (schema : Schema) (document : Document) (name : String)
       ensure (isGraphQLName name)
         s!"the operation is anonymous; the requested operation name {name} is not a GraphQL name"
       .ok name
-  ensure (operationName == name) s!"the operation is named {operationName}, not {name}"
   ensure operation.directives.isEmpty
     "the operation carries a directive; operation-level directives are not supported"
   let fragmentNames := fragments.map (fun fragment => fragment.name)
