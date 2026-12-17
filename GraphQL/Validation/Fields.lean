@@ -1,6 +1,7 @@
 import GraphQL.Language
 import GraphQL.Schema.Type
 import GraphQL.Schema.WellFormed
+import GraphQL.Schema.Builtins
 
 /-!
 # `GraphQL.Validation.Fields`
@@ -21,8 +22,9 @@ rules that concern fields:
   carry a non-empty one;
 * fields that share a response key must merge, including fields contributed by
   inline fragments and named fragments and fields on abstract parent types;
-* every executable directive application must be declared and must list the
-  location at which it is applied.
+* every executable directive application must resolve to a declared definition or
+  a specification built-in definition and must list the location at which it is
+  applied.
 
 Every reported error carries the typed rule, its subject, and the source
 position of the occurrence from the located document. A position lookup that
@@ -734,8 +736,9 @@ private structure Context where
   mergeFuel : Nat
 
 /-- Validate every executable directive application at `basePath` against the
-location at which it is applied. A directive whose definition is absent is
-unknown; a declared directive is misplaced when it does not list the location. -/
+location at which it is applied. A directive whose effective definition is
+absent is unknown; a resolved directive is misplaced when it does not list the
+location. -/
 private def validateDirectivesAt
     (context : Context) (basePath : List LocationStep) (directives : List Directive)
     (location : DirectiveLocation) : Except LocationPathFailure (List FieldError) :=
@@ -746,7 +749,7 @@ where
     | index, directive :: rest => do
       let position ← positionAt context.located (basePath ++ [.directive index])
       let error? :=
-        match context.schema.findDirectiveDefinition directive.name with
+        match effectiveDirectiveDefinition context.schema directive.name with
         | none =>
           some { rule := .directiveLocation,
                  subject := .directive directive.name location,

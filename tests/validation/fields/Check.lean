@@ -15,7 +15,8 @@ The checks cover static-parent field existence and `__typename` on composite typ
 absent, undeclared, or non-object operation roots; declared argument names, duplicate and
 required arguments, and literal compatibility; leaf/composite selection shape; response-key
 merging across direct selections, named fragments, abstract and mutually exclusive object
-branches; and executable directive placement at all supported locations. Selected rejection
+branches; and executable directive placement at all supported locations, including the
+specification's built-in directives when the schema does not declare them. Selected rejection
 cases compare the complete error, including rule, typed subject, and exact source position.
 Schemas and source text are inline; checks are pure and deterministic, with no clock or
 network.
@@ -300,6 +301,56 @@ private def mislocatedDirectiveRefused : Except String Unit :=
     "query @fieldOnly { known }"
     [(.directiveLocation, .directive "fieldOnly" .query)]
 
+private def builtinSkipAcceptedAtField : Except String Unit :=
+  expectErrors (directiveSchema []) "query { known @skip(if: true) }" []
+
+private def builtinIncludeAcceptedAtField : Except String Unit :=
+  expectErrors (directiveSchema []) "query { known @include(if: false) }" []
+
+private def builtinSkipAcceptedAtFragmentSpread : Except String Unit :=
+  expectErrors (directiveSchema [])
+    "query { ...F @skip(if: true) } fragment F on Query { known }" []
+
+private def builtinIncludeAcceptedAtFragmentSpread : Except String Unit :=
+  expectErrors (directiveSchema [])
+    "query { ...F @include(if: true) } fragment F on Query { known }" []
+
+private def builtinSkipAcceptedAtInlineFragment : Except String Unit :=
+  expectErrors (directiveSchema [])
+    "query { ... on Query @skip(if: true) { known } }" []
+
+private def builtinIncludeAcceptedAtInlineFragment : Except String Unit :=
+  expectErrors (directiveSchema [])
+    "query { ... on Query @include(if: true) { known } }" []
+
+private def builtinSkipRefusedAtOperation : Except String Unit :=
+  expectErrors (directiveSchema []) "query @skip(if: true) { known }"
+    [(.directiveLocation, .directive "skip" .query)]
+
+private def builtinSkipRefusedAtVariableDefinition : Except String Unit :=
+  expectErrors (directiveSchema [])
+    "query Q($v: Boolean @skip(if: true)) { known }"
+    [(.directiveLocation, .directive "skip" .variableDefinition)]
+
+/-- A schema declaring `@skip` for the field location only. -/
+private def declaredSkipSchema : Schema :=
+  directiveSchema
+    [{ name := "skip"
+       arguments := [{ name := "if", typeRef := .nonNull (.named "Boolean") }]
+       locations := [.field] }]
+
+private def declaredSkipAcceptedAtField : Except String Unit :=
+  expectErrors declaredSkipSchema "query { known @skip(if: true) }" []
+
+private def declaredSkipRefusedAtFragmentSpread : Except String Unit :=
+  expectErrors declaredSkipSchema
+    "query { ...F @skip(if: true) } fragment F on Query { known }"
+    [(.directiveLocation, .directive "skip" .fragmentSpread)]
+
+private def undeclaredNonBuiltinRefused : Except String Unit :=
+  expectErrors (directiveSchema []) "query { known @scheduled(at: \"noon\") }"
+    [(.directiveLocation, .directive "scheduled" .field)]
+
 private def checkDirectivePlacements : List (String × Except String Unit) :=
   [ ("a directive defined for the query operation location is accepted there",
       directiveAcceptedAtQueryOperation)
@@ -321,6 +372,28 @@ private def checkDirectivePlacements : List (String × Except String Unit) :=
       unknownDirectiveRefused)
   , ("a declared directive applied at a location its definition omits is refused",
       mislocatedDirectiveRefused)
+  , ("built-in @skip is accepted on a field when the schema declares no directives",
+      builtinSkipAcceptedAtField)
+  , ("built-in @include is accepted on a field when the schema declares no directives",
+      builtinIncludeAcceptedAtField)
+  , ("built-in @skip is accepted on a fragment spread when the schema declares no directives",
+      builtinSkipAcceptedAtFragmentSpread)
+  , ("built-in @include is accepted on a fragment spread when the schema declares no directives",
+      builtinIncludeAcceptedAtFragmentSpread)
+  , ("built-in @skip is accepted on an inline fragment when the schema declares no directives",
+      builtinSkipAcceptedAtInlineFragment)
+  , ("built-in @include is accepted on an inline fragment when the schema declares no directives",
+      builtinIncludeAcceptedAtInlineFragment)
+  , ("built-in @skip on an operation is refused outside its specified locations",
+      builtinSkipRefusedAtOperation)
+  , ("built-in @skip on a variable definition is refused outside its specified locations",
+      builtinSkipRefusedAtVariableDefinition)
+  , ("a schema's declaration of @skip governs its field placement",
+      declaredSkipAcceptedAtField)
+  , ("a schema's declaration of @skip refuses a location the declaration omits",
+      declaredSkipRefusedAtFragmentSpread)
+  , ("an undeclared non-built-in directive is still refused",
+      undeclaredNonBuiltinRefused)
   ]
 
 /-! ## Selection-shape schema -/
@@ -711,7 +784,7 @@ def main : IO Unit := do
     [ ("Fields resolve against the operation's static parent type", checkFieldExistence)
     , ("Operation roots resolve to object types", checkOperationRoots)
     , ("Field arguments resolve against the declared argument types", checkArguments)
-    , ("Executable directives resolve to a declared definition listing the applied location",
+    , ("Executable directives resolve to a declared or built-in definition listing the applied location",
         checkDirectivePlacements)
     , ("Field selections match their output type's leaf or composite shape",
         checkSelectionShape)
