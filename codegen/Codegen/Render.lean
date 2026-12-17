@@ -10,16 +10,23 @@ one inductive, open decoder, and closed encoder per used enum, then each input o
 with its presence-aware encoder in dependency order, then each object and abstract selection
 shape with its decoder in dependency order, then the variables structure and its encoder, then
 the response entry point, then the `gqlDocument` document text. The document reconstructs the
-operation definition from the root shape's selection entries — field entries and named fragment
-spreads with their supplied arguments — followed by the fragment definitions the operation's
-spreads reach, each carrying its declared parameters. An abstract selection
-shape renders a `GqlAbstract_<id>` sum discriminated by `__typename`, with one variant per
-selected concrete type plus an `other` fallback carrying the common object's typename and
-common fields. Every declaration is scoped to a namespace named after the requested operation
-name, and every response key and variable name is emitted as a structure field through
-`fieldLabel`, which puts the `gql_` category prefix in front of the unchanged GraphQL spelling
-and so cannot collide with a Lean keyword or another generated name. A response key inside the
-JSON it addresses is emitted through `stringLiteral`, so the key never becomes source syntax.
+operation definition from the root shape's selection entries — field entries carrying their
+preserved directives, named fragment spreads with their supplied arguments and preserved
+directives, and recursive inline-fragment entries with their type conditions, preserved
+directives, and nested selections — followed by the fragment definitions the operation's
+spreads reach, each carrying its declared parameters. Resolved literal `@include`/`@skip`
+directives are not emitted, and variable-controlled conditions are preserved on the selection
+they belong to. An abstract selection shape renders a `GqlAbstract_<id>` sum discriminated by
+`__typename`, with one variant per selected concrete type plus an `other` fallback carrying the
+common object's typename and common fields; a field's preserved directives ride on its emitted
+field, a narrowing inline fragment's directives attach to its synthetic variant inline fragment,
+and a directive-bearing source spread on an abstract parent is retained alongside the normalized
+common and variant selections. Every declaration is scoped to a namespace named after the
+requested operation name, and every response key and variable name is emitted as a structure
+field through `fieldLabel`, which puts the `gql_` category prefix in front of the unchanged
+GraphQL spelling and so cannot collide with a Lean keyword or another generated name. A response
+key inside the JSON it addresses is emitted through `stringLiteral`, so the key never becomes
+source syntax.
 
 Nothing in the emitted text depends on the input paths, the output path, a clock, or a hash map,
 so the same model renders the same bytes every time.
@@ -602,36 +609,47 @@ private def shapeAbstractId? : OutputShape → Option Nat
   | .nullable inner => shapeAbstractId? inner
   | _ => none
 
-/-- The directive list a field's presence condition renders as. -/
-private def fieldDirectives : PresenceCondition → List Directive
-  | .always => []
-  | .conditional directive conditionVariable =>
-    [{ name := directive, arguments := [{ name := "if", value := .variable conditionVariable }] }]
+private instance : Inhabited Selection := ⟨.field none "" [] [] none⟩
 
-/-- The selections an object shape reconstructs: its recorded selection entries in order, a
-field entry emitted as that output field and a spread entry emitted as the named fragment spread
-with its arguments as written. A shape without recorded entries falls back to its merged fields,
-which is the selection of an abstract parent's internal object shape. -/
-private def objectEntrySelections (object : OutputObject)
-    (selectionOf : OutputField → Selection) : List Selection :=
+mutual
+
+/-- Convert one recorded selection-entry tree into document selections. A field entry emits its
+merged output field carrying that occurrence's preserved directives, a spread entry emits the
+named fragment spread with its arguments and preserved directives, and an inline-fragment entry
+emits an inline fragment with its type condition, preserved directives, and nested entries. -/
+private partial def entrySelections (fuel : Nat) (operation : TypedOperation)
+    (object : OutputObject) (entries : List SelectionEntry) : List Selection :=
+  entries.filterMap fun entry =>
+    match entry with
+    | .field key directives =>
+      (object.fields.find? fun field => field.key == key).map fun field =>
+        documentFieldSelection fuel operation field directives
+    | .spread fragmentName arguments directives =>
+      some (.fragmentSpread
+        { name := fragmentName, arguments := arguments, directives := directives })
+    | .inlineFragment typeCondition directives nested =>
+      some (.inlineFragment typeCondition directives
+        (entrySelections fuel operation object nested.toList))
+
+/-- The selections an object shape reconstructs: its recorded selection entries in order, or
+its merged fields when no entries were recorded. A shape without recorded entries falls back to
+its merged fields, which is the selection of an abstract parent's internal object shape and of a
+shape whose selections came only from fragment bodies. -/
+private partial def objectEntrySelections (fuel : Nat) (operation : TypedOperation)
+    (object : OutputObject) : List Selection :=
   if object.entries.isEmpty then
-    object.fields.toList.map selectionOf
+    object.fields.toList.map (documentSelection fuel operation)
   else
-    object.entries.toList.filterMap fun entry =>
-      match entry with
-      | .field key =>
-        (object.fields.find? fun field => field.key == key).map selectionOf
-      | .spread fragmentName arguments =>
-        some (.fragmentSpread { name := fragmentName, arguments := arguments, directives := [] })
+    entrySelections fuel operation object object.entries.toList
 
-/-- One output field as a document selection, with the field's alias, arguments, directives, and
-the selection set of the object or abstract shape it names. An object shape emits its recorded
-field and spread entries in order. An abstract shape's selection set is its common object's
-fields (including the injected `__typename`), followed by one inline fragment per selected
-concrete variant. The fuel bounds the selection tree by the model's shape count, so the
-recursion is structural over the fuel. -/
-private def documentSelection (fuel : Nat) (operation : TypedOperation)
-    (field : OutputField) : Selection :=
+/-- One output field as a document selection with the given directives, its alias, arguments,
+and the selection set of the object or abstract shape it names. An object shape emits its
+recorded field, spread, and inline-fragment entries in order. An abstract shape's selection set
+is its common object's fields (including the injected `__typename`), any retained direct
+selection entries, and one inline fragment per selected concrete variant. The fuel bounds the
+selection tree by the model's shape count, so the recursion is structural over the fuel. -/
+private partial def documentFieldSelection (fuel : Nat) (operation : TypedOperation)
+    (field : OutputField) (directives : List Directive) : Selection :=
   let alias := if field.key == field.fieldName then none else some field.key
   let selectionSet := match fuel with
     | 0 => none
@@ -639,8 +657,7 @@ private def documentSelection (fuel : Nat) (operation : TypedOperation)
       match shapeObjectId? field.shape with
       | some id =>
         match operation.objects.find? (fun object => object.id == id) with
-        | some object =>
-          some (objectEntrySelections object (documentSelection fuel operation))
+        | some object => some (objectEntrySelections fuel operation object)
         | none => none
       | none =>
         match shapeAbstractId? field.shape with
@@ -649,18 +666,27 @@ private def documentSelection (fuel : Nat) (operation : TypedOperation)
           | some abstract =>
             let common :=
               match operation.objects.find? (fun object => object.id == abstract.commonId) with
-              | some object => object.fields.toList.map (documentSelection fuel operation)
+              | some object =>
+                object.fields.toList.map (documentSelection fuel operation) ++
+                  entrySelections fuel operation object object.entries.toList
               | none => []
             let variants := abstract.variants.toList.map fun variant =>
               let specific :=
                 match operation.objects.find? (fun object => object.id == variant.specificId) with
                 | some object => object.fields.toList.map (documentSelection fuel operation)
                 | none => []
-              .inlineFragment (some variant.typeName) [] specific
+              .inlineFragment (some variant.typeName) variant.directives specific
             some (common ++ variants)
           | none => none
         | none => none
-  .field alias field.fieldName field.arguments (fieldDirectives field.condition) selectionSet
+  .field alias field.fieldName field.arguments directives selectionSet
+
+/-- One output field as a document selection carrying its preserved field directives. -/
+private partial def documentSelection (fuel : Nat) (operation : TypedOperation)
+    (field : OutputField) : Selection :=
+  documentFieldSelection fuel operation field field.directives
+
+end
 
 /-- The operation definition the model reconstructs: its kind, name, variable definitions with
 their GraphQL types and defaults, and the root object's selection entries. -/
@@ -673,7 +699,7 @@ private def documentOperation (operation : TypedOperation) : OperationDefinition
   let rootSelections :=
     match operation.objects.find? (fun object => object.id == operation.root) with
     | some object =>
-      objectEntrySelections object (documentSelection fuel operation)
+      objectEntrySelections fuel operation object
     | none => []
   { operationType := operationType
     name := operation.declaredName
