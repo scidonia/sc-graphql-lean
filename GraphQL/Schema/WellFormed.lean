@@ -602,6 +602,29 @@ private def namesDistinct : List String → Bool
   | [] => true
   | name :: rest => !rest.contains name && namesDistinct rest
 
+/-- The largest type-reference size declared anywhere in the schema, over type-definition
+fields and directives and their arguments. Every nested input-object field's type reference comes
+from one of these declarations, so this bounds the type constructors an input-object descent can
+introduce. -/
+private def schemaTypeRefBound (schema : Schema) : Nat :=
+  let fieldTypeRefs (fields : List FieldDefinition) : List TypeRef :=
+    fields.flatMap fun field =>
+      field.typeRef :: field.arguments.map fun argument => argument.typeRef
+  let typeRefs (definition : TypeDefinition) : List TypeRef :=
+    match definition with
+    | .scalar _ => []
+    | .object definition => fieldTypeRefs definition.fields
+    | .interface definition => fieldTypeRefs definition.fields
+    | .union _ => []
+    | .enum _ => []
+    | .inputObject definition =>
+      definition.inputFields.map fun input => input.typeRef
+  let directiveTypeRefs :=
+    schema.directiveDefinitions.flatMap fun directive =>
+      directive.arguments.map fun argument => argument.typeRef
+  let allTypeRefs := schema.types.flatMap typeRefs ++ directiveTypeRefs
+  allTypeRefs.foldl (fun bound typeRef => max bound (typeRefSize typeRef)) 0
+
 /-- Literal compatibility with an explicit step budget. A variable reference is compatible with
 any type; variable-bearing values are filtered out before this helper runs, and a nested variable
 is accepted here for totality. -/
@@ -671,13 +694,15 @@ private def literalCompatibleFuel (schema : Schema) : Nat → TypeRef → Value 
 
 /-- Whether `value` is a constant literal compatible with `typeRef`. A value containing a variable
 anywhere is accepted unchecked, because an applied directive's argument is an executable value
-rather than a schema default. The work is bounded by the sizes of the value and the type
-reference. -/
+rather than a schema default. The work is bounded by the value's node count times the largest
+type-reference size in the schema, which covers every type constructor a nested input-object
+descent can encounter. -/
 private def literalCompatible (schema : Schema) (typeRef : TypeRef) (value : Value) : Bool :=
   if containsVariable value then
     true
   else
-    literalCompatibleFuel schema (valueNodeCount value + typeRefSize typeRef + 1) typeRef value
+    let typeBound := max (typeRefSize typeRef) (schemaTypeRefBound schema)
+    literalCompatibleFuel schema (valueNodeCount value * typeBound + 1) typeRef value
 
 /-- The constant-default error of an input value definition, when its default references a
 variable. -/

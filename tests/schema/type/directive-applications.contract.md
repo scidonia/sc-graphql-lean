@@ -39,7 +39,7 @@ Then: the schema errors are empty (zero errors).
 ### G1C2
 
 Boundary action: `Schema.directiveApplicationErrors` and `Schema.errors` are invoked once for a
-schema whose object `Holder` applies `@specifiedBy` on its field `id` of type `String`.
+schema whose object `Holder` applies `@specifiedBy(url: "https://example.test")` on its field `id` of type `String`.
 
 Then: both report exactly `[.directiveApplication "specifiedBy" .fieldDefinition .misplaced]`.
 
@@ -53,7 +53,7 @@ Then: both report exactly `[.directiveApplication "oneOf" .scalar .misplaced]`.
 ### G1C4
 
 Boundary action: `Schema.directiveApplicationErrors` and `Schema.errors` are invoked once for a
-schema whose object `Holder` applies `@skip` on its field `id` of type `String`.
+schema whose object `Holder` applies `@skip(if: true)` on its field `id` of type `String`.
 
 Then: both report exactly `[.directiveApplication "skip" .fieldDefinition .misplaced]`.
 
@@ -67,7 +67,7 @@ Then: both report exactly `[.directiveApplication "deprecated" .inputObject .mis
 ### G1C6
 
 Boundary action: `Schema.directiveApplicationErrors` and `Schema.errors` are invoked once for a
-schema that applies `@specifiedBy` on the schema definition itself.
+schema that applies `@specifiedBy(url: "https://example.test")` on the schema definition itself.
 
 Then: both report exactly `[.directiveApplication "specifiedBy" .schema .misplaced]`.
 
@@ -123,7 +123,7 @@ Then: both report zero errors.
 ### G1C13
 
 Boundary action: `Schema.directiveApplicationErrors` and `Schema.errors` are invoked once for a
-schema whose object `Holder` applies `@skip` twice on its field `id` of type `String`.
+schema whose object `Holder` applies `@skip(if: true)` twice on its field `id` of type `String`.
 
 Then: both report exactly the three errors
 `[.directiveApplication "skip" .fieldDefinition .misplaced, .directiveApplication "skip" .fieldDefinition .misplaced, .directiveApplication "skip" .fieldDefinition .repeated]`
@@ -255,3 +255,12 @@ application on field `lookup` of object `Query` instead of `@skip(if: true)`.
 Then: the schema errors are exactly
 `[.nonConstantDefault "token", .directiveApplication "skip" .fieldDefinition .misplaced, .directiveArgument "skip" "if" .missingRequired, .requiredInputCycle ["First", "Second", "First"]]`
 in that order.
+
+### G1D10
+
+Boundary action: `Schema.errors` is invoked once for a schema whose object `Holder` applies
+`@inject(cfg: { opts: "x" })` on its field `id` of type `String`, where `@inject(cfg: Cfg)` is
+declared with locations `[.fieldDefinition]` and input object `Cfg` has field `opts` of type
+`[String!]!`.
+
+Then: the schema errors are empty (zero errors).

@@ -90,6 +90,13 @@ private def filterInputType : InputObjectTypeDefinition :=
       [ { name := "term", typeRef := .nonNull (.named "String") }
       , { name := "limit", typeRef := .named "Int" } ] }
 
+/-- An input object whose field needs a non-null list wrapper around a non-null scalar. -/
+private def nestedInputType : InputObjectTypeDefinition :=
+  { name := "NestedInput"
+    inputFields :=
+      [{ name := "opts"
+         typeRef := .nonNull (.list (.nonNull (.named "String"))) }] }
+
 /-- The `lookup` field whose arguments the argument checks exercise. -/
 private def lookupField : FieldDefinition :=
   { name := "lookup"
@@ -103,6 +110,7 @@ private def lookupField : FieldDefinition :=
       , { name := "mode", typeRef := .named "Mode" }
       , { name := "tags", typeRef := .list (.named "String") }
       , { name := "filter", typeRef := .named "FilterInput" }
+      , { name := "nested", typeRef := .named "NestedInput" }
       ] }
 
 /-- A schema whose query root exposes `lookup` with one argument of each declared input
@@ -112,7 +120,8 @@ private def argumentSchema : Schema :=
     types :=
       [ .object { name := "Query", fields := [lookupField] }
       , .enum modeType
-      , .inputObject filterInputType ] }
+      , .inputObject filterInputType
+      , .inputObject nestedInputType ] }
 
 /-! ## Observations -/
 
@@ -207,6 +216,10 @@ private def compatibleArgumentLiteralsAccepted : Except String Unit :=
   expectErrors argumentSchema
     "query { lookup(id: 42, count: 7, ratio: 1.5, label: \"text\", active: true, mode: FAST, tags: [\"a\", \"b\"], filter: { term: \"x\", limit: 3 }) }" []
 
+private def nestedListInputLiteralAccepted : Except String Unit :=
+  expectErrors argumentSchema
+    "query { lookup(id: 1, nested: { opts: \"x\" }) }" []
+
 private def checkFieldExistence : List (String × Except String Unit) :=
   [ ("a field absent from the operation's parent type is refused",
       undeclaredFieldRefused)
@@ -238,6 +251,8 @@ private def checkArguments : List (String × Except String Unit) :=
       incompatibleArgumentLiteralRefused)
   , ("literals of every supported input kind are accepted",
       compatibleArgumentLiteralsAccepted)
+  , ("a nested input-object field with a non-null list type accepts a coerced literal",
+      nestedListInputLiteralAccepted)
   ]
 
 /-! ## Directive-placement schema -/
@@ -424,6 +439,21 @@ private def declaredDirectiveDefaultedArgumentOmittedAccepted : Except String Un
 private def declaredDirectiveVariableArgumentAccepted : Except String Unit :=
   expectErrors limitSchema "query Q($n: Int!) { known @limit(min: $n) }" []
 
+/-- A schema declaring `@inject(cfg: NestedInput)` on fields. -/
+private def nestedDirectiveSchema : Schema :=
+  { queryRoot := some "Query"
+    types :=
+      [ .object queryType
+      , .inputObject nestedInputType ]
+    directiveDefinitions :=
+      [ { name := "inject"
+          arguments := [{ name := "cfg", typeRef := .named "NestedInput" }]
+          locations := [.field] } ] }
+
+private def declaredDirectiveNestedListInputLiteralAccepted : Except String Unit :=
+  expectErrors nestedDirectiveSchema
+    "query { known @inject(cfg: { opts: \"x\" }) }" []
+
 private def checkDirectivePlacements : List (String × Except String Unit) :=
   [ ("a directive defined for the query operation location is accepted there",
       directiveAcceptedAtQueryOperation)
@@ -503,6 +533,8 @@ private def checkDirectiveArguments : List (String × Except String Unit) :=
       declaredDirectiveDefaultedArgumentOmittedAccepted)
   , ("a variable reference in a declared directive argument is left to variable validation",
       declaredDirectiveVariableArgumentAccepted)
+  , ("a nested input-object field with a non-null list type accepts a coerced directive literal",
+      declaredDirectiveNestedListInputLiteralAccepted)
   ]
 
 /-! ## Selection-shape schema -/

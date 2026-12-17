@@ -222,3 +222,12 @@ cases — with `variableSchema`, which declares `@flag(if: Boolean!)` and `@pric
 
 Then: the variables check accepts and rejects variable types inside built-in and schema-declared directive
 arguments exactly as before; the shared effective-directive-definition table leaves its outcomes unchanged.
+
+### G1B15
+
+Boundary action: `GraphQL.Validation.validateFields` is invoked once against a schema declaring
+`@inject(cfg: NestedInput)` with locations `[.field]` — where input object `NestedInput` has field
+`opts` of type `[String!]!` — with the source `query { known @inject(cfg: { opts: "x" }) }`.
+
+Then: the returned `Array FieldError` is empty (zero errors) — a bare literal at a list position is
+coerced and accepted.

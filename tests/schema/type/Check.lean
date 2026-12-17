@@ -2339,6 +2339,33 @@ private def declaredDirectiveArgumentsAccepted : Except String Unit :=
           locations := [.fieldDefinition] } ])
   expectErrors schema []
 
+private def nestedListInputLiteralSchema (opts : Value) : Schema :=
+  directiveCheckSchema
+    [ .inputObject
+        { name := "Cfg"
+          inputFields :=
+            [{ name := "opts"
+               typeRef := .nonNull (.list (.nonNull (.named "String"))) }] }
+    , .object
+        { name := "Holder"
+          fields :=
+            [{ name := "id"
+               typeRef := .named "String"
+               directives :=
+                 [applicationWith "inject"
+                    [argument "cfg" (.object [("opts", opts)])]] }] } ]
+    (directiveDefinitions :=
+      [ { name := "inject"
+          arguments := [{ name := "cfg", typeRef := .named "Cfg" }]
+          locations := [.fieldDefinition] } ])
+
+private def nestedListInputLiteralAccepted : Except String Unit :=
+  expectErrors (nestedListInputLiteralSchema (.string "x")) []
+
+private def nestedListInputLiteralRefused : Except String Unit :=
+  expectDirectiveArgumentErrors (nestedListInputLiteralSchema (.int "3"))
+    [.directiveArgument "inject" "cfg" .incompatibleType]
+
 private def declaredDirectiveArgumentsWinOverBuiltinTable : Except String Unit :=
   let schema := directiveCheckSchema
     [ .scalar
@@ -2415,6 +2442,10 @@ private def checkDirectiveApplications : List (String × Except String Unit) :=
       declaredDirectiveArgumentRules)
   , ("a declared directive with compatible constant arguments is accepted",
       declaredDirectiveArgumentsAccepted)
+  , ("a nested input-object field with a non-null list type accepts a coerced literal",
+      nestedListInputLiteralAccepted)
+  , ("a nested input-object field with a non-null list type still refuses a wrong literal",
+      nestedListInputLiteralRefused)
   , ("a declared directive's arguments win over the built-in table",
       declaredDirectiveArgumentsWinOverBuiltinTable)
   , ("directive argument errors follow directive-application errors and precede the input cycle",
