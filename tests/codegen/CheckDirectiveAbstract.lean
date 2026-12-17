@@ -126,6 +126,57 @@ private def abstractRepeatedFieldsOperationText : String :=
     "}"
   ]
 
+private def abstractCoveringNestingSchemaText : String :=
+  String.intercalate "\n" [
+    "directive @trace(label: String!) on FIELD | INLINE_FRAGMENT",
+    "",
+    "interface Node {",
+    "  id: ID!",
+    "  label: String",
+    "}",
+    "",
+    "type AdminUser implements Node {",
+    "  id: ID!",
+    "  label: String",
+    "  adminLevel: Int!",
+    "}",
+    "",
+    "type GuestUser implements Node {",
+    "  id: ID!",
+    "  label: String",
+    "  guestSince: String",
+    "}",
+    "",
+    "type Query {",
+    "  node(id: ID!): Node",
+    "}"
+  ]
+
+private def abstractCoveringNestingOperationText : String :=
+  String.intercalate "\n" [
+    "query AbstractCoveringNesting($wrapAdmin: Boolean!, $wrapSpread: Boolean!) {",
+    "  node(id: \"n1\") {",
+    "    ... on Node @include(if: $wrapAdmin) {",
+    "      ... on AdminUser {",
+    "        adminLevel",
+    "      }",
+    "    }",
+    "    ...NodeAdminSpread @include(if: $wrapSpread)",
+    "    ... on Node @trace(label: \"wrap\") {",
+    "      ... on GuestUser {",
+    "        guestSince",
+    "      }",
+    "    }",
+    "  }",
+    "}",
+    "",
+    "fragment NodeAdminSpread on Node {",
+    "  ... on AdminUser {",
+    "    aliasLevel: adminLevel",
+    "  }",
+    "}"
+  ]
+
 /-- Fail unless `condition` holds, reporting `message`. -/
 private def expect (condition : Bool) (message : String) : Except String Unit :=
   if condition then .ok () else .error message
@@ -281,6 +332,15 @@ private def spreadNamed (selections : List Selection) (name : String) :
   match found with
   | [spread] => pure spread
   | _ => throw s!"expected exactly one fragment spread named {name}, found {found.length}"
+
+/-- The inline fragment at `index` in selection order, with its type condition, directives, and
+nested selections. -/
+private def inlineFragmentAt (selections : List Selection) (index : Nat) :
+    Except String (Option String × List Directive × List Selection) := do
+  match ((inlineFragmentTriples selections).drop index).head? with
+  | some entry => pure entry
+  | none =>
+    throw s!"expected an inline fragment at index {index}, found {(inlineFragmentTriples selections).length} inline fragments"
 
 /-- The unique directive with the given name carrying exactly one `if` argument bound to the
 named variable. -/
@@ -610,6 +670,92 @@ private def repeatedFieldsAssertionProgram : String :=
     "]"
   ])
 
+private def coveringNestingAssertionProgram : String :=
+  String.intercalate "\n"
+    (assertionPreludeFor "GeneratedAbstractCoveringNesting" "Generated_AbstractCoveringNesting" ++ [
+    "",
+    "private def decodedRoot (text : String) := do",
+    "  let json ← parseJson text",
+    "  match GqlDecode_AbstractCoveringNesting json with",
+    "  | .error error => throw s!\"the generated decoder rejected the response: {repr error}\"",
+    "  | .ok response =>",
+    "    match response.data with",
+    "    | .value root => pure root",
+    "    | .absent => throw \"response data is absent, expected a present value\"",
+    "    | .null => throw \"response data is null, expected a present value\"",
+    "",
+    "private def decodedNode (text : String) := do",
+    "  let root ← decodedRoot text",
+    "  expectSome root.gql_node \"node decoded to null, expected an object\"",
+    "",
+    "private def adminFullNode := decodedNode \"{\\\"data\\\":{\\\"node\\\":{\\\"__typename\\\":\\\"AdminUser\\\",\\\"adminLevel\\\":7,\\\"aliasLevel\\\":9}}}\"",
+    "private def adminEmptyNode := decodedNode \"{\\\"data\\\":{\\\"node\\\":{\\\"__typename\\\":\\\"AdminUser\\\"}}}\"",
+    "private def guestPresentNode := decodedNode \"{\\\"data\\\":{\\\"node\\\":{\\\"__typename\\\":\\\"GuestUser\\\",\\\"guestSince\\\":\\\"2024\\\"}}}\"",
+    "private def guestNullNode := decodedNode \"{\\\"data\\\":{\\\"node\\\":{\\\"__typename\\\":\\\"GuestUser\\\",\\\"guestSince\\\":null}}}\"",
+    "",
+    "private def checkAdminFullTypename : Except String Unit := do",
+    "  let node ← adminFullNode",
+    "  match node with",
+    "  | .«AdminUser» common _ =>",
+    "    expect (common.gql___typename == \"AdminUser\") s!\"the AdminUser common typename was {common.gql___typename}, expected AdminUser\"",
+    "  | other => throw s!\"the full AdminUser envelope decoded to {repr other}, expected the AdminUser variant\"",
+    "",
+    "private def checkAdminFullAdminLevel : Except String Unit := do",
+    "  let node ← adminFullNode",
+    "  match node with",
+    "  | .«AdminUser» _ specific => expectPresent specific.gql_adminLevel 7 \"gql_adminLevel\"",
+    "  | other => throw s!\"the full AdminUser envelope decoded to {repr other}, expected the AdminUser variant\"",
+    "",
+    "private def checkAdminFullAliasLevel : Except String Unit := do",
+    "  let node ← adminFullNode",
+    "  match node with",
+    "  | .«AdminUser» _ specific => expectPresent specific.gql_aliasLevel 9 \"gql_aliasLevel\"",
+    "  | other => throw s!\"the full AdminUser envelope decoded to {repr other}, expected the AdminUser variant\"",
+    "",
+    "private def checkAdminEmptyAdminLevel : Except String Unit := do",
+    "  let node ← adminEmptyNode",
+    "  match node with",
+    "  | .«AdminUser» _ specific => expectOmitted specific.gql_adminLevel \"gql_adminLevel\"",
+    "  | other => throw s!\"the typename-only AdminUser envelope decoded to {repr other}, expected the AdminUser variant\"",
+    "",
+    "private def checkAdminEmptyAliasLevel : Except String Unit := do",
+    "  let node ← adminEmptyNode",
+    "  match node with",
+    "  | .«AdminUser» _ specific => expectOmitted specific.gql_aliasLevel \"gql_aliasLevel\"",
+    "  | other => throw s!\"the typename-only AdminUser envelope decoded to {repr other}, expected the AdminUser variant\"",
+    "",
+    "private def checkGuestPresentGuestSince : Except String Unit := do",
+    "  let node ← guestPresentNode",
+    "  match node with",
+    "  | .«GuestUser» _ specific =>",
+    "    expect (specific.gql_guestSince == some \"2024\") s!\"the decoded guestSince was {repr specific.gql_guestSince}, expected some 2024\"",
+    "  | other => throw s!\"the present GuestUser envelope decoded to {repr other}, expected the GuestUser variant\"",
+    "",
+    "private def checkGuestNullGuestSince : Except String Unit := do",
+    "  let node ← guestNullNode",
+    "  match node with",
+    "  | .«GuestUser» _ specific =>",
+    "    expect (specific.gql_guestSince == none) s!\"the decoded guestSince was {repr specific.gql_guestSince}, expected none\"",
+    "  | other => throw s!\"the null guestSince GuestUser envelope decoded to {repr other}, expected the GuestUser variant\"",
+    "",
+    "private def checkGuestMissingSinceFails : Except String Unit := do",
+    "  let json ← parseJson \"{\\\"data\\\":{\\\"node\\\":{\\\"__typename\\\":\\\"GuestUser\\\"}}}\"",
+    "  match GqlDecode_AbstractCoveringNesting json with",
+    "  | .ok _ => throw \"decoding a GuestUser response without guestSince succeeded, expected failure\"",
+    "  | .error _ => pure ()",
+    "",
+    "def main : IO Unit := report [",
+    "  (\"the full AdminUser envelope decodes common typename AdminUser\", checkAdminFullTypename),",
+    "  (\"the full AdminUser envelope decodes gql_adminLevel to present 7\", checkAdminFullAdminLevel),",
+    "  (\"the full AdminUser envelope decodes gql_aliasLevel to present 9\", checkAdminFullAliasLevel),",
+    "  (\"the typename-only AdminUser envelope decodes gql_adminLevel to omitted\", checkAdminEmptyAdminLevel),",
+    "  (\"the typename-only AdminUser envelope decodes gql_aliasLevel to omitted\", checkAdminEmptyAliasLevel),",
+    "  (\"the present GuestUser envelope decodes gql_guestSince to some 2024\", checkGuestPresentGuestSince),",
+    "  (\"the null GuestUser envelope decodes gql_guestSince to none\", checkGuestNullGuestSince),",
+    "  (\"a GuestUser response without the ordinary nullable guestSince fails to decode\", checkGuestMissingSinceFails)",
+    "]"
+  ])
+
 private def nestedAssertionProgram : String :=
   String.intercalate "\n"
     (assertionPreludeFor "GeneratedAbstractNestedDirectives" "Generated_AbstractNestedDirectives" ++ [
@@ -868,6 +1014,116 @@ private def repeatedFieldsDocumentAssertions (moduleText : String) : Except Stri
   ]
   collect checks
 
+/-- Assert the wrapper at `index` is a `Node` inline fragment carrying `expectedDirectives`, with
+no direct fields or spreads and exactly one nested narrowing inline fragment whose fields are
+`expectedFields`. -/
+private def expectNodeWrapper (selections : List Selection) (index : Nat)
+    (expectedDirectives : List Directive) (innerType : String)
+    (expectedFields : List (String × List Directive)) : Except String Unit := do
+  let (typeCondition, directives, nested) ← inlineFragmentAt selections index
+  let _ ← expect (typeCondition == some "Node")
+    s!"the node inline fragment at index {index} had type condition {repr typeCondition}, expected some Node"
+  let _ ← expect (directives == expectedDirectives)
+    s!"the node inline fragment at index {index} carried directives {repr directives}, expected {repr expectedDirectives}"
+  let directFields := directFieldPairs nested
+  let _ ← expect directFields.isEmpty
+    s!"the Node wrapper at index {index} had direct fields {repr directFields}, expected none"
+  let nestedSpreads := spreadSelections nested
+  let _ ← expect nestedSpreads.isEmpty
+    s!"the Node wrapper at index {index} contained {nestedSpreads.length} fragment spreads, expected none"
+  let innerInlineFragments := inlineFragmentTriples nested
+  let _ ← expect (innerInlineFragments.length == 1)
+    s!"the Node wrapper at index {index} contained {innerInlineFragments.length} inline fragments, expected exactly one"
+  let (innerTypeCondition, innerDirectives, innerNested) ← inlineFragmentAt nested 0
+  let _ ← expect (innerTypeCondition == some innerType)
+    s!"the nested inline fragment in Node wrapper {index} had type condition {repr innerTypeCondition}, expected some {innerType}"
+  let _ ← expect innerDirectives.isEmpty
+    s!"the nested {innerType} inline fragment in Node wrapper {index} carried directives {repr innerDirectives}, expected none"
+  let innerFields ← directFieldSelections innerNested
+  expect (innerFields == expectedFields)
+    s!"the nested {innerType} inline fragment in Node wrapper {index} had direct fields {repr innerFields}, expected {repr expectedFields}"
+
+/-- The parsed-document AST assertions for ABSTR4. -/
+private def coveringNestingDocumentAssertions (moduleText : String) : Except String Unit := do
+  let _ ← namespaceDeclared moduleText "namespace Generated_AbstractCoveringNesting"
+  let emittedDocument ← extractGqlDocument moduleText
+  let document ← parseEmittedDocument emittedDocument
+  let operation ← singleOperation document "AbstractCoveringNesting"
+  let nodeSelections ← uniqueFieldSelection operation.selectionSet "node"
+  let variableNames := operation.variableDefinitions.map fun input => input.name
+  let variablesOkay :=
+    variableNames == ["wrapAdmin", "wrapSpread"] &&
+      operation.variableDefinitions.all fun input =>
+        decide (input.typeRef = .nonNull (.named "Boolean"))
+  let nodeFields := directFieldPairs nodeSelections
+  let bareNames := ["adminLevel", "aliasLevel", "guestSince"]
+  let noBareFields := !(nodeFields.any fun field => bareNames.contains field.1)
+  let nodeInlineFragments := inlineFragmentTriples nodeSelections
+  let nodeSpreads := spreadSelections nodeSelections
+  let checks : List (Except String Unit) := [
+    expect variablesOkay
+      s!"the variable definitions were {repr (operation.variableDefinitions.map fun input => (input.name, input.typeRef))}, expected wrapAdmin and wrapSpread each non-null Boolean",
+    expect (nodeFields == [("__typename", [])])
+      s!"the node selection's direct fields were {repr nodeFields}, expected exactly __typename with no directives",
+    expect noBareFields
+      s!"the node selection carries a bare direct field among {repr bareNames}: {repr nodeFields}",
+    expect (nodeInlineFragments.length == 2)
+      s!"the node selection contained {nodeInlineFragments.length} inline fragments, expected exactly two",
+    expect (nodeInlineFragments.all fun entry => entry.1 == some "Node")
+      s!"the top-level node inline fragments were {repr (nodeInlineFragments.map fun entry => entry.1)}, expected only Node wrappers",
+    expect (nodeSpreads.length == 1)
+      s!"the node selection contained {nodeSpreads.length} fragment spreads, expected exactly one",
+    expectNodeWrapper nodeSelections 0 [directiveWithVariable "include" "wrapAdmin"]
+      "AdminUser" [("adminLevel", [])],
+    expectNodeWrapper nodeSelections 1 [directiveWithStringArgument "trace" "label" "wrap"]
+      "GuestUser" [("guestSince", [])],
+    (do
+      let spread ← spreadNamed nodeSelections "NodeAdminSpread"
+      let _ ← expect (spread.arguments.isEmpty)
+        s!"the NodeAdminSpread spread carried arguments {repr spread.arguments}, expected none"
+      expect (spread.directives == [directiveWithVariable "include" "wrapSpread"])
+        s!"the NodeAdminSpread spread directives were {repr spread.directives}, expected include(if: $wrapSpread)"),
+    (do
+      let definitions := fragmentDefinitions document
+      let names := definitions.map fun definition => definition.name
+      let _ ← expect (names == ["NodeAdminSpread"])
+        s!"the fragment definitions were {repr names}, expected exactly NodeAdminSpread"
+      match definitions with
+      | [definition] => do
+        let definitionFields := directFieldPairs definition.selectionSet
+        let _ ← expect definitionFields.isEmpty
+          s!"the NodeAdminSpread direct fields were {repr definitionFields}, expected none"
+        let definitionSpreads := spreadSelections definition.selectionSet
+        let _ ← expect definitionSpreads.isEmpty
+          s!"the NodeAdminSpread selection carried {definitionSpreads.length} fragment spreads, expected none"
+        let definitionInlineFragments := inlineFragmentTriples definition.selectionSet
+        let _ ← expect (definitionInlineFragments.length == 1)
+          s!"the NodeAdminSpread selection contained {definitionInlineFragments.length} inline fragments, expected exactly one"
+        let (innerType, innerDirectives, innerNested) ← inlineFragmentAt definition.selectionSet 0
+        let _ ← expect (innerType == some "AdminUser")
+          s!"the NodeAdminSpread inline fragment type condition was {repr innerType}, expected some AdminUser"
+        let _ ← expect innerDirectives.isEmpty
+          s!"the NodeAdminSpread AdminUser inline fragment carried directives {repr innerDirectives}, expected none"
+        match innerNested with
+        | [selection] =>
+          match selection with
+          | .field alias name _ directives children => do
+            let _ ← expect (alias == some "aliasLevel")
+              s!"the NodeAdminSpread field alias was {repr alias}, expected some aliasLevel"
+            let _ ← expect (name == "adminLevel")
+              s!"the NodeAdminSpread field name was {repr name}, expected adminLevel"
+            let _ ← expect directives.isEmpty
+              s!"the NodeAdminSpread field carried directives {repr directives}, expected none"
+            expect children.isNone
+              "the NodeAdminSpread field carried a selection set, expected none"
+          | other =>
+            throw s!"the NodeAdminSpread AdminUser selection contained {repr other}, expected one field"
+        | other =>
+          throw s!"the NodeAdminSpread AdminUser selection contained {other.length} selections, expected exactly one field"
+      | _ => throw s!"expected exactly one fragment definition, found {definitions.length}")
+  ]
+  collect checks
+
 /-- Actor: a package consumer invoking the built codegen executable and a package consumer of the
 generated `GeneratedAbstractDirectives` module.
 Boundary: the codegen CLI over the embedded interface schema and AbstractDirectives operation,
@@ -995,6 +1251,49 @@ private def checkAbstractRepeatedFields : IO (Except String Unit) := do
       expect (okLines.length == 7)
         s!"the assertion program printed {okLines.length} ok results, expected one per assertion (7): {assertionRun.stdout}{assertionRun.stderr}"
 
+/-- Actor: a package consumer invoking the built codegen executable and a package consumer of the
+generated `GeneratedAbstractCoveringNesting` module.
+Boundary: the codegen CLI over the embedded AdminUser/GuestUser interface schema with
+`directive @trace(label: String!) on FIELD` and the AbstractCoveringNesting operation, writing
+`GeneratedAbstractCoveringNesting.lean`, and that module compiled and exercised by its assertion
+program.
+Outcome: ABSTR4 — directive-bearing covering wrappers around narrowing abstract selections keep
+their directives and suppress bare synthetic top-level variants, while the decoder keeps the
+conditional presence of the AdminUser projections and the ordinary nullable GuestUser field. -/
+private def checkAbstractCoveringNesting : IO (Except String Unit) := do
+  IO.FS.withTempDir fun directory => do
+    let schema := directory / "schema.graphql"
+    let operation := directory / "operation.graphql"
+    let output := directory / "GeneratedAbstractCoveringNesting.lean"
+    IO.FS.writeFile schema abstractCoveringNestingSchemaText
+    IO.FS.writeFile operation abstractCoveringNestingOperationText
+    let run ← runCodegen schema.toString operation.toString "AbstractCoveringNesting" output.toString
+    if run.exitCode != 0 then
+      return .error s!"the AbstractCoveringNesting operation exited {run.exitCode}, expected 0: {run.stderr}"
+    let wroteOutput ← output.pathExists
+    if !wroteOutput then
+      return .error s!"the CLI exited 0 but wrote no {output}"
+    let moduleText ← IO.FS.readFile output
+    match coveringNestingDocumentAssertions moduleText with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let olean := directory / "GeneratedAbstractCoveringNesting.olean"
+    let compileRun ← compileModule directory output olean
+    if compileRun.exitCode != 0 then
+      return .error s!"the generated module did not compile (exit {compileRun.exitCode}): {compileRun.stderr}"
+    let oleanExists ← olean.pathExists
+    if !oleanExists then
+      return .error s!"the generated module compiled with exit 0 but produced no {olean}"
+    let program := directory / "assertion.lean"
+    IO.FS.writeFile program coveringNestingAssertionProgram
+    let assertionRun ← runAssertionProgram directory program
+    let okLines := (assertionRun.stdout.splitOn "\n").filter fun line => line.startsWith "ok "
+    pure do
+      let _ ← expect (assertionRun.exitCode == 0)
+        s!"the assertion program exited {assertionRun.exitCode}, expected 0: {assertionRun.stdout}{assertionRun.stderr}"
+      expect (okLines.length == 8)
+        s!"the assertion program printed {okLines.length} ok results, expected one per assertion (8): {assertionRun.stdout}{assertionRun.stderr}"
+
 def main : IO Unit := do
   let checks : List (String × IO (Except String Unit)) := [
     ("ABSTR1 directive-bearing covering and narrowing constructs on an abstract parent are emitted conditionally without unconditional copies",
@@ -1002,7 +1301,9 @@ def main : IO Unit := do
     ("ABSTR2 directive-bearing constructs nested inside a narrowing abstract selection are emitted inside the variant with their directives and reach nested fragment definitions",
       checkAbstractNestedDirectives),
     ("ABSTR3 repeated response-key occurrences on an abstract common field preserve each occurrence's directives without moving conditions onto a bare field",
-      checkAbstractRepeatedFields)
+      checkAbstractRepeatedFields),
+    ("ABSTR4 directive-bearing covering constructs wrapping a narrowing abstract selection keep the covering directive and suppress bare synthetic variants",
+      checkAbstractCoveringNesting)
   ]
   let mut failures := 0
   for (scenario, check) in checks do

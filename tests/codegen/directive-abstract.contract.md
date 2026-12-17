@@ -24,9 +24,13 @@ directive preservation is present): that revision accepts the operation and exit
 merges repeated common response-key occurrences into one bare field carrying only the first
 occurrence's directives, losing later custom directives and moving a conditional directive onto
 a bare field (`77f23b6` predates custom directive preservation and refuses `@trace` at CLI exit
-1, so it is not ABSTR3's nominated red revision). Each scenario is drafted against the worktree
-and run against its nominated revision in an isolated `git archive <revision> | tar -x` copy to
-record the assertion red, then run green on the worktree after the abstract-emission fixes.
+1, so it is not ABSTR3's nominated red revision). ABSTR4 is `red` at
+`49ca82b2b6990ea528a7bac4d849afd50c362730` (the pre-fix tip after the ABSTR3 fix, where
+ABSTR1/ABSTR2/ABSTR3 are green): covering inline/spread wrappers carrying directives around a
+narrowing abstract selection lose the wrapper's directives and emit bare synthetic variant inline
+fragments. Each scenario is drafted against the worktree and run against its nominated revision
+in an isolated `git archive <revision> | tar -x` copy to record the assertion red, then run green
+on the worktree after the abstract-emission fixes.
 
 ## Focused commands
 
@@ -341,6 +345,114 @@ Expected failure: the parsed-document AST assertions (the missing unconditional 
 selection, the missing `trace(label: "b")` occurrence, and the merged conditional-only `label`),
 while the CLI exit-status and decoder assertions pass.
 
+### ABSTR4 — directive-bearing covering constructs wrapping a narrowing abstract selection keep the covering directive and suppress bare synthetic variants (C2, C4)
+
+Actor: a package consumer invoking the built codegen executable and a package consumer of the
+generated `GeneratedAbstractCoveringNesting` module.
+
+Boundary: the codegen CLI over the `Node`/`AdminUser`/`GuestUser` interface schema with
+`directive @trace(label: String!) on FIELD | INLINE_FRAGMENT` added, and the scratch operation
+written to a temporary directory:
+
+```graphql
+query AbstractCoveringNesting($wrapAdmin: Boolean!, $wrapSpread: Boolean!) {
+  node(id: "n1") {
+    ... on Node @include(if: $wrapAdmin) {
+      ... on AdminUser {
+        adminLevel
+      }
+    }
+    ...NodeAdminSpread @include(if: $wrapSpread)
+    ... on Node @trace(label: "wrap") {
+      ... on GuestUser {
+        guestSince
+      }
+    }
+  }
+}
+
+fragment NodeAdminSpread on Node {
+  ... on AdminUser {
+    aliasLevel: adminLevel
+  }
+}
+```
+
+requested name `AbstractCoveringNesting`, output `GeneratedAbstractCoveringNesting.lean` in a
+fresh temporary directory; then the generated module compiled with `lean -o` and an embedded
+`lean --run` assertion program.
+
+Then:
+
+- The CLI exits 0 and writes the output file; the module declares the exact line
+  `namespace Generated_AbstractCoveringNesting`.
+- Parsing the module's `gqlDocument` with `GraphQL.Language.parseLocated` yields exactly one
+  operation definition named `some "AbstractCoveringNesting"` with variable definitions
+  `wrapAdmin`, `wrapSpread`, each of non-null type `Boolean`.
+- The `node` selection's direct field selections (ignoring inline fragments and spreads) are
+  exactly `__typename` with no directives; it has no bare `adminLevel`, `aliasLevel`, or
+  `guestSince` direct selection.
+- The `node` selection contains exactly two inline fragments, both with type condition
+  `some "Node"`, in source order:
+  1. directives exactly `[include(if: $wrapAdmin)]`, whose nested selections have no direct
+     fields and exactly one inline fragment with type condition `some "AdminUser"`, no
+     directives, whose nested direct field selections are exactly `adminLevel` with no
+     directives (no fragment spreads);
+  2. directives exactly `[trace(label: "wrap")]`, whose nested selections have no direct fields
+     and exactly one inline fragment with type condition `some "GuestUser"`, no directives,
+     whose nested direct field selections are exactly `guestSince` with no directives (no
+     fragment spreads).
+- The `node` selection contains exactly one fragment spread named `NodeAdminSpread` with no
+  arguments and directives exactly `[include(if: $wrapSpread)]`.
+- There are no synthetic top-level `AdminUser` or `GuestUser` inline fragments in the `node`
+  selection (the only top-level inline fragments are the two `Node` wrappers above).
+- The document's fragment definitions are exactly one definition named `NodeAdminSpread`; its
+  direct field selections are empty and it contains exactly one inline fragment with type
+  condition `some "AdminUser"`, no directives, whose nested direct field selections are exactly
+  one field with alias `some "aliasLevel"`, field name `adminLevel`, no directives, and no
+  selection set.
+- The assertion program's decode results over response envelopes parsed from JSON:
+  - decoding `{"data":{"node":{"__typename":"AdminUser","adminLevel":7,"aliasLevel":9}}}`
+    yields a present `node` matching the `AdminUser` variant whose common object has
+    `gql___typename = "AdminUser"` and whose specific object has
+    `gql_adminLevel = .present 7` and `gql_aliasLevel = .present 9`;
+  - decoding `{"data":{"node":{"__typename":"AdminUser"}}}` yields a present `node` matching the
+    `AdminUser` variant with `gql_adminLevel = .omitted` and `gql_aliasLevel = .omitted`;
+  - decoding `{"data":{"node":{"__typename":"GuestUser","guestSince":"2024"}}}` yields a
+    present `node` matching the `GuestUser` variant whose specific object has
+    `gql_guestSince = some "2024"` (ordinary nullable `Option String`, not presence);
+  - decoding `{"data":{"node":{"__typename":"GuestUser","guestSince":null}}}` yields a present
+    `node` matching the `GuestUser` variant with `gql_guestSince = none`;
+  - decoding `{"data":{"node":{"__typename":"GuestUser"}}}` fails to decode (the ordinary
+    nullable `guestSince` member is missing, distinguishing it from a presence wrapper).
+  The assertion program exits 0 printing one `ok` line per assertion and the check exits 0.
+- The generated module compiles with `lean -o` and produces its olean.
+
+Relation binding: each covering wrapper's directive binds to that wrapper's emitted inline
+fragment or spread at the `node` selection (`include(if: $wrapAdmin)` on the first `Node`
+wrapper, `include(if: $wrapSpread)` on the `NodeAdminSpread` spread, `trace(label: "wrap")` on
+the second `Node` wrapper); the nested `AdminUser`/`GuestUser` inline fragments bind inside those
+wrappers and the `NodeAdminSpread` fragment definition; the absence of synthetic top-level
+variant inline fragments and bare direct fields binds suppression of suppressed variants; the
+decoder assertions bind the conditional presence states (`GqlPresence`) of `adminLevel` and
+`aliasLevel` and the ordinary nullable state of `guestSince`.
+
+Reachability: `red` at `49ca82b2b6990ea528a7bac4d849afd50c362730`.
+
+Base observation: at `49ca82b2b6990ea528a7bac4d849afd50c362730` the same invocation exits 0 and
+writes the module, and its decoder presence assertions already hold, but the parsed `gqlDocument`
+fails the relation binding: the covering inline `@include` wrapper is omitted (its only child is
+a narrowing inline fragment, which `abstractEntrySelections` did not recurse into), the
+`@trace` wrapper is likewise omitted, the `NodeAdminSpread` spread is retained with
+`@include(if: $wrapSpread)` beside a bare unconditional synthetic `AdminUser` variant, and bare
+synthetic `AdminUser`/`GuestUser` inline fragments are emitted instead of the wrappers with
+their nested narrowing selections. (The same defect exists at `5a84eb6`, where ABSTR3 is also
+red; `49ca82b` is nominated so ABSTR1-ABSTR3 are green at ABSTR4's red revision.)
+
+Expected failure: the parsed-document AST assertions (covering `Node` wrappers with their
+directives and nested narrowing entries, spread wrapper, and absence of bare synthetic variant
+inline fragments), while the CLI exit-status and decoder assertions pass.
+
 ## Approval and pinning
 
 The scenario check is drafted from this record into
@@ -352,5 +464,7 @@ check is run against an isolated
 `git archive 77f23b602a6f787b2f6a45d9e725da974b4bbef3 | tar -x` copy for ABSTR1/ABSTR2 reds and
 against an isolated
 `git archive 5a84eb6821e44d578eb2f670ea53c5c5c8885c6b | tar -x` copy for the ABSTR3 red (where
-ABSTR1/ABSTR2 are asserted green and ABSTR3 assertion-red), and against the fixed worktree to
-record the green runs; the approved bytes are staged before the item commit.
+ABSTR1/ABSTR2 are asserted green and ABSTR3 assertion-red), against an isolated
+`git archive 49ca82b2b6990ea528a7bac4d849afd50c362730 | tar -x` copy for the ABSTR4 red (where
+ABSTR1/ABSTR2/ABSTR3 are asserted green and ABSTR4 assertion-red), and against the fixed
+worktree to record the green runs; the approved bytes are staged before the item commit.

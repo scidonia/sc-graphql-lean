@@ -66,11 +66,14 @@ discriminated by an injected `__typename`; common fields contributed only inside
 directive-bearing covering inline fragment or fragment spread are emitted inside that retained
 construct rather than as bare common selections, and directive-bearing constructs nested inside
 a narrowing selection of a concrete variant are emitted inside that variant's synthetic inline
-fragment from the variant's recorded entries. Repeated occurrences of one abstract common
-response key are recorded with their own preserved directives, so each distinct occurrence is
-emitted in source order rather than collapsing onto the merged field's first directives. A query
-resolves its root through the schema's query root, a mutation through its mutation root, and a
-subscription through its subscription root.
+fragment from the variant's recorded entries. Directive-bearing covering inline fragments and
+spreads retain their nested narrowing entries so those constructs are emitted inside the wrapper,
+while narrowing reached under such a wrapper contributes only to the decode shape and does not
+emit a bare synthetic variant. Repeated occurrences of one abstract common response key are
+recorded with their own preserved directives, so each distinct occurrence is emitted in source
+order rather than collapsing onto the merged field's first directives. A query resolves its root
+through the schema's query root, a mutation through its mutation root, and a subscription through
+its subscription root.
 
 A spread site binds its target fragment's parameters: a supplied literal stays a literal, a
 supplied operation variable stays a variable reference, a nested spread forwarding an outer
@@ -364,6 +367,10 @@ structure OutputAbstract where
   /-- Ordered occurrences of bare common response keys paired with each occurrence's preserved
   directives; repeated keys keep every distinct directive list in source order. -/
   bareOccurrences : List (String × List Directive) := []
+  /-- Concrete type names whose synthetic variant inline fragments are emitted at the abstract
+  level, in first-seen order; narrowing reached under a directive-bearing covering construct is
+  decode-only and emitted through its wrapper. -/
+  emittedVariants : List String := []
 deriving Repr, BEq
 
 /-- One operation variable. -/
@@ -601,10 +608,9 @@ private def conditionDisjunction (existing incoming : PresenceCondition) :
 
 /-- Merge two occurrences of one response key: equal conditions keep their atom, and distinct
 conditions combine into a disjunction with an unconditional occurrence absorbing. -/
-private def mergeCondition (existing incoming : PresenceCondition) :
-    Except String PresenceCondition :=
-  if existing == incoming then .ok existing
-  else .ok (conditionDisjunction existing incoming)
+private def mergeCondition (existing incoming : PresenceCondition) : PresenceCondition :=
+  if existing == incoming then existing
+  else conditionDisjunction existing incoming
 
 /-- Merge one occurrence into the accumulated fields, keeping first-seen response-key order. -/
 private def mergeOne : List MergedField → MergedField → Except String (List MergedField)
@@ -613,7 +619,7 @@ private def mergeOne : List MergedField → MergedField → Except String (List 
     if existing.key == field.key then do
       ensure (existing.fieldName == field.fieldName)
         s!"response key {field.key} names both {existing.fieldName} and {field.fieldName}"
-      let condition ← mergeCondition existing.condition field.condition
+      let condition := mergeCondition existing.condition field.condition
       if existing.condition == field.condition then
         .ok ({ existing with children := existing.children ++ field.children } :: rest)
       else do
@@ -942,7 +948,8 @@ private structure AbstractSelections where
   /-- The concrete-specific fields, keyed by concrete GraphQL type name. -/
   variants : List (String × List MergedField) := []
   /-- Direct occurrences retained for the emitted abstract selection, such as a directive-bearing
-  fragment spread on the abstract parent. -/
+  fragment spread or covering inline fragment on the abstract parent, including nested narrowing
+  entries inside a retained wrapper. -/
   entries : Array SelectionEntry := #[]
   /-- Directives attached to each concrete variant's synthetic inline fragment, keyed by concrete
   GraphQL type name. -/
@@ -955,6 +962,9 @@ private structure AbstractSelections where
   /-- Ordered bare common field occurrences as response key and preserved directives, starting
   with the injected `__typename`. -/
   bareOccurrences : List (String × List Directive) := [("__typename", [])]
+  /-- Concrete type names whose synthetic variant inline fragments are emitted at the abstract
+  level, in first-seen order. -/
+  emittedVariants : List String := []
 
 /-- Record one common response key that has a bare occurrence outside a directive-bearing
 covering construct. -/
@@ -967,6 +977,13 @@ private def recordBareKey (accumulated : AbstractSelections) (key : String) :
 private def recordBareOccurrence (accumulated : AbstractSelections) (key : String)
     (directives : List Directive) : AbstractSelections :=
   { accumulated with bareOccurrences := accumulated.bareOccurrences ++ [(key, directives)] }
+
+/-- Record one concrete type whose synthetic variant inline fragment is emitted at the abstract
+level, keeping first-seen order without duplicates. -/
+private def recordEmittedVariant (accumulated : AbstractSelections) (typeName : String) :
+    AbstractSelections :=
+  if accumulated.emittedVariants.contains typeName then accumulated
+  else { accumulated with emittedVariants := accumulated.emittedVariants ++ [typeName] }
 
 /-- Merge one concrete type's fields into the variant list, preserving first-seen type order. -/
 private partial def mergeVariantFields (variants : List (String × List MergedField))
@@ -1141,8 +1158,9 @@ private partial def applyAbstractFragment (schema : Schema)
 
 /-- Collect the direct selection entries a covering inline fragment over an abstract parent
 preserves when it carries directives, so its retained inline-fragment entry has concrete nested
-selections. Narrowing inline fragments stay normalized into synthetic variants and their
-directives ride those variants. -/
+selections. Every nested inline fragment is retained with its own preserved directives and
+entries, including narrowing fragments inside the wrapper; only narrowing reached outside a
+directive-bearing wrapper emits a synthetic variant at the abstract level. -/
 private partial def abstractEntrySelections (schema : Schema) (parentType : String)
     (env : ParameterEnvironment) (selections : List Selection) :
     Except String (Array SelectionEntry) :=
@@ -1167,20 +1185,19 @@ private partial def abstractEntrySelections (schema : Schema) (parentType : Stri
         let (condition?, preserved) ← resolvePresenceCondition condition env directives
         match condition? with
         | none => pure none
-        | some _ =>
-          if conditionCoversParent schema parentType condition then do
-            let nested ← abstractEntrySelections schema parentType env selectionSet
-            if nested.isEmpty then pure none
-            else pure (some (.inlineFragment typeCondition preserved nested))
-          else pure none
+        | some _ => do
+          let nested ← abstractEntrySelections schema parentType env selectionSet
+          if nested.isEmpty then pure none
+          else pure (some (.inlineFragment typeCondition preserved nested))
     let tail ← abstractEntrySelections schema parentType env rest
     match head with
     | some entry => .ok (#[entry] ++ tail)
     | none => .ok tail
 
 /-- Expand one narrowing fragment's selection set under each concrete type it matches, merging
-the resulting fields into that concrete type's variant and attaching any inline-fragment
-directives to the variant. -/
+the resulting fields into that concrete type's variant decode shape. Outside a directive-bearing
+covering wrapper, the variant's entries, inline-fragment directives, and emitted-variant marker
+are recorded; under such a wrapper the fields are decode-only and emitted through the wrapper. -/
 private partial def applyAbstractNarrowing (schema : Schema)
     (fragments : List FragmentDefinition) (stack : List String)
     (env : ParameterEnvironment) (enclosing : PresenceCondition) (types : List String)
@@ -1190,14 +1207,17 @@ private partial def applyAbstractNarrowing (schema : Schema)
   match types with
   | [] => .ok accumulated
   | typeName :: rest => do
-    let _ := suppressed
     let sourced := selectionSet.map fun selection =>
       { selection := selection, direct := true }
     let (entries, fields) ←
       expandSelections schema fragments stack typeName env enclosing [] #[] sourced
     let accumulated ← addVariantFields accumulated typeName fields
-    let accumulated := addVariantEntries accumulated typeName entries
-    let accumulated := addVariantDirectives accumulated typeName attachedDirectives
+    let accumulated :=
+      if suppressed then accumulated
+      else
+        let accumulated := addVariantEntries accumulated typeName entries
+        let accumulated := addVariantDirectives accumulated typeName attachedDirectives
+        recordEmittedVariant accumulated typeName
     applyAbstractNarrowing schema fragments stack env enclosing rest attachedDirectives
       suppressed selectionSet accumulated
 
@@ -1371,7 +1391,7 @@ private partial def buildAbstract (context : Context) (state : BuildState) (type
     false
     { common := [typenameField], variants := [], entries := #[], variantDirectives := [],
       variantEntries := [], bareKeys := ["__typename"],
-      bareOccurrences := [("__typename", [])] }
+      bareOccurrences := [("__typename", [])], emittedVariants := [] }
     rawSelections
   let stateAfterId := { state with nextId := abstractId + 1 }
   let (state, commonId) ← buildObjectAt context stateAfterId typeName stateAfterId.nextId
@@ -1380,7 +1400,8 @@ private partial def buildAbstract (context : Context) (state : BuildState) (type
     normalized.variantDirectives normalized.variantEntries #[]
   let abstract : OutputAbstract :=
     { id := abstractId, commonId, variants, bareKeys := normalized.bareKeys
-      bareOccurrences := normalized.bareOccurrences }
+      bareOccurrences := normalized.bareOccurrences
+      emittedVariants := normalized.emittedVariants }
   .ok ({ state with abstracts := state.abstracts.push abstract }, abstractId)
 
 end

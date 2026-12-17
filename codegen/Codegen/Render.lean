@@ -22,12 +22,14 @@ discriminated by `__typename`, with one variant per selected concrete type plus 
 fallback carrying the common object's typename and common fields; a field's preserved directives
 ride on its emitted field, a narrowing inline fragment's directives attach to its synthetic
 variant inline fragment, and a directive-bearing source spread or covering inline fragment on an
-abstract parent is retained alongside the normalized common and variant selections; common
-fields contributed only inside those directive-bearing covering selections are emitted inside
-the retained constructs rather than as bare common fields, repeated occurrences of one bare
-common response key each emit a selection carrying that occurrence's preserved directives in
-source order, and a concrete variant emits its recorded selection entries so directive-bearing
-constructs nested inside a narrowing selection keep their directives inside the variant. Every
+abstract parent is retained alongside the normalized common and variant selections; a
+directive-bearing covering wrapper retains its nested narrowing entries, while narrowing reached
+under such a wrapper is decode-only and emits no synthetic variant; common fields contributed
+only inside those directive-bearing covering selections are emitted inside the retained
+constructs rather than as bare common fields, repeated occurrences of one bare common response
+key each emit a selection carrying that occurrence's preserved directives in source order, and a
+concrete variant emits its recorded selection entries so directive-bearing constructs nested
+inside a narrowing selection keep their directives inside the variant. Every
 declaration is scoped to a namespace named after the requested operation name, and every response
 key and variable name is emitted as a structure field through `fieldLabel`, which puts the
 `gql_` category prefix in front of the unchanged GraphQL spelling and so cannot collide with a
@@ -628,9 +630,12 @@ mutual
 /-- Convert one recorded selection-entry tree into document selections. A field entry emits its
 merged output field carrying that occurrence's preserved directives, a spread entry emits the
 named fragment spread with its arguments and preserved directives, and an inline-fragment entry
-emits an inline fragment with its type condition, preserved directives, and nested entries. -/
+emits an inline fragment with its type condition, preserved directives, and nested entries;
+`switchObject` resolves the output object whose fields nested entries name after a type
+condition (a variant-specific object for a narrowing entry inside a retained wrapper). -/
 private partial def entrySelections (fuel : Nat) (operation : TypedOperation)
-    (object : OutputObject) (entries : List SelectionEntry) : List Selection :=
+    (object : OutputObject) (switchObject : OutputObject → Option String → OutputObject)
+    (entries : List SelectionEntry) : List Selection :=
   entries.filterMap fun entry =>
     match entry with
     | .field key directives =>
@@ -640,7 +645,9 @@ private partial def entrySelections (fuel : Nat) (operation : TypedOperation)
       some (.fragmentSpread
         { name := fragmentName, arguments := arguments, directives := directives })
     | .inlineFragment typeCondition directives nested =>
-      let nestedSelections := entrySelections fuel operation object nested.toList
+      let nestedObject := switchObject object typeCondition
+      let nestedSelections :=
+        entrySelections fuel operation nestedObject switchObject nested.toList
       if nestedSelections.isEmpty then none
       else some (.inlineFragment typeCondition directives nestedSelections)
 
@@ -653,7 +660,7 @@ private partial def objectEntrySelections (fuel : Nat) (operation : TypedOperati
   if object.entries.isEmpty then
     object.fields.toList.map (documentSelection fuel operation)
   else
-    entrySelections fuel operation object object.entries.toList
+    entrySelections fuel operation object (fun object _ => object) object.entries.toList
 
 /-- One output field as a document selection with the given directives, its alias, arguments,
 and the selection set of the object or abstract shape it names. An object shape emits its
@@ -663,8 +670,11 @@ field order, with the discriminator always emitted), with one selection per dist
 occurrence directive list for each key in source order (falling back to the merged field's
 directives once when no occurrence is recorded), any retained direct selection entries, and one
 inline fragment per selected concrete variant, whose selection set is the variant object's
-recorded entries when it has any and its merged fields otherwise. The fuel bounds the selection
-tree by the model's shape count, so the recursion is structural over the fuel. -/
+recorded entries when it has any and its merged fields otherwise; synthetic variant inline
+fragments are emitted only for the concrete type names recorded in the shape's emitted-variant
+set, so narrowing reached under a directive-bearing covering wrapper stays inside that wrapper.
+The fuel bounds the selection tree by the model's shape count, so the recursion is structural
+over the fuel. -/
 private partial def documentFieldSelection (fuel : Nat) (operation : TypedOperation)
     (field : OutputField) (directives : List Directive) : Selection :=
   let alias := if field.key == field.fieldName then none else some field.key
@@ -694,14 +704,29 @@ private partial def documentFieldSelection (fuel : Nat) (operation : TypedOperat
                     else distinctDirectiveLists occurrences
                   directiveLists.map fun directives =>
                     documentFieldSelection fuel operation field directives
-                commonFields ++ entrySelections fuel operation object object.entries.toList
+                let switchObject (current : OutputObject) (typeCondition : Option String) :
+                    OutputObject :=
+                  match typeCondition with
+                  | some typeName =>
+                    match abstract.variants.find? fun variant => variant.typeName == typeName with
+                    | some variant =>
+                      match operation.objects.find? fun specific =>
+                          specific.id == variant.specificId with
+                      | some specific => specific
+                      | none => current
+                    | none => current
+                  | none => current
+                commonFields ++
+                  entrySelections fuel operation object switchObject object.entries.toList
               | none => []
-            let variants := abstract.variants.toList.map fun variant =>
-              let specific :=
-                match operation.objects.find? (fun object => object.id == variant.specificId) with
-                | some object => objectEntrySelections fuel operation object
-                | none => []
-              .inlineFragment (some variant.typeName) variant.directives specific
+            let variants := abstract.variants.toList.filterMap fun variant =>
+              if !abstract.emittedVariants.contains variant.typeName then none
+              else
+                let specific :=
+                  match operation.objects.find? (fun object => object.id == variant.specificId) with
+                  | some object => objectEntrySelections fuel operation object
+                  | none => []
+                some (.inlineFragment (some variant.typeName) variant.directives specific)
             some (common ++ variants)
           | none => none
         | none => none
