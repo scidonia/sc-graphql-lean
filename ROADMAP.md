@@ -167,6 +167,10 @@ adapter owns sockets, clocks, executors, and failure classes.
   state machine, the subscription handle, and the pure queue and pull model behind it
   (`GraphQL.Protocol.Ws.Pull`: a bounded queue per subscription, a typed overflow outcome, and
   the active register a reconnect resubscribes from); no transport and no loop.
+- `GraphQL.Protocol.Multipart`: the pull-style `multipart/mixed` incremental response reader
+  (boundary extraction, part framing, typed diagnostics, `readResponse`, and the `merge`
+  convenience over `GraphQL.Incremental`) and the multipart incremental POST mapping and
+  response classification.
 - `GraphQL.Incremental`: the pure merge for `@defer` / `@stream` payloads, independent of any
   particular transport.
 
@@ -713,14 +717,14 @@ Then, in order:
 | L6 | Code generation for operation types and decoders | L2, L3, L4 |
 | L7 | Pagination helper and connection types | L4 |
 | L8 | Streaming: `graphql-transport-ws` state machine, handle, and queue-backed subscription pull handle, landed over the `websocket-std` and `websocket-leanin` adapters | L1, L4, WebSocket transport |
-| L9 | Incremental delivery merge (landed) and multipart reader | L4, streaming transport |
+| L9 | Incremental delivery merge (landed) and `multipart/mixed` reader (landed) | L4, streaming transport |
 
 L1–L7 are the library. A protocol-specific client is a separate repository on top of it, not a
 stage here. L8–L9 are optional.
 
 Deferred until there is demand: resubscribe-on-reconnect for the SSE path (its caller-triggered
-fresh open carries `Last-Event-ID`), the `multipart/mixed` reader, macros, pagination
-conventions, and the server WebSocket integration.
+fresh open carries `Last-Event-ID`), macros, pagination conventions, and the server WebSocket
+integration.
 None is needed to settle the core contracts.
 
 If a server-side subscription path is wanted before the WebSocket server exists, SSE is the

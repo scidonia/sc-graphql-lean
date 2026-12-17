@@ -78,6 +78,12 @@
   `lake build` and `lake -d codegen build` first). Three standalone contract files beside it
   (`ProvenanceContract.lean`, `CorpusContract.lean`, `CompileContract.lean`) run with
   `nix develop "path:$PWD" -c lake env lean --run tests/codegen-corpus/<file>`.
+- The multipart incremental transport check is a ninth exception: `tests/transport/incremental`
+  is its own Lake package whose default target is the `transport-incremental-check` executable.
+  Build it with `nix develop "path:$PWD" -c lake -d tests/transport/incremental build`, then run
+  `tests/transport/incremental/.lake/build/bin/transport-incremental-check` from the repository
+  root or from the package directory; each case compiles the tracked
+  `fixtures/transport/incremental/peer.c` with `cc` and starts it on `127.0.0.1`.
 - A check names the actor, the boundary, and the observable outcome. It exits nonzero on a
   mismatch and prints one result per case.
 - A public route is proved by an executed check over its public entry point. A build or a type
