@@ -7,9 +7,9 @@ import SchemaModuleCheck.C4
 /-!
 # The schema-module check executable
 
-Gathers the case arrays exported by the contract scenario modules (`SchemaModuleCheck.C1` and,
-as later slices land, `C2`–`C4`), prints one result line per case, and exits nonzero when any
-case failed. Each scenario module `SchemaModuleCheck.C<n>` defines `namespace SchemaModuleCheck.C<n>`
+Gathers the case arrays exported by the scenario modules `SchemaModuleCheck.C1`-`C4`, prints one
+result line per case, and exits nonzero when any case failed. Each scenario module
+`SchemaModuleCheck.C<n>` defines `namespace SchemaModuleCheck.C<n>`
 and exports `def cases : IO (Array CaseResult)`.
 
 Run from the repository root after building the root `graphql` library, the `meta` package, and

@@ -135,10 +135,10 @@ there are no timestamps, input or output paths, tool versions, or other generati
 the emitted text.
 
 A refusal - wrong argument count, unknown mode, invalid or empty namespace, unreadable input,
-SDL parse error, introspection JSON parse error, introspection conversion error, or write
-failure - prints exactly one line beginning `error: ` on stderr, exits with status 1, and writes
-no output file. The output path is written only after arguments, namespace, input, parse or
-conversion, and encoding all succeed.
+SDL parse error, introspection JSON parse error, or introspection conversion error - prints
+exactly one line beginning `error: ` on stderr, exits with status 1, and writes no output file.
+The output path is written only after arguments, namespace, input, parse or conversion, and
+encoding all succeed; a write failure also prints one `error: ` line and exits with status 1.
 
 ### Generated module
 
@@ -230,7 +230,7 @@ The check prints one line per case and exits nonzero on any mismatch. Its cases 
   The timing values are recorded costs and are not asserted.
 
 Scratch output goes to an OS temporary directory outside the repository and is removed on every
-controlled path; nothing is written into the repository. `IO.monoMsNow` is used only to report
-the GitHub-scale costs and does not affect pass/fail or byte comparisons. `fixtures/schema-module/`
-contains only the two tracked fixture modules; the GitHub module is scratch and is never
-tracked.
+controlled path; nothing is written into the repository. `IO.monoMsNow` enforces the 120-second
+process bounds and measures the reported GitHub-scale costs; the recorded cost values are not
+asserted and do not affect pass/fail or byte comparisons. `fixtures/schema-module/` contains
+only the two tracked fixture modules; the GitHub module is scratch and is never tracked.

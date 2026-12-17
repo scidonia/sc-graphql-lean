@@ -418,7 +418,8 @@ def runGenerator (args : Array String) (timeoutMs : Nat := processTimeoutMs) :
 /-! ## Timing -/
 
 /-- Run `action` and return its result with the elapsed milliseconds measured by
-`IO.monoMsNow`. The clock is used only for reported costs, never for pass/fail. -/
+`IO.monoMsNow`. `IO.monoMsNow` bounds spawned processes and measures reported costs; cost
+timing never affects assertions. -/
 def timed {α : Type} (action : IO α) : IO (α × Nat) := do
   let start ← IO.monoMsNow
   let value ← action
