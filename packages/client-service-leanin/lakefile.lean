@@ -15,7 +15,7 @@ this package's lock does not depend on a path into a build directory.
 -/
 
 package «client-service-leanin» where
-  version := v!"0.1.0"
+  version := v!"0.2.0"
   description := "A GraphQL query/mutation client that runs as a LeanIn service."
   keywords := #["graphql", "client", "leanin", "http"]
   license := "Apache-2.0"
