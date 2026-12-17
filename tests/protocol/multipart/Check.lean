@@ -373,6 +373,157 @@ private def checkByteAtATime : Except String Unit := do
   let pieces : List ByteArray := body.toList.map fun byte => ByteArray.mk #[byte]
   checkSplitRun "byte-at-a-time" pieces
 
+/-! ## MP4 — HTTP request mapping and response classification -/
+
+/-- An inline document naming one query operation with one variable. -/
+private def mappingDocument : GraphQL.Language.Document :=
+  { definitions :=
+      [ .operation
+          { operationType := .query
+            name := some "Hero"
+            variableDefinitions :=
+              [ { name := "id"
+                  typeRef := .nonNull (.named "ID")
+                  defaultValue := none
+                  directives := [] } ]
+            directives := []
+            selectionSet :=
+              [ .field none "hero" [{ name := "id", value := .variable "id" }] [] none ] } ] }
+
+/-- The request the consumer submits: a document plus a nonempty operation name, variables, and
+extensions. -/
+private def mappingRequest : GraphQL.Protocol.Http.Request :=
+  { document := mappingDocument
+    operationName := some "Hero"
+    variables := some (Json.mkObj [("id", Json.str "42")])
+    extensions := some (Json.mkObj [("trace", Json.str "abc")]) }
+
+/-- A distinct endpoint the mapping must carry unchanged. -/
+private def mappingEndpoint : _root_.Http.Url :=
+  { scheme := "https", host := "api.example.test", port := some 8443, path := "/graphql" }
+
+/-- The parsed value of the first header with the given name. -/
+private def mappingHeaderValue? (headers : Array _root_.Http.Header) (name : String) :
+    Option String :=
+  (headers.find? fun header => header.nameEq name).bind fun header => header.textValue?
+
+/-- Require a header parsed by name to carry the expected value. -/
+private def expectMappingHeader (headers : Array _root_.Http.Header) (name expected : String) :
+    Except String Unit :=
+  match mappingHeaderValue? headers name with
+  | none => .error s!"the multipart request carries no {name} header"
+  | some value =>
+    if value == expected then .ok ()
+    else .error s!"the multipart {name} was {value}, expected {expected}"
+
+/-- The multipart request carries the POST method, the endpoint unchanged, exactly the generic
+POST's body bytes, and exactly two headers: `Accept` bound to the multipart media type and
+`Content-Type` bound to the JSON media type, with the generic POST's `acceptPreference` absent. -/
+private def checkMappingRequestAndHeaders : Except String Unit := do
+  let sent := GraphQL.Protocol.Multipart.postRequest mappingEndpoint mappingRequest
+  let generic := GraphQL.Protocol.Http.postRequest mappingEndpoint mappingRequest
+  if sent.method != .post then
+    throw s!"method was {sent.method.toString}, expected POST"
+  if sent.url != mappingEndpoint then
+    throw s!"url was {sent.url.render}, expected {mappingEndpoint.render}"
+  if sent.body != generic.body then
+    throw s!"the multipart body ({sent.body.size} bytes) was not byte-identical to the generic POST body ({generic.body.size} bytes)"
+  if sent.headers.size != 2 then
+    throw s!"the multipart request carries {sent.headers.size} headers, expected exactly Accept and Content-Type"
+  expectMappingHeader sent.headers "Accept" "multipart/mixed"
+  expectMappingHeader sent.headers "Accept" GraphQL.Protocol.Multipart.multipartMediaType
+  expectMappingHeader sent.headers "Content-Type" "application/json"
+  expectMappingHeader sent.headers "Content-Type" GraphQL.Protocol.Http.jsonMediaType
+  if mappingHeaderValue? sent.headers "Accept" == some GraphQL.Protocol.Http.acceptPreference then
+    throw "the multipart request carries the generic POST's acceptPreference Accept header"
+
+/-- A `Content-Type: multipart/mixed; boundary="-"` response header. -/
+private def quotedBoundaryContentType : _root_.Http.Header :=
+  _root_.Http.Header.ofValid "Content-Type" "multipart/mixed; boundary=\"-\"" (by decide)
+
+/-- A `Content-Type: application/json` response header. -/
+private def jsonContentType : _root_.Http.Header :=
+  _root_.Http.Header.ofValid "Content-Type" "application/json" (by decide)
+
+/-- A `Content-Type: multipart/mixed` response header with no boundary parameter. -/
+private def missingBoundaryContentType : _root_.Http.Header :=
+  _root_.Http.Header.ofValid "Content-Type" "multipart/mixed" (by decide)
+
+/-- A `Content-Type: multipart/mixed; boundary=""` response header. -/
+private def emptyBoundaryContentType : _root_.Http.Header :=
+  _root_.Http.Header.ofValid "Content-Type" "multipart/mixed; boundary=\"\"" (by decide)
+
+/-- One response carrying the given headers and an empty body. -/
+private def responseWithHeaders (headers : Array _root_.Http.Header) : _root_.Http.Response :=
+  { status := { code := 200 }, headers := headers, body := .empty }
+
+/-- A response with `Content-Type: multipart/mixed; boundary="-"` classifies as
+`Classification.multipart` carrying the unquoted boundary. -/
+private def checkQuotedBoundaryClassification : Except String Unit := do
+  let response := responseWithHeaders #[quotedBoundaryContentType]
+  match GraphQL.Protocol.Multipart.classifyResponse response with
+  | .multipart boundary =>
+    if boundary != "-" then
+      throw s!"quoted boundary: the classification carried boundary {repr boundary}, expected \"-\""
+  | .other =>
+    throw "quoted boundary: the multipart response classified as other"
+  | .malformed message =>
+    throw s!"quoted boundary: the multipart response classified as malformed: {message}"
+
+/-- A response with `Content-Type: application/json` or with no `Content-Type` header classifies
+as `Classification.other`. -/
+private def checkNonMultipartClassifications : Except String Unit := do
+  let jsonResponse := responseWithHeaders #[jsonContentType]
+  let jsonClassified : Except String Unit :=
+    match GraphQL.Protocol.Multipart.classifyResponse jsonResponse with
+    | .other => .ok ()
+    | .multipart boundary =>
+      .error s!"application/json response: classified as multipart with boundary {repr boundary}"
+    | .malformed message =>
+      .error s!"application/json response: classified as malformed: {message}"
+  let absentResponse := responseWithHeaders #[]
+  let absentClassified : Except String Unit :=
+    match GraphQL.Protocol.Multipart.classifyResponse absentResponse with
+    | .other => .ok ()
+    | .multipart boundary =>
+      .error s!"no Content-Type response: classified as multipart with boundary {repr boundary}"
+    | .malformed message =>
+      .error s!"no Content-Type response: classified as malformed: {message}"
+  combineAssertions [jsonClassified, absentClassified]
+
+/-- A `multipart/mixed` response whose `boundary` parameter is missing or empty classifies as the
+`Classification.malformed` constructor. -/
+private def checkMalformedClassifications : Except String Unit := do
+  let missingBoundary := responseWithHeaders #[missingBoundaryContentType]
+  let missingClassified : Except String Unit :=
+    match GraphQL.Protocol.Multipart.classifyResponse missingBoundary with
+    | .malformed _ => .ok ()
+    | .other => .error "missing boundary: the multipart response classified as other"
+    | .multipart boundary =>
+      .error s!"missing boundary: classified as multipart with boundary {repr boundary}"
+  let emptyBoundary := responseWithHeaders #[emptyBoundaryContentType]
+  let emptyClassified : Except String Unit :=
+    match GraphQL.Protocol.Multipart.classifyResponse emptyBoundary with
+    | .malformed _ => .ok ()
+    | .other => .error "empty boundary: the multipart response classified as other"
+    | .multipart boundary =>
+      .error s!"empty boundary: classified as multipart with boundary {repr boundary}"
+  combineAssertions [missingClassified, emptyClassified]
+
+/-- Actor: a Lean package consumer holding a `GraphQL.Protocol.Http.Request` and an `Http.Response`,
+calling the multipart mapping's public surface. Boundary: `Multipart.postRequest`,
+`Classification`, and `classifyResponse`. Outcome: the multipart POST advertises the multipart
+media type in `Accept` while carrying the generic POST's body bytes and no `acceptPreference`
+header, and a response's `Content-Type` classifies as `multipart` with the unquoted boundary,
+`other` when not multipart, and `malformed` when the multipart essence names no usable
+boundary. -/
+private def checkMappingAndClassification : Except String Unit :=
+  combineAssertions
+    [ checkMappingRequestAndHeaders
+    , checkQuotedBoundaryClassification
+    , checkNonMultipartClassifications
+    , checkMalformedClassifications ]
+
 /-! ## Entry point -/
 
 private def report (label : String) (result : Except String Unit) : IO Bool := do
@@ -390,11 +541,13 @@ unsafe def main : IO Unit := do
   let framingResult := checkFramingDiagnostics
   let payloadResult := checkPayloadDiagnostics
   let byteAtATimeResult := checkByteAtATime
+  let mappingResult := checkMappingAndClassification
   let orderedOk ← report "OrderedPayloadsAndMerge" orderedResult
   let framingOk ← report "FramingDiagnostics" framingResult
   let payloadOk ← report "PayloadDiagnostics" payloadResult
   let byteAtATimeOk ← report "ByteAtATimeFeeding" byteAtATimeResult
-  if orderedOk && framingOk && payloadOk && byteAtATimeOk then
+  let mappingOk ← report "HttpMappingAndClassification" mappingResult
+  if orderedOk && framingOk && payloadOk && byteAtATimeOk && mappingOk then
     IO.println "all multipart protocol checks passed"
   else
     IO.println "multipart protocol checks failed"

@@ -12,10 +12,11 @@ with the existing `GraphQL.Incremental` decoders.
 
 Actor: a caller that receives an incremental GraphQL response body — whole, or one byte piece
 at a time from a transport — and wants the decoded payload sequence. Boundary: the framing
-reader and its typed `FrameError` diagnostics, the boundary extraction, and the `merge`
-convenience over `GraphQL.Incremental`. The module performs no IO and names no `Http.Session`,
-`Http.Engine`, or transport adapter: a caller hands the body pieces to `Reader.feed` and closes
-the body with `Reader.finish`, or passes a complete `Http.Response` to `readResponse`.
+reader and its typed `FrameError` diagnostics, the boundary extraction, the `merge`
+convenience over `GraphQL.Incremental`, the multipart POST mapping, and response classification.
+The module performs no IO and names no `Http.Session`, `Http.Engine`, or transport adapter: a
+caller hands the body pieces to `Reader.feed` and closes the body with `Reader.finish`, or
+passes a complete `Http.Response` to `readResponse`.
 
 Framing follows RFC 2046 as the incremental-delivery profile uses it. The delimiter is CRLF
 followed by `--` and the boundary, with the body's first delimiter allowed at offset 0 without a
@@ -36,6 +37,13 @@ delimiter without its blank line, or a body that ends inside a header block, is
 the closing delimiter is `truncated`. A part payload that is not UTF-8 or not JSON is `notJson`,
 and JSON that does not decode as the payload kind its position requires is `malformedPayload`
 carrying the decode error's message.
+
+`postRequest` maps a GraphQL request to the POST that opens a multipart incremental response. It
+reuses `GraphQL.Protocol.Http.Request` and its JSON body, keeps the caller's endpoint exactly,
+and sends `Accept: multipart/mixed`; the generic JSON `postRequest` is left unchanged.
+`classifyResponse` judges a response for multipart incremental delivery by its Content-Type,
+reporting a multipart response with its boundary, leaving every non-multipart response to the
+JSON mapping, and reporting a multipart/mixed response without a usable boundary as malformed.
 -/
 namespace GraphQL.Protocol.Multipart
 
@@ -582,5 +590,56 @@ def readResponse (response : _root_.Http.Response) : Except FrameError (Array Pa
   let (reader, first) ← Reader.feed reader response.body
   let (_, rest) ← Reader.finish reader
   return first ++ rest
+
+/-! ## The multipart POST mapping -/
+
+/-- The headers the incremental POST carries: the JSON content type the body uses and the
+multipart Accept advertisement. Both values are fixed at construction, so the headers cannot
+carry an injected field. -/
+private def multipartHeaders : Array _root_.Http.Header :=
+  #[ _root_.Http.Header.ofValid "Content-Type" GraphQL.Protocol.Http.jsonMediaType (by decide),
+    _root_.Http.Header.ofValid "Accept" multipartMediaType (by decide) ]
+
+/-- Map a GraphQL request to the POST that opens a multipart incremental response. The body is
+exactly the generic POST's (`GraphQL.Protocol.Http.requestJson` compressed); only the Accept
+advertisement differs. -/
+def postRequest (url : _root_.Http.Url) (request : GraphQL.Protocol.Http.Request) :
+    _root_.Http.Request :=
+  { method := .post
+    url := url
+    headers := multipartHeaders
+    body := (GraphQL.Protocol.Http.requestJson request).compress.toUTF8 }
+
+/-! ## Response classification -/
+
+/-- What an HTTP response is, judged for multipart incremental delivery. -/
+inductive Classification where
+  /-- A multipart/mixed response with a usable boundary; the boundary is supplied. -/
+  | multipart (boundary : String)
+  /-- Not a multipart response; the JSON mapping's `Http.classifyResponse` owns it. -/
+  | other
+  /-- A multipart/mixed essence whose boundary is missing or unusable. -/
+  | malformed (message : String)
+deriving Repr, BEq, DecidableEq
+
+/-- Render a boundary-extraction refusal as the message `classifyResponse` reports. -/
+private def boundaryErrorText : FrameError → String
+  | .notMultipart contentType => s!"the response Content-Type '{contentType}' is not multipart/mixed"
+  | .missingBoundary => "the multipart/mixed response names no boundary parameter"
+  | .badBoundary message => message
+  | .missingHeaderTerminator part => s!"part {part}'s header block has no terminator"
+  | .truncated message => message
+  | .notJson message => message
+  | .malformedPayload message => message
+
+/-- Judge a response for multipart incremental delivery by its Content-Type. A multipart/mixed
+response with a usable boundary is `multipart`; every non-multipart response is `other` and is
+left to `GraphQL.Protocol.Http`'s JSON classification; a multipart/mixed response whose boundary
+is missing or unusable is `malformed`. -/
+def classifyResponse (response : _root_.Http.Response) : Classification :=
+  match boundaryOf? response with
+  | .ok boundary => .multipart boundary
+  | .error (.notMultipart _) => .other
+  | .error error => .malformed (boundaryErrorText error)
 
 end GraphQL.Protocol.Multipart
