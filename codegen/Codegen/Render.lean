@@ -22,7 +22,9 @@ discriminated by `__typename`, with one variant per selected concrete type plus 
 fallback carrying the common object's typename and common fields; a field's preserved directives
 ride on its emitted field, a narrowing inline fragment's directives attach to its synthetic
 variant inline fragment, and a directive-bearing source spread or covering inline fragment on an
-abstract parent is retained alongside the normalized common and variant selections. Every
+abstract parent is retained alongside the normalized common and variant selections; common
+fields contributed only inside those directive-bearing covering selections are emitted inside
+the retained constructs rather than as bare common fields. Every
 declaration is scoped to a namespace named after the requested operation name, and every response
 key and variable name is emitted as a structure field through `fieldLabel`, which puts the
 `gql_` category prefix in front of the unchanged GraphQL spelling and so cannot collide with a
@@ -647,9 +649,10 @@ private partial def objectEntrySelections (fuel : Nat) (operation : TypedOperati
 /-- One output field as a document selection with the given directives, its alias, arguments,
 and the selection set of the object or abstract shape it names. An object shape emits its
 recorded field, spread, and inline-fragment entries in order. An abstract shape's selection set
-is its common object's fields (including the injected `__typename`), any retained direct
-selection entries, and one inline fragment per selected concrete variant. The fuel bounds the
-selection tree by the model's shape count, so the recursion is structural over the fuel. -/
+is the common object's bare fields filtered to the shape's emitted-common key set (preserving
+field order, with the discriminator always emitted), any retained direct selection entries, and
+one inline fragment per selected concrete variant. The fuel bounds the selection tree by the
+model's shape count, so the recursion is structural over the fuel. -/
 private partial def documentFieldSelection (fuel : Nat) (operation : TypedOperation)
     (field : OutputField) (directives : List Directive) : Selection :=
   let alias := if field.key == field.fieldName then none else some field.key
@@ -669,7 +672,9 @@ private partial def documentFieldSelection (fuel : Nat) (operation : TypedOperat
             let common :=
               match operation.objects.find? (fun object => object.id == abstract.commonId) with
               | some object =>
-                object.fields.toList.map (documentSelection fuel operation) ++
+                let bareFields := object.fields.toList.filter fun field =>
+                  field.key == "__typename" || abstract.bareKeys.contains field.key
+                bareFields.map (documentSelection fuel operation) ++
                   entrySelections fuel operation object object.entries.toList
               | none => []
             let variants := abstract.variants.toList.map fun variant =>

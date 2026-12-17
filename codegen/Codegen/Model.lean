@@ -26,9 +26,9 @@ The model keeps the facts the generated code needs:
   spread entries reach, so the rendered document carries the operation directives and the
   parameterized fragment definitions alongside the operation;
 * an output shape records the built-in scalar kind, a mapped custom scalar, an enum with its
-  declared value list, the id of a nested object shape, the id of an abstract shape, a list
-  element, or nullability, so the renderer can emit `Option`/`Array` types and decoders without
-  looking at the schema again;
+  declared value list, the id of a nested object shape, the id of an abstract shape carrying the
+  response keys its common object emits directly, a list element, or nullability, so the
+  renderer can emit `Option`/`Array` types and decoders without looking at the schema again;
 * a variable records its name, its declared type as a tree over list and nullable wrappers with
   a leaf that is a built-in scalar, a mapped custom scalar, an enum carrying its declared value
   list, or an input object named by its type, its default value, and whether it is required (a
@@ -62,8 +62,11 @@ propagates to the fields it selects, so those fields become conditional in the g
 Declared or custom directives are preserved verbatim in source order and do not alter the
 response shape or the generated decoder. A selection on an abstract interface or union type is
 modelled as a common-field shape plus a concrete-specific shape for each selected concrete type,
-discriminated by an injected `__typename`. A query resolves its root through the schema's query
-root, a mutation through its mutation root, and a subscription through its subscription root.
+discriminated by an injected `__typename`; common fields contributed only inside a
+directive-bearing covering inline fragment or fragment spread are emitted inside that retained
+construct rather than as bare common selections. A query resolves its root through the schema's
+query root, a mutation through its mutation root, and a subscription through its subscription
+root.
 
 A spread site binds its target fragment's parameters: a supplied literal stays a literal, a
 supplied operation variable stays a variable reference, a nested spread forwarding an outer
@@ -342,7 +345,7 @@ deriving Repr, BEq
 
 /-- One abstract interface or union selection shape: the preorder id of the common object
 shape (holding the discriminator `__typename` and the common fields) and the selected concrete
-variants in first-seen order. -/
+variants in first-seen type order. -/
 structure OutputAbstract where
   /-- The preorder id, rendered as the suffix of `GqlAbstract_<id>`. -/
   id : Nat
@@ -350,6 +353,10 @@ structure OutputAbstract where
   commonId : Nat
   /-- The selected concrete variants, in first-seen type order. -/
   variants : Array OutputVariant
+  /-- Response keys of the common object shape emitted directly as bare common fields; other
+  common fields are contributed only under directive-bearing covering selections and are emitted
+  inside those retained selections. -/
+  bareKeys : List String := ["__typename"]
 deriving Repr, BEq
 
 /-- One operation variable. -/
@@ -933,6 +940,15 @@ private structure AbstractSelections where
   /-- Directives attached to each concrete variant's synthetic inline fragment, keyed by concrete
   GraphQL type name. -/
   variantDirectives : List (String × List Directive) := []
+  /-- Response keys emitted directly as bare common fields, in first-seen order. -/
+  bareKeys : List String := ["__typename"]
+
+/-- Record one common response key that has a bare occurrence outside a directive-bearing
+covering construct. -/
+private def recordBareKey (accumulated : AbstractSelections) (key : String) :
+    AbstractSelections :=
+  if accumulated.bareKeys.contains key then accumulated
+  else { accumulated with bareKeys := accumulated.bareKeys ++ [key] }
 
 /-- Merge one concrete type's fields into the variant list, preserving first-seen type order. -/
 private partial def mergeVariantFields (variants : List (String × List MergedField))
@@ -981,10 +997,11 @@ mutual
 concrete-specific variants. Fragment selections whose type condition covers the whole abstract
 parent stay common; any other compatible fragment is expanded under each concrete type it
 matches and contributes that concrete type's variant. Every selection inherits `enclosing` as a
-condition conjunct. -/
+condition conjunct. When `suppressed` is true, common fields are contributed inside a
+directive-bearing covering construct and are not recorded as bare common keys. -/
 private partial def expandAbstractSelections (schema : Schema)
     (fragments : List FragmentDefinition) (stack : List String) (parentType : String)
-    (env : ParameterEnvironment) (enclosing : PresenceCondition)
+    (env : ParameterEnvironment) (enclosing : PresenceCondition) (suppressed : Bool)
     (accumulated : AbstractSelections)
     (selections : List Selection) : Except String AbstractSelections :=
   match selections with
@@ -996,7 +1013,8 @@ private partial def expandAbstractSelections (schema : Schema)
       let (condition?, preserved) ← resolvePresenceCondition key env directives
       match condition? with
       | none =>
-        expandAbstractSelections schema fragments stack parentType env enclosing accumulated rest
+        expandAbstractSelections schema fragments stack parentType env enclosing suppressed
+          accumulated rest
       | some ownCondition => do
         let resolvedArguments ← resolveArguments env arguments
         let sourcedChildren := (children.getD []).map fun child =>
@@ -1008,20 +1026,25 @@ private partial def expandAbstractSelections (schema : Schema)
             condition := conditionConjunction [enclosing, ownCondition]
             directives := preserved
             children := sourcedChildren }
-        expandAbstractSelections schema fragments stack parentType env enclosing
-          { accumulated with common } rest
+        let accumulated := { accumulated with common }
+        let accumulated := if suppressed then accumulated else recordBareKey accumulated key
+        expandAbstractSelections schema fragments stack parentType env enclosing suppressed
+          accumulated rest
     | .inlineFragment typeCondition directives selectionSet => do
       let condition := typeCondition.getD parentType
       let (condition?, preserved) ← resolvePresenceCondition condition env directives
       match condition? with
       | none =>
-        expandAbstractSelections schema fragments stack parentType env enclosing accumulated rest
+        expandAbstractSelections schema fragments stack parentType env enclosing suppressed
+          accumulated rest
       | some ownCondition => do
         ensure (isCompositeTypeName schema condition)
           s!"inline fragment type condition {condition} is not a declared composite type"
         let coversParent := conditionCoversParent schema parentType condition
+        let childSuppressed := suppressed || (coversParent && !preserved.isEmpty)
         let accumulated ← applyAbstractFragment schema fragments stack parentType env condition
-          (conditionConjunction [enclosing, ownCondition]) preserved selectionSet accumulated
+          (conditionConjunction [enclosing, ownCondition]) preserved childSuppressed
+          selectionSet accumulated
         let accumulated ←
           if !coversParent || preserved.isEmpty then .ok accumulated
           else do
@@ -1030,13 +1053,15 @@ private partial def expandAbstractSelections (schema : Schema)
             else .ok { accumulated with
               entries := accumulated.entries.push
                 (.inlineFragment typeCondition preserved nestedEntries) }
-        expandAbstractSelections schema fragments stack parentType env enclosing accumulated rest
+        expandAbstractSelections schema fragments stack parentType env enclosing suppressed
+          accumulated rest
     | .fragmentSpread spread => do
       let (condition?, preserved) ←
         resolvePresenceCondition spread.name env spread.directives
       match condition? with
       | none =>
-        expandAbstractSelections schema fragments stack parentType env enclosing accumulated rest
+        expandAbstractSelections schema fragments stack parentType env enclosing suppressed
+          accumulated rest
       | some ownCondition => do
         ensure (!stack.contains spread.name)
           s!"fragment {spread.name} is spread recursively; a fragment cycle is not supported"
@@ -1044,27 +1069,33 @@ private partial def expandAbstractSelections (schema : Schema)
         ensure (isCompositeTypeName schema fragment.typeCondition)
           s!"fragment {fragment.name} has a non-composite type condition {fragment.typeCondition}"
         let fragmentEnv ← bindParameters env spread fragment
+        let coversParent := conditionCoversParent schema parentType fragment.typeCondition
+        let childSuppressed := suppressed || (coversParent && !preserved.isEmpty)
         let accumulated ← applyAbstractFragment schema fragments (spread.name :: stack) parentType
-          fragmentEnv fragment.typeCondition (conditionConjunction [enclosing, ownCondition]) []
-          fragment.selectionSet accumulated
+          fragmentEnv fragment.typeCondition (conditionConjunction [enclosing, ownCondition])
+          preserved childSuppressed fragment.selectionSet accumulated
         let accumulated :=
           if preserved.isEmpty then accumulated
           else { accumulated with
             entries := accumulated.entries.push
               (.spread spread.name spread.arguments preserved) }
-        expandAbstractSelections schema fragments stack parentType env enclosing accumulated rest
+        expandAbstractSelections schema fragments stack parentType env enclosing suppressed
+          accumulated rest
 
 /-- Apply one inline or named fragment under an abstract parent: a condition covering the parent
 stays common, and a narrowing condition contributes its fields to each matching concrete type.
-`attachedDirectives` is attached to a narrowing inline fragment's synthetic variants. -/
+`attachedDirectives` is attached to a narrowing inline fragment's synthetic variants.
+`suppressed` is threaded into a covering expansion so directive-bearing covering fields stay out
+of the bare-common key set. -/
 private partial def applyAbstractFragment (schema : Schema)
     (fragments : List FragmentDefinition) (stack : List String) (parentType : String)
     (env : ParameterEnvironment) (typeCondition : String)
     (enclosing : PresenceCondition) (attachedDirectives : List Directive)
-    (selectionSet : List Selection)
+    (suppressed : Bool) (selectionSet : List Selection)
     (accumulated : AbstractSelections) : Except String AbstractSelections :=
   if conditionCoversParent schema parentType typeCondition then
-    expandAbstractSelections schema fragments stack parentType env enclosing accumulated selectionSet
+    expandAbstractSelections schema fragments stack parentType env enclosing suppressed accumulated
+      selectionSet
   else do
     let possible := possibleTypes schema parentType
     let matching := possible.filter fun typeName =>
@@ -1072,7 +1103,7 @@ private partial def applyAbstractFragment (schema : Schema)
     ensure (!matching.isEmpty)
       s!"a fragment on {typeCondition} selects no concrete type of {parentType}"
     applyAbstractNarrowing schema fragments stack env enclosing matching attachedDirectives
-      selectionSet accumulated
+      suppressed selectionSet accumulated
 
 /-- Collect the direct selection entries a covering inline fragment over an abstract parent
 preserves when it carries directives, so its retained inline-fragment entry has concrete nested
@@ -1119,11 +1150,13 @@ directives to the variant. -/
 private partial def applyAbstractNarrowing (schema : Schema)
     (fragments : List FragmentDefinition) (stack : List String)
     (env : ParameterEnvironment) (enclosing : PresenceCondition) (types : List String)
-    (attachedDirectives : List Directive) (selectionSet : List Selection)
+    (attachedDirectives : List Directive) (suppressed : Bool)
+    (selectionSet : List Selection)
     (accumulated : AbstractSelections) : Except String AbstractSelections :=
   match types with
   | [] => .ok accumulated
   | typeName :: rest => do
+    let _ := suppressed
     let sourced := selectionSet.map fun selection =>
       { selection := selection, direct := false }
     let (_, fields) ←
@@ -1131,7 +1164,7 @@ private partial def applyAbstractNarrowing (schema : Schema)
     let accumulated ← addVariantFields accumulated typeName fields
     let accumulated := addVariantDirectives accumulated typeName attachedDirectives
     applyAbstractNarrowing schema fragments stack env enclosing rest attachedDirectives
-      selectionSet accumulated
+      suppressed selectionSet accumulated
 
 end
 
@@ -1295,14 +1328,17 @@ private partial def buildAbstract (context : Context) (state : BuildState) (type
       children := [] }
   let rawSelections := children.map fun sourced => sourced.selection
   let normalized ← expandAbstractSelections context.schema context.fragments [] typeName {} .always
-    { common := [typenameField], variants := [], entries := #[], variantDirectives := [] }
+    false
+    { common := [typenameField], variants := [], entries := #[], variantDirectives := [],
+      bareKeys := ["__typename"] }
     rawSelections
   let stateAfterId := { state with nextId := abstractId + 1 }
   let (state, commonId) ← buildObjectAt context stateAfterId typeName stateAfterId.nextId
     normalized.entries normalized.common
   let (state, variants) ← buildVariants context state normalized.variants
     normalized.variantDirectives #[]
-  let abstract : OutputAbstract := { id := abstractId, commonId, variants }
+  let abstract : OutputAbstract :=
+    { id := abstractId, commonId, variants, bareKeys := normalized.bareKeys }
   .ok ({ state with abstracts := state.abstracts.push abstract }, abstractId)
 
 end

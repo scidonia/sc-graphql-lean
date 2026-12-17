@@ -1,0 +1,577 @@
+import GraphQL.Language
+
+/-!
+# Abstract selection directive emission code generation checks
+
+Actor: a package consumer invoking the built codegen executable and a package consumer of the
+generated `GeneratedAbstractDirectives` module.
+
+Boundary: the built `codegen/.lake/build/bin/codegen` executable, invoked through
+`IO.Process.output` from the repository root over an embedded interface schema and operation
+written into a temporary directory, writing a generated module to a fresh temporary output path;
+the emitted module's `gqlDocument` constant parsed with `GraphQL.Language.parseLocated`; and the
+generated module compiled with `lean -o` and exercised by an embedded assertion program run
+through `lean --run`.
+
+Every case prints one result and the run exits nonzero when a case does not hold. Build the
+executable before running the check. The check writes only into temporary directories and reaches
+no network, clock, or external service.
+-/
+
+open GraphQL.Language
+
+private def codegenExecutable : String := "./codegen/.lake/build/bin/codegen"
+
+private def abstractDirectivesSchemaText : String :=
+  String.intercalate "\n" [
+    "interface Node {",
+    "  id: ID!",
+    "  label: String",
+    "}",
+    "",
+    "type AdminUser implements Node {",
+    "  id: ID!",
+    "  label: String",
+    "  adminLevel: Int!",
+    "}",
+    "",
+    "type GuestUser implements Node {",
+    "  id: ID!",
+    "  label: String",
+    "  guestSince: String",
+    "}",
+    "",
+    "type Query {",
+    "  node(id: ID!): Node",
+    "}"
+  ]
+
+private def abstractDirectivesOperationText : String :=
+  String.intercalate "\n" [
+    "query AbstractDirectives($showLabel: Boolean!, $showId: Boolean!, $showAdmin: Boolean!, $showGuest: Boolean!) {",
+    "  node(id: \"n1\") {",
+    "    ... on Node @include(if: $showLabel) {",
+    "      label",
+    "    }",
+    "    ...NodeFields @include(if: $showId)",
+    "    ...AdminCard @include(if: $showAdmin)",
+    "    ... on GuestUser @include(if: $showGuest) {",
+    "      guestSince",
+    "    }",
+    "  }",
+    "}",
+    "",
+    "fragment NodeFields on Node {",
+    "  id",
+    "}",
+    "",
+    "fragment AdminCard on AdminUser {",
+    "  adminLevel",
+    "}"
+  ]
+
+/-- Fail unless `condition` holds, reporting `message`. -/
+private def expect (condition : Bool) (message : String) : Except String Unit :=
+  if condition then .ok () else .error message
+
+/-- Run every independent check, reporting all failures rather than stopping at the first. -/
+private def collect (checks : List (Except String Unit)) : Except String Unit :=
+  let errors := checks.filterMap fun check =>
+    match check with
+    | .ok () => none
+    | .error message => some message
+  match errors with
+  | [] => .ok ()
+  | _ => .error (String.intercalate "; " errors)
+
+/-- Run the built executable with the repository root as its working directory. -/
+private def runCodegen (schema operation operationName output : String) :
+    IO IO.Process.Output :=
+  IO.Process.output {
+    cmd := codegenExecutable
+    args := #[schema, operation, operationName, output]
+    cwd := some "."
+  }
+
+/-- Decode a Lean string literal whose escapes are the emitter's set (`\"`, `\\`, `\n`, `\r`,
+`\t`). The emitter writes `gqlDocument` as one such literal. -/
+private def decodeStringLiteral (literal : String) : Except String String := do
+  let inner ← match literal.toList with
+    | '"' :: rest =>
+      match rest.reverse with
+      | '"' :: revBody => pure revBody.reverse
+      | _ => throw s!"the string literal is not terminated: {literal}"
+    | _ => throw s!"the value is not a string literal: {literal}"
+  let rec decode : List Char → Except String (List Char)
+    | [] => pure []
+    | '\\' :: escaped :: rest => do
+      let char ← match escaped with
+        | '"' => pure '"'
+        | '\\' => pure '\\'
+        | 'n' => pure '\n'
+        | 'r' => pure '\r'
+        | 't' => pure '\t'
+        | other => throw s!"unsupported string-literal escape \\{other}"
+      let tail ← decode rest
+      pure (char :: tail)
+    | '\\' :: [] => throw "the string literal ends in a dangling escape"
+    | char :: rest => do
+      let tail ← decode rest
+      pure (char :: tail)
+  pure (String.ofList (← decode inner))
+
+/-- Extract the string literal assigned to `gqlDocument` in an emitted module. -/
+private def extractGqlDocument (moduleText : String) : Except String String :=
+  let constantHead := "def gqlDocument : String := "
+  match (moduleText.splitOn "\n").find? (fun line => line.startsWith constantHead) with
+  | none => .error "the emitted module defines no gqlDocument constant"
+  | some line =>
+    decodeStringLiteral ((line.drop constantHead.length).trimAscii.toString)
+
+/-- Parse an emitted `gqlDocument` string as a GraphQL executable document. -/
+private def parseEmittedDocument (emittedDocument : String) :
+    Except String Document :=
+  match GraphQL.Language.parseLocated emittedDocument with
+  | .ok located => .ok located.document
+  | .error error =>
+    .error s!"the emitted gqlDocument failed to parse at {error.position.line}:{error.position.column}: {error.message}"
+
+/-- The operation definitions of a parsed document, in document order. -/
+private def operationDefinitions (document : Document) : List OperationDefinition :=
+  document.definitions.filterMap fun definition =>
+    match definition with
+    | .operation operation => some operation
+    | .fragment _ => none
+
+/-- The fragment definitions of a parsed document, in document order. -/
+private def fragmentDefinitions (document : Document) : List FragmentDefinition :=
+  document.definitions.filterMap fun definition =>
+    match definition with
+    | .operation _ => none
+    | .fragment fragment => some fragment
+
+/-- The single operation definition, requiring the expected name. -/
+private def singleOperation (document : Document) (expectedName : String) :
+    Except String OperationDefinition := do
+  match operationDefinitions document with
+  | [operation] =>
+    if operation.name == some expectedName then pure operation
+    else throw s!"the emitted operation name was {repr operation.name}, expected some {expectedName}"
+  | operations =>
+    throw s!"the emitted gqlDocument declared {operations.length} operation definitions, expected exactly one"
+
+/-- The nested selection set of the unique direct field named `name`. -/
+private def uniqueFieldSelection (selections : List Selection) (name : String) :
+    Except String (List Selection) := do
+  let found := selections.filterMap fun selection =>
+    match selection with
+    | .field _ fieldName _ _ children =>
+      if fieldName == name then some (children.getD []) else none
+    | _ => none
+  match found with
+  | [children] => pure children
+  | found => throw s!"expected exactly one field {name}, found {found.length}"
+
+/-- The direct field selections of a selection set, failing on any non-field selection. -/
+private def directFieldSelections :
+    List Selection → Except String (List (String × List Directive))
+  | [] => .ok []
+  | .field _ name _ directives _ :: rest => do
+    let tail ← directFieldSelections rest
+    pure ((name, directives) :: tail)
+  | .fragmentSpread _ :: _ =>
+    .error "expected only direct field selections, found a fragment spread"
+  | .inlineFragment .. :: _ =>
+    .error "expected only direct field selections, found an inline fragment"
+
+/-- Direct field selections of a selection set as `(name, directives)` pairs, ignoring inline
+fragments and spreads. -/
+private def directFieldPairs (selections : List Selection) :
+    List (String × List Directive) :=
+  selections.filterMap fun selection =>
+    match selection with
+    | .field _ name _ directives _ => some (name, directives)
+    | _ => none
+
+/-- The inline fragments of a selection set as `(typeCondition, directives, nested)` triples. -/
+private def inlineFragmentTriples (selections : List Selection) :
+    List (Option String × List Directive × List Selection) :=
+  selections.filterMap fun selection =>
+    match selection with
+    | .inlineFragment typeCondition directives nested =>
+      some (typeCondition, directives, nested)
+    | _ => none
+
+/-- The unique inline fragment on `typeCondition` with its directives and nested selections. -/
+private def inlineFragmentFor (selections : List Selection) (typeCondition : String) :
+    Except String (List Directive × List Selection) := do
+  let found := (inlineFragmentTriples selections).filter fun entry =>
+    entry.1 == some typeCondition
+  match found with
+  | [(_, directives, nested)] => pure (directives, nested)
+  | _ => throw s!"expected exactly one inline fragment on {typeCondition}, found {found.length}"
+
+/-- The fragment spreads of a selection set. -/
+private def spreadSelections (selections : List Selection) : List FragmentSpread :=
+  selections.filterMap fun selection =>
+    match selection with
+    | .fragmentSpread spread => some spread
+    | _ => none
+
+/-- The unique fragment spread named `name`. -/
+private def spreadNamed (selections : List Selection) (name : String) :
+    Except String FragmentSpread := do
+  let found := (spreadSelections selections).filter fun spread => spread.name == name
+  match found with
+  | [spread] => pure spread
+  | _ => throw s!"expected exactly one fragment spread named {name}, found {found.length}"
+
+/-- The unique directive with the given name carrying exactly one `if` argument bound to the
+named variable. -/
+private def directiveWithVariable (name variableName : String) : Directive :=
+  { name := name, arguments := [{ name := "if", value := .variable variableName }] }
+
+/-- The `LEAN_PATH` for a spawned `lean` child: the temporary directory, the repository root
+build, and the inherited `LEAN_PATH` entries. -/
+private def leanPathWith (directory : System.FilePath) : IO String := do
+  let current ← IO.currentDir
+  let rootBuild := (current.join ".lake/build/lib/lean").toString
+  let inherited ← IO.getEnv "LEAN_PATH"
+  let inheritedParts :=
+    match inherited with
+    | some value => value.splitOn ":"
+    | none => []
+  let parts := [directory.toString, rootBuild] ++ inheritedParts
+  pure (String.intercalate ":" (parts.filter fun part => !part.isEmpty))
+
+/-- Compile a generated module into an olean with a spawned `lean -o`. -/
+private def compileModule (directory : System.FilePath) (source olean : System.FilePath) :
+    IO IO.Process.Output := do
+  let leanPath ← leanPathWith directory
+  IO.Process.output {
+    cmd := "lean"
+    args := #["-o", olean.toString, source.toString]
+    cwd := some directory
+    env := #[("LEAN_PATH", some leanPath)]
+  }
+
+/-- Run a Lean assertion program with a spawned `lean --run`. -/
+private def runAssertionProgram (directory program : System.FilePath) :
+    IO IO.Process.Output := do
+  let leanPath ← leanPathWith directory
+  IO.Process.output {
+    cmd := "lean"
+    args := #["--run", program.toString]
+    cwd := some directory
+    env := #[("LEAN_PATH", some leanPath)]
+  }
+
+/-! ## Embedded assertion program -/
+
+private def assertionPrelude : List String :=
+  [ "import GeneratedAbstractDirectives"
+  , "open Lean (Json)"
+  , "open GraphQL.Response"
+  , "open Generated_AbstractDirectives"
+  , ""
+  , "private def expect (condition : Bool) (message : String) : Except String Unit :="
+  , "  if condition then .ok () else .error message"
+  , ""
+  , "private def expectSome {α : Type} (value : Option α) (message : String) : Except String α :="
+  , "  match value with"
+  , "  | some value => .ok value"
+  , "  | none => .error message"
+  , ""
+  , "private def parseJson (text : String) : Except String Json :="
+  , "  match Json.parse text with"
+  , "  | .ok json => .ok json"
+  , "  | .error message => .error s!\"the response envelope is not valid JSON: {message}\""
+  , ""
+  , "private def expectPresent {α : Type} [BEq α] [Repr α] (actual : GqlPresence α) (expected : α)"
+  , "    (label : String) : Except String Unit :="
+  , "  match actual with"
+  , "  | .present value =>"
+  , "    expect (value == expected) s!\"{label} was present {repr value}, expected present {repr expected}\""
+  , "  | .omitted => .error s!\"{label} was omitted, expected present {repr expected}\""
+  , ""
+  , "private def expectOmitted {α : Type} (actual : GqlPresence α) (label : String) :"
+  , "    Except String Unit :="
+  , "  match actual with"
+  , "  | .omitted => .ok ()"
+  , "  | .present _ => .error s!\"{label} was present, expected omitted\""
+  , ""
+  , "private def report (checks : List (String × Except String Unit)) : IO Unit := do"
+  , "  let mut failures := 0"
+  , "  for (label, result) in checks do"
+  , "    match result with"
+  , "    | .ok () => IO.println s!\"ok   {label}\""
+  , "    | .error message =>"
+  , "      failures := failures + 1"
+  , "      IO.println s!\"FAIL {label}: {message}\""
+  , "  if failures == 0 then"
+  , "    IO.println \"all assertions passed\""
+  , "  else"
+  , "    IO.Process.exit 1"
+  ]
+
+private def assertionProgram : String :=
+  String.intercalate "\n" (assertionPrelude ++ [
+    "",
+    "private def decodedRoot (text : String) := do",
+    "  let json ← parseJson text",
+    "  match GqlDecode_AbstractDirectives json with",
+    "  | .error error => throw s!\"the generated decoder rejected the response: {repr error}\"",
+    "  | .ok response =>",
+    "    match response.data with",
+    "    | .value root => pure root",
+    "    | .absent => throw \"response data is absent, expected a present value\"",
+    "    | .null => throw \"response data is null, expected a present value\"",
+    "",
+    "private def decodedNode (text : String) := do",
+    "  let root ← decodedRoot text",
+    "  expectSome root.gql_node \"node decoded to null, expected an object\"",
+    "",
+    "private def adminFullNode := decodedNode \"{\\\"data\\\":{\\\"node\\\":{\\\"__typename\\\":\\\"AdminUser\\\",\\\"label\\\":\\\"N\\\",\\\"id\\\":\\\"n1\\\",\\\"adminLevel\\\":7}}}\"",
+    "private def adminEmptyNode := decodedNode \"{\\\"data\\\":{\\\"node\\\":{\\\"__typename\\\":\\\"AdminUser\\\"}}}\"",
+    "private def guestEmptyNode := decodedNode \"{\\\"data\\\":{\\\"node\\\":{\\\"__typename\\\":\\\"GuestUser\\\"}}}\"",
+    "private def guestNullNode := decodedNode \"{\\\"data\\\":{\\\"node\\\":{\\\"__typename\\\":\\\"GuestUser\\\",\\\"guestSince\\\":null}}}\"",
+    "",
+    "private def checkAdminFullTypename : Except String Unit := do",
+    "  let node ← adminFullNode",
+    "  match node with",
+    "  | .«AdminUser» common _ =>",
+    "    expect (common.gql___typename == \"AdminUser\") s!\"the AdminUser common typename was {common.gql___typename}, expected AdminUser\"",
+    "  | other => throw s!\"the full AdminUser envelope decoded to {repr other}, expected the AdminUser variant\"",
+    "",
+    "private def checkAdminFullLabel : Except String Unit := do",
+    "  let node ← adminFullNode",
+    "  match node with",
+    "  | .«AdminUser» common _ => expectPresent common.gql_label (some \"N\") \"gql_label\"",
+    "  | other => throw s!\"the full AdminUser envelope decoded to {repr other}, expected the AdminUser variant\"",
+    "",
+    "private def checkAdminFullId : Except String Unit := do",
+    "  let node ← adminFullNode",
+    "  match node with",
+    "  | .«AdminUser» common _ => expectPresent common.gql_id \"n1\" \"gql_id\"",
+    "  | other => throw s!\"the full AdminUser envelope decoded to {repr other}, expected the AdminUser variant\"",
+    "",
+    "private def checkAdminFullAdminLevel : Except String Unit := do",
+    "  let node ← adminFullNode",
+    "  match node with",
+    "  | .«AdminUser» _ specific => expectPresent specific.gql_adminLevel 7 \"gql_adminLevel\"",
+    "  | other => throw s!\"the full AdminUser envelope decoded to {repr other}, expected the AdminUser variant\"",
+    "",
+    "private def checkAdminEmptyLabel : Except String Unit := do",
+    "  let node ← adminEmptyNode",
+    "  match node with",
+    "  | .«AdminUser» common _ => expectOmitted common.gql_label \"gql_label\"",
+    "  | other => throw s!\"the typename-only AdminUser envelope decoded to {repr other}, expected the AdminUser variant\"",
+    "",
+    "private def checkAdminEmptyId : Except String Unit := do",
+    "  let node ← adminEmptyNode",
+    "  match node with",
+    "  | .«AdminUser» common _ => expectOmitted common.gql_id \"gql_id\"",
+    "  | other => throw s!\"the typename-only AdminUser envelope decoded to {repr other}, expected the AdminUser variant\"",
+    "",
+    "private def checkAdminEmptyAdminLevel : Except String Unit := do",
+    "  let node ← adminEmptyNode",
+    "  match node with",
+    "  | .«AdminUser» _ specific => expectOmitted specific.gql_adminLevel \"gql_adminLevel\"",
+    "  | other => throw s!\"the typename-only AdminUser envelope decoded to {repr other}, expected the AdminUser variant\"",
+    "",
+    "private def checkGuestEmptyLabel : Except String Unit := do",
+    "  let node ← guestEmptyNode",
+    "  match node with",
+    "  | .«GuestUser» common _ => expectOmitted common.gql_label \"gql_label\"",
+    "  | other => throw s!\"the typename-only GuestUser envelope decoded to {repr other}, expected the GuestUser variant\"",
+    "",
+    "private def checkGuestEmptyId : Except String Unit := do",
+    "  let node ← guestEmptyNode",
+    "  match node with",
+    "  | .«GuestUser» common _ => expectOmitted common.gql_id \"gql_id\"",
+    "  | other => throw s!\"the typename-only GuestUser envelope decoded to {repr other}, expected the GuestUser variant\"",
+    "",
+    "private def checkGuestEmptyGuestSince : Except String Unit := do",
+    "  let node ← guestEmptyNode",
+    "  match node with",
+    "  | .«GuestUser» _ specific => expectOmitted specific.gql_guestSince \"gql_guestSince\"",
+    "  | other => throw s!\"the typename-only GuestUser envelope decoded to {repr other}, expected the GuestUser variant\"",
+    "",
+    "private def checkGuestNullLabel : Except String Unit := do",
+    "  let node ← guestNullNode",
+    "  match node with",
+    "  | .«GuestUser» common _ => expectOmitted common.gql_label \"gql_label\"",
+    "  | other => throw s!\"the null guestSince GuestUser envelope decoded to {repr other}, expected the GuestUser variant\"",
+    "",
+    "private def checkGuestNullId : Except String Unit := do",
+    "  let node ← guestNullNode",
+    "  match node with",
+    "  | .«GuestUser» common _ => expectOmitted common.gql_id \"gql_id\"",
+    "  | other => throw s!\"the null guestSince GuestUser envelope decoded to {repr other}, expected the GuestUser variant\"",
+    "",
+    "private def checkGuestNullGuestSince : Except String Unit := do",
+    "  let node ← guestNullNode",
+    "  match node with",
+    "  | .«GuestUser» _ specific => expectPresent specific.gql_guestSince (none : Option String) \"gql_guestSince\"",
+    "  | other => throw s!\"the null guestSince GuestUser envelope decoded to {repr other}, expected the GuestUser variant\"",
+    "",
+    "def main : IO Unit := report [",
+    "  (\"the full AdminUser envelope decodes common typename AdminUser\", checkAdminFullTypename),",
+    "  (\"the full AdminUser envelope decodes gql_label to present some N\", checkAdminFullLabel),",
+    "  (\"the full AdminUser envelope decodes gql_id to present n1\", checkAdminFullId),",
+    "  (\"the full AdminUser envelope decodes gql_adminLevel to present 7\", checkAdminFullAdminLevel),",
+    "  (\"the typename-only AdminUser envelope decodes gql_label to omitted\", checkAdminEmptyLabel),",
+    "  (\"the typename-only AdminUser envelope decodes gql_id to omitted\", checkAdminEmptyId),",
+    "  (\"the typename-only AdminUser envelope decodes gql_adminLevel to omitted\", checkAdminEmptyAdminLevel),",
+    "  (\"the typename-only GuestUser envelope decodes gql_label to omitted\", checkGuestEmptyLabel),",
+    "  (\"the typename-only GuestUser envelope decodes gql_id to omitted\", checkGuestEmptyId),",
+    "  (\"the typename-only GuestUser envelope decodes gql_guestSince to omitted\", checkGuestEmptyGuestSince),",
+    "  (\"the null guestSince GuestUser envelope decodes gql_label to omitted\", checkGuestNullLabel),",
+    "  (\"the null guestSince GuestUser envelope decodes gql_id to omitted\", checkGuestNullId),",
+    "  (\"the null guestSince GuestUser envelope decodes gql_guestSince to present none\", checkGuestNullGuestSince)",
+    "]"
+  ])
+
+/-- The namespace line assertion. -/
+private def namespaceDeclared (moduleText namespaceLine : String) : Except String Unit := do
+  let lines := moduleText.splitOn "\n"
+  expect (lines.contains namespaceLine)
+    s!"the emitted module does not declare the exact line {namespaceLine}"
+
+/-- The parsed-document AST assertions for ABSTR1. -/
+private def documentAssertions (moduleText : String) : Except String Unit := do
+  let _ ← namespaceDeclared moduleText "namespace Generated_AbstractDirectives"
+  let emittedDocument ← extractGqlDocument moduleText
+  let document ← parseEmittedDocument emittedDocument
+  let operation ← singleOperation document "AbstractDirectives"
+  let nodeSelections ← uniqueFieldSelection operation.selectionSet "node"
+  let variableNames := operation.variableDefinitions.map fun input => input.name
+  let variablesOkay :=
+    variableNames == ["showLabel", "showId", "showAdmin", "showGuest"] &&
+      operation.variableDefinitions.all fun input =>
+        decide (input.typeRef = .nonNull (.named "Boolean"))
+  let fields := directFieldPairs nodeSelections
+  let bareNames := ["id", "label", "adminLevel", "guestSince"]
+  let noBareFields := !(fields.any fun field => bareNames.contains field.1)
+  let inlineFragments := inlineFragmentTriples nodeSelections
+  let spreads := spreadSelections nodeSelections
+  let checks : List (Except String Unit) := [
+    expect variablesOkay
+      s!"the variable definitions were {repr (operation.variableDefinitions.map fun input => (input.name, input.typeRef))}, expected showLabel, showId, showAdmin, showGuest each non-null Boolean",
+    expect (fields == [("__typename", [])])
+      s!"the node selection's direct fields were {repr fields}, expected exactly __typename with no directives",
+    expect noBareFields
+      s!"the node selection carries a bare direct field among {repr bareNames}: {repr fields}",
+    expect (inlineFragments.length == 3)
+      s!"the node selection contained {inlineFragments.length} inline fragments, expected exactly three",
+    expect (spreads.length == 2)
+      s!"the node selection contained {spreads.length} fragment spreads, expected exactly two",
+    (do
+      let (directives, nested) ← inlineFragmentFor nodeSelections "Node"
+      let _ ← expect (directives == [directiveWithVariable "include" "showLabel"])
+        s!"the Node inline fragment directives were {repr directives}, expected include(if: $showLabel)"
+      let nestedFields ← directFieldSelections nested
+      expect (nestedFields == [("label", [])])
+        s!"the Node inline fragment's direct fields were {repr nestedFields}, expected label with no directives"),
+    (do
+      let (directives, nested) ← inlineFragmentFor nodeSelections "AdminUser"
+      let _ ← expect (directives == [directiveWithVariable "include" "showAdmin"])
+        s!"the AdminUser inline fragment directives were {repr directives}, expected include(if: $showAdmin)"
+      let nestedFields ← directFieldSelections nested
+      expect (nestedFields == [("adminLevel", [])])
+        s!"the AdminUser inline fragment's direct fields were {repr nestedFields}, expected adminLevel with no directives"),
+    (do
+      let (directives, nested) ← inlineFragmentFor nodeSelections "GuestUser"
+      let _ ← expect (directives == [directiveWithVariable "include" "showGuest"])
+        s!"the GuestUser inline fragment directives were {repr directives}, expected include(if: $showGuest)"
+      let nestedFields ← directFieldSelections nested
+      expect (nestedFields == [("guestSince", [])])
+        s!"the GuestUser inline fragment's direct fields were {repr nestedFields}, expected guestSince with no directives"),
+    (do
+      let spread ← spreadNamed nodeSelections "NodeFields"
+      let _ ← expect (spread.arguments.isEmpty)
+        s!"the NodeFields spread carried arguments {repr spread.arguments}, expected none"
+      expect (spread.directives == [directiveWithVariable "include" "showId"])
+        s!"the NodeFields spread directives were {repr spread.directives}, expected include(if: $showId)"),
+    (do
+      let spread ← spreadNamed nodeSelections "AdminCard"
+      let _ ← expect (spread.arguments.isEmpty)
+        s!"the AdminCard spread carried arguments {repr spread.arguments}, expected none"
+      expect (spread.directives == [directiveWithVariable "include" "showAdmin"])
+        s!"the AdminCard spread directives were {repr spread.directives}, expected include(if: $showAdmin)"),
+    (do
+      let definitions := fragmentDefinitions document
+      let names := definitions.map fun definition => definition.name
+      let _ ← expect (names == ["NodeFields", "AdminCard"])
+        s!"the fragment definitions were {repr names}, expected NodeFields then AdminCard"
+      match definitions with
+      | [nodeFields, adminCard] => do
+        let nodeFieldsFields ← directFieldSelections nodeFields.selectionSet
+        let _ ← expect (nodeFieldsFields == [("id", [])])
+          s!"the NodeFields direct fields were {repr nodeFieldsFields}, expected id with no directives"
+        let adminCardFields ← directFieldSelections adminCard.selectionSet
+        expect (adminCardFields == [("adminLevel", [])])
+          s!"the AdminCard direct fields were {repr adminCardFields}, expected adminLevel with no directives"
+      | _ => throw s!"expected exactly two fragment definitions, found {definitions.length}")
+  ]
+  collect checks
+
+/-- Actor: a package consumer invoking the built codegen executable and a package consumer of the
+generated `GeneratedAbstractDirectives` module.
+Boundary: the codegen CLI over the embedded interface schema and AbstractDirectives operation,
+writing `GeneratedAbstractDirectives.lean`, and that module compiled and exercised by its
+assertion program.
+Outcome: ABSTR1 — directive-bearing covering and narrowing constructs on the abstract parent are
+emitted conditionally without unconditional bare common copies, and the decoder keeps the
+ordinary presence states for each selected field. -/
+private def checkAbstractDirectives : IO (Except String Unit) := do
+  IO.FS.withTempDir fun directory => do
+    let schema := directory / "schema.graphql"
+    let operation := directory / "operation.graphql"
+    let output := directory / "GeneratedAbstractDirectives.lean"
+    IO.FS.writeFile schema abstractDirectivesSchemaText
+    IO.FS.writeFile operation abstractDirectivesOperationText
+    let run ← runCodegen schema.toString operation.toString "AbstractDirectives" output.toString
+    if run.exitCode != 0 then
+      return .error s!"the AbstractDirectives operation exited {run.exitCode}, expected 0: {run.stderr}"
+    let wroteOutput ← output.pathExists
+    if !wroteOutput then
+      return .error s!"the CLI exited 0 but wrote no {output}"
+    let moduleText ← IO.FS.readFile output
+    match documentAssertions moduleText with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let olean := directory / "GeneratedAbstractDirectives.olean"
+    let compileRun ← compileModule directory output olean
+    if compileRun.exitCode != 0 then
+      return .error s!"the generated module did not compile (exit {compileRun.exitCode}): {compileRun.stderr}"
+    let oleanExists ← olean.pathExists
+    if !oleanExists then
+      return .error s!"the generated module compiled with exit 0 but produced no {olean}"
+    let program := directory / "assertion.lean"
+    IO.FS.writeFile program assertionProgram
+    let assertionRun ← runAssertionProgram directory program
+    let okLines := (assertionRun.stdout.splitOn "\n").filter fun line => line.startsWith "ok "
+    pure do
+      let _ ← expect (assertionRun.exitCode == 0)
+        s!"the assertion program exited {assertionRun.exitCode}, expected 0: {assertionRun.stdout}{assertionRun.stderr}"
+      expect (okLines.length == 13)
+        s!"the assertion program printed {okLines.length} ok results, expected one per assertion (13): {assertionRun.stdout}{assertionRun.stderr}"
+
+def main : IO Unit := do
+  let checks : List (String × IO (Except String Unit)) := [
+    ("ABSTR1 directive-bearing covering and narrowing constructs on an abstract parent are emitted conditionally without unconditional copies",
+      checkAbstractDirectives)
+  ]
+  let mut failures := 0
+  for (scenario, check) in checks do
+    match ← check with
+    | .ok () => IO.println s!"ok   {scenario}"
+    | .error message =>
+      failures := failures + 1
+      IO.println s!"FAIL {scenario}: {message}"
+  if failures == 0 then
+    IO.println "all abstract-directive checks passed"
+  else
+    IO.println s!"{failures} abstract-directive check(s) failed"
+    IO.Process.exit 1
