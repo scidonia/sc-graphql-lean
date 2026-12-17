@@ -66,9 +66,11 @@ discriminated by an injected `__typename`; common fields contributed only inside
 directive-bearing covering inline fragment or fragment spread are emitted inside that retained
 construct rather than as bare common selections, and directive-bearing constructs nested inside
 a narrowing selection of a concrete variant are emitted inside that variant's synthetic inline
-fragment from the variant's recorded entries. A query resolves its root through the schema's
-query root, a mutation through its mutation root, and a subscription through its subscription
-root.
+fragment from the variant's recorded entries. Repeated occurrences of one abstract common
+response key are recorded with their own preserved directives, so each distinct occurrence is
+emitted in source order rather than collapsing onto the merged field's first directives. A query
+resolves its root through the schema's query root, a mutation through its mutation root, and a
+subscription through its subscription root.
 
 A spread site binds its target fragment's parameters: a supplied literal stays a literal, a
 supplied operation variable stays a variable reference, a nested spread forwarding an outer
@@ -359,6 +361,9 @@ structure OutputAbstract where
   common fields are contributed only under directive-bearing covering selections and are emitted
   inside those retained selections. -/
   bareKeys : List String := ["__typename"]
+  /-- Ordered occurrences of bare common response keys paired with each occurrence's preserved
+  directives; repeated keys keep every distinct directive list in source order. -/
+  bareOccurrences : List (String × List Directive) := []
 deriving Repr, BEq
 
 /-- One operation variable. -/
@@ -947,6 +952,9 @@ private structure AbstractSelections where
   variantEntries : List (String × Array SelectionEntry) := []
   /-- Response keys emitted directly as bare common fields, in first-seen order. -/
   bareKeys : List String := ["__typename"]
+  /-- Ordered bare common field occurrences as response key and preserved directives, starting
+  with the injected `__typename`. -/
+  bareOccurrences : List (String × List Directive) := [("__typename", [])]
 
 /-- Record one common response key that has a bare occurrence outside a directive-bearing
 covering construct. -/
@@ -954,6 +962,11 @@ private def recordBareKey (accumulated : AbstractSelections) (key : String) :
     AbstractSelections :=
   if accumulated.bareKeys.contains key then accumulated
   else { accumulated with bareKeys := accumulated.bareKeys ++ [key] }
+
+/-- Record one bare common field occurrence with the directives preserved on that occurrence. -/
+private def recordBareOccurrence (accumulated : AbstractSelections) (key : String)
+    (directives : List Directive) : AbstractSelections :=
+  { accumulated with bareOccurrences := accumulated.bareOccurrences ++ [(key, directives)] }
 
 /-- Merge one concrete type's fields into the variant list, preserving first-seen type order. -/
 private partial def mergeVariantFields (variants : List (String × List MergedField))
@@ -1046,7 +1059,9 @@ private partial def expandAbstractSelections (schema : Schema)
             directives := preserved
             children := sourcedChildren }
         let accumulated := { accumulated with common }
-        let accumulated := if suppressed then accumulated else recordBareKey accumulated key
+        let accumulated :=
+          if suppressed then accumulated
+          else recordBareOccurrence (recordBareKey accumulated key) key preserved
         expandAbstractSelections schema fragments stack parentType env enclosing suppressed
           accumulated rest
     | .inlineFragment typeCondition directives selectionSet => do
@@ -1355,7 +1370,8 @@ private partial def buildAbstract (context : Context) (state : BuildState) (type
   let normalized ← expandAbstractSelections context.schema context.fragments [] typeName {} .always
     false
     { common := [typenameField], variants := [], entries := #[], variantDirectives := [],
-      variantEntries := [], bareKeys := ["__typename"] }
+      variantEntries := [], bareKeys := ["__typename"],
+      bareOccurrences := [("__typename", [])] }
     rawSelections
   let stateAfterId := { state with nextId := abstractId + 1 }
   let (state, commonId) ← buildObjectAt context stateAfterId typeName stateAfterId.nextId
@@ -1363,7 +1379,8 @@ private partial def buildAbstract (context : Context) (state : BuildState) (type
   let (state, variants) ← buildVariants context state normalized.variants
     normalized.variantDirectives normalized.variantEntries #[]
   let abstract : OutputAbstract :=
-    { id := abstractId, commonId, variants, bareKeys := normalized.bareKeys }
+    { id := abstractId, commonId, variants, bareKeys := normalized.bareKeys
+      bareOccurrences := normalized.bareOccurrences }
   .ok ({ state with abstracts := state.abstracts.push abstract }, abstractId)
 
 end

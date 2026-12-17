@@ -24,9 +24,10 @@ ride on its emitted field, a narrowing inline fragment's directives attach to it
 variant inline fragment, and a directive-bearing source spread or covering inline fragment on an
 abstract parent is retained alongside the normalized common and variant selections; common
 fields contributed only inside those directive-bearing covering selections are emitted inside
-the retained constructs rather than as bare common fields, and a concrete variant emits its
-recorded selection entries so directive-bearing constructs nested inside a narrowing selection
-keep their directives inside the variant. Every
+the retained constructs rather than as bare common fields, repeated occurrences of one bare
+common response key each emit a selection carrying that occurrence's preserved directives in
+source order, and a concrete variant emits its recorded selection entries so directive-bearing
+constructs nested inside a narrowing selection keep their directives inside the variant. Every
 declaration is scoped to a namespace named after the requested operation name, and every response
 key and variable name is emitted as a structure field through `fieldLabel`, which puts the
 `gql_` category prefix in front of the unchanged GraphQL spelling and so cannot collide with a
@@ -616,6 +617,12 @@ private def shapeAbstractId? : OutputShape → Option Nat
 
 private instance : Inhabited Selection := ⟨.field none "" [] [] none⟩
 
+/-- Keep each distinct directive list in first-seen order. -/
+private def distinctDirectiveLists (lists : List (List Directive)) :
+    List (List Directive) :=
+  lists.foldl (fun accumulated directives =>
+    if accumulated.contains directives then accumulated else accumulated ++ [directives]) []
+
 mutual
 
 /-- Convert one recorded selection-entry tree into document selections. A field entry emits its
@@ -652,8 +659,10 @@ private partial def objectEntrySelections (fuel : Nat) (operation : TypedOperati
 and the selection set of the object or abstract shape it names. An object shape emits its
 recorded field, spread, and inline-fragment entries in order. An abstract shape's selection set
 is the common object's bare fields filtered to the shape's emitted-common key set (preserving
-field order, with the discriminator always emitted), any retained direct selection entries, and
-one inline fragment per selected concrete variant, whose selection set is the variant object's
+field order, with the discriminator always emitted), with one selection per distinct recorded
+occurrence directive list for each key in source order (falling back to the merged field's
+directives once when no occurrence is recorded), any retained direct selection entries, and one
+inline fragment per selected concrete variant, whose selection set is the variant object's
 recorded entries when it has any and its merged fields otherwise. The fuel bounds the selection
 tree by the model's shape count, so the recursion is structural over the fuel. -/
 private partial def documentFieldSelection (fuel : Nat) (operation : TypedOperation)
@@ -677,8 +686,15 @@ private partial def documentFieldSelection (fuel : Nat) (operation : TypedOperat
               | some object =>
                 let bareFields := object.fields.toList.filter fun field =>
                   field.key == "__typename" || abstract.bareKeys.contains field.key
-                bareFields.map (documentSelection fuel operation) ++
-                  entrySelections fuel operation object object.entries.toList
+                let commonFields := bareFields.flatMap fun field =>
+                  let occurrences := abstract.bareOccurrences.filterMap fun occurrence =>
+                    if occurrence.1 == field.key then some occurrence.2 else none
+                  let directiveLists :=
+                    if occurrences.isEmpty then [field.directives]
+                    else distinctDirectiveLists occurrences
+                  directiveLists.map fun directives =>
+                    documentFieldSelection fuel operation field directives
+                commonFields ++ entrySelections fuel operation object object.entries.toList
               | none => []
             let variants := abstract.variants.toList.map fun variant =>
               let specific :=

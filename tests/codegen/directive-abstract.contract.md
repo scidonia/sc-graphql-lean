@@ -11,17 +11,22 @@ the generated `GeneratedAbstractDirectives` module. No scenario reaches a networ
 external system; mocks and fakes are not needed because the boundary is the built executable,
 the Lean compiler, and temporary directories only.
 
-Both scenarios are `red` at base revision
+ABSTR1 and ABSTR2 are `red` at base revision
 `77f23b602a6f787b2f6a45d9e725da974b4bbef3` (item 1's committed tip, also item 2's
-pre-item-start revision): that revision accepts both operations and generates modules, but for
+pre-item-start revision): that revision accepts their operations and generates modules, but for
 ABSTR1 emits unconditional bare common copies of fields selected only inside directive-bearing
 covering inline fragments and covering spreads, omits the covering inline fragment from the
 emitted document, and emits the narrowing spread's synthetic variant inline fragment without the
 spread's directives; and for ABSTR2 drops nested directive-bearing inline fragments and spreads
-inside a narrowing abstract selection, emitting bare variant fields instead. Each scenario is
-drafted against the worktree and run against that base revision in an isolated
-`git archive 77f23b602a6f787b2f6a45d9e725da974b4bbef3 | tar -x` copy to record the assertion
-red, then run green on the worktree after the item-2 abstract-emission fix.
+inside a narrowing abstract selection, emitting bare variant fields instead. ABSTR3 is `red` at
+revision `5a84eb6821e44d578eb2f670ea53c5c5c8885c6b` (the post-item-3 pre-fix tip, where custom
+directive preservation is present): that revision accepts the operation and exits 0, but
+merges repeated common response-key occurrences into one bare field carrying only the first
+occurrence's directives, losing later custom directives and moving a conditional directive onto
+a bare field (`77f23b6` predates custom directive preservation and refuses `@trace` at CLI exit
+1, so it is not ABSTR3's nominated red revision). Each scenario is drafted against the worktree
+and run against its nominated revision in an isolated `git archive <revision> | tar -x` copy to
+record the assertion red, then run green on the worktree after the abstract-emission fixes.
 
 ## Focused commands
 
@@ -258,6 +263,84 @@ Expected failure: the parsed-document AST assertions (nested directive-bearing i
 fragment/spread and fragment definition presence, and absence of bare variant field copies),
 while the CLI exit-status and decoder assertions pass.
 
+### ABSTR3 — repeated response-key occurrences on an abstract common field preserve each occurrence's directives without moving conditions onto a bare field (C2, C4)
+
+Actor: a package consumer invoking the built codegen executable and a package consumer of the
+generated `GeneratedAbstractRepeatedFields` module.
+
+Boundary: the codegen CLI over the `Node`/`AdminUser`/`GuestUser` interface schema with
+`directive @trace(label: String!) on FIELD` added, and the scratch operation written to a
+temporary directory:
+
+```graphql
+query AbstractRepeatedFields($showLabel: Boolean!) {
+  node(id: "n1") {
+    label @include(if: $showLabel)
+    label
+    id @trace(label: "a")
+    id @trace(label: "b")
+  }
+}
+```
+
+requested name `AbstractRepeatedFields`, output `GeneratedAbstractRepeatedFields.lean` in a
+fresh temporary directory; then the generated module compiled with `lean -o` and an embedded
+`lean --run` assertion program.
+
+Then:
+
+- The CLI exits 0 and writes the output file; the module declares the exact line
+  `namespace Generated_AbstractRepeatedFields`.
+- Parsing the module's `gqlDocument` with `GraphQL.Language.parseLocated` yields exactly one
+  operation definition named `some "AbstractRepeatedFields"` with variable definitions
+  `showLabel` of non-null type `Boolean`.
+- The `node` selection's direct field selections, in emitted order, are exactly:
+  1. `__typename` with no directives;
+  2. `label` with directives `[include(if: $showLabel)]`;
+  3. `label` with no directives;
+  4. `id` with directives `[trace(label: "a")]`;
+  5. `id` with directives `[trace(label: "b")]`.
+  Thus repeated response-key occurrences with distinct directive lists each emit one selection
+  carrying their own directives; no single merged `label @include(if: $showLabel)` stands in for
+  the unconditional occurrence, and neither `trace(label: "b")` nor the unconditional `label`
+  is lost.
+- There are no inline fragments, fragment spreads, or fragment definitions in the emitted
+  document.
+- The assertion program's decode results over response envelopes parsed from JSON:
+  - decoding `{"data":{"node":{"__typename":"AdminUser","id":"n1","label":"Ada"}}}` yields a
+    present `node` matching the `other` variant whose common object has
+    `gql___typename = "AdminUser"`, `gql_id = "n1"`, and `gql_label = some "Ada"` (ordinary
+    required `id` and ordinary nullable `label`, not presence wrappers);
+  - decoding `{"data":{"node":{"__typename":"AdminUser","id":"n1","label":null}}}` yields a
+    present `node` whose common object has `gql_label = none` and `gql_id = "n1"`;
+  - decoding `{"data":{"node":{"__typename":"AdminUser","label":"Ada"}}}` fails to decode
+    (required `id` missing);
+  - decoding `{"data":{"node":{"__typename":"AdminUser","id":"n1"}}}` fails to decode
+    (ordinary nullable `label` missing member).
+  The assertion program exits 0 printing one `ok` line per assertion and the check exits 0.
+- The generated module compiles with `lean -o` and produces its olean.
+
+Relation binding: each emitted direct selection occurrence binds its own directive list to the
+response key (including the unconditional occurrence and both custom occurrences), rather than
+binding only the first occurrence's directives; the decoder assertions bind the merged decode
+shape to the ordinary required `id` and ordinary nullable `label` types (condition merging
+unchanged).
+
+Reachability: `red` at `5a84eb6821e44d578eb2f670ea53c5c5c8885c6b`.
+
+Base observation: at `5a84eb6821e44d578eb2f670ea53c5c5c8885c6b` the same invocation exits 0 and
+writes the module, and its decoder assertions already hold, but the parsed `gqlDocument` fails
+the relation binding: the merged common field emits one `label @include(if: $showLabel)`
+selection (losing the unconditional `label` occurrence and moving the condition onto the merged
+field) and one `id @trace(label: "a")` selection (losing `trace(label: "b")`), instead of the
+five expected occurrences. At `77f23b6` the operation is refused earlier with the old
+custom-directive diagnostic `directive @trace on id is not supported`, which is why the
+nominated base for this scenario is `5a84eb6`.
+
+Expected failure: the parsed-document AST assertions (the missing unconditional `label`
+selection, the missing `trace(label: "b")` occurrence, and the merged conditional-only `label`),
+while the CLI exit-status and decoder assertions pass.
+
 ## Approval and pinning
 
 The scenario check is drafted from this record into
@@ -266,6 +349,8 @@ scaffolding repair (helper, import, embedded schema/operation text, assertion-pr
 mechanics) is re-run after each repair; a change to actor, boundary, observable outcome,
 reachability, expected failure, or relation binding is a decision revision to this record. The
 check is run against an isolated
-`git archive 77f23b602a6f787b2f6a45d9e725da974b4bbef3 | tar -x` copy to record the assertion
-reds, and against the fixed worktree to record the green runs; the approved bytes are staged
-before the item-2 fix commit.
+`git archive 77f23b602a6f787b2f6a45d9e725da974b4bbef3 | tar -x` copy for ABSTR1/ABSTR2 reds and
+against an isolated
+`git archive 5a84eb6821e44d578eb2f670ea53c5c5c8885c6b | tar -x` copy for the ABSTR3 red (where
+ABSTR1/ABSTR2 are asserted green and ABSTR3 assertion-red), and against the fixed worktree to
+record the green runs; the approved bytes are staged before the item commit.
