@@ -163,8 +163,14 @@ adapter owns sockets, clocks, executors, and failure classes.
   classification, and the legacy-`application/json` fallback.
 - `GraphQL.Protocol.Sse`: the SSE subscription event payloads (`next`/`complete`/`error`), the
   `text/event-stream` framing, and the SSE-specific POST mapping.
-- `GraphQL.Protocol.Ws`: the `graphql-transport-ws` message codec and the connection/operation
-  state machine, with the subscription handle; no transport and no loop.
+- `GraphQL.Protocol.Ws`: the `graphql-transport-ws` message codec, the connection/operation
+  state machine, the subscription handle, and the pure queue and pull model behind it
+  (`GraphQL.Protocol.Ws.Pull`: a bounded queue per subscription, a typed overflow outcome, and
+  the active register a reconnect resubscribes from); no transport and no loop.
+- `GraphQL.Protocol.Multipart`: the pull-style `multipart/mixed` incremental response reader
+  (boundary extraction, part framing, typed diagnostics, `readResponse`, and the `merge`
+  convenience over `GraphQL.Incremental`) and the multipart incremental POST mapping and
+  response classification.
 - `GraphQL.Incremental`: the pure merge for `@defer` / `@stream` payloads, independent of any
   particular transport.
 
@@ -177,7 +183,8 @@ the "when are errors fatal" policy to the caller.
 
 ### 4.2 Schema and validation
 
-The schema is loaded from a pinned SDL snapshot. Validation is a pure function
+The schema is loaded from a pinned SDL snapshot or converted from an introspection result
+(`GraphQL.Schema.Introspection.fromIntrospection`). Validation is a pure function
 `Schema -> Document -> Array Error`. Two consumers: the code generator (fails the build on an
 invalid operation) and the runtime entry point for dynamically composed documents.
 
@@ -298,9 +305,11 @@ transport is the same thing one level up.
 
 For streaming, `Http.Session.StreamHandle` is the precedent: `streamId?`, `await`, `cancel`,
 `deadline`, and an `unprocessed?` predicate that binds evidence to the stream. The landed GraphQL
-subscription handle has the shape `next` and `close`, with cancellation and deadline left to the
-driver — so the
-caller drives it and the library never owns a thread, a timer, or an executor.
+subscription handle has the shape `subscribe`, `pump`, `pull`, `cancel`, `reconnect`, and
+`close`: the caller's loop pumps the connection's single receive and pulls each subscription's
+queued results, and a caller-triggered `reconnect` opens a fresh connection and resubscribes the
+active operations as fresh subscriptions. The library still never owns a thread, a timer, or an
+executor.
 
 ### 5.2 Streaming is the only genuinely loop-shaped protocol
 
@@ -320,7 +329,8 @@ message and fragment bounds, automatic pong replies to WebSocket control pings, 
 idempotent close handshake. The JSON message codec and the protocol state machine live in the pure
 `GraphQL.Protocol.Ws` core, and `packages/transport-ws-std` drives them over the `websocket-std`
 client and `packages/transport-ws-leanin` over the `websocket-leanin` client, each on a
-caller-owned loop; what remains is the queue-backed pull handle.
+caller-owned loop; the queue-backed pull handle is landed over both (`GraphQL.Protocol.Ws.Pull`,
+driven by `TransportWsStd.PullHandle` and `TransportWsLeanin.PullHandle`).
 
 Control-frame pings are answered inside the client and are not surfaced: the application-visible
 `Message` is text, binary, or close. That split is correct for this protocol. RFC 6455 requires
@@ -346,7 +356,8 @@ The right implementation is:
    protocol message, a local command, a terminal event, or an ACK-deadline expiry;
 2. a thin driver that renders each `send Message` effect through `sendText`, performs `close`,
    schedules the ACK deadline, and serializes its expiry with received messages;
-3. a pull handle for the application over a queue the driver fills.
+3. a pull handle for the application over a queue the driver fills (landed as
+   `GraphQL.Protocol.Ws.Pull` with the two adapters' pull handles).
 
 Keep the timer algebra narrow for v1: an ACK deadline tied to the current handshake, not generic
 timer registration or a heartbeat policy. The machine decides what expiry means; the driver owns
@@ -355,8 +366,10 @@ the clock.
 One receive owner per connection. The clients answer control pings only while a read is being
 pumped, so a pull handle alone provides neither idle liveness nor multiplexed progress: the
 driver must keep one receive outstanding and queue what it delivers. Do not promise independent
-progress for several subscriptions without that pump and an explicit queue policy; both are
-deferred.
+progress for several subscriptions without that pump and an explicit queue policy; the landed
+pull handle supplies both, with a queue capacity fixed per subscription at registration (default
+64), a typed overflow outcome that terminates the subscription after its queued results drain,
+and no blocking and no eviction of earlier results.
 
 Incremental delivery is the same shape: a stream of JSON payloads, each merged into the prior
 response tree. The merge is pure and testable; the read loop belongs to the adapter. Both cores are built as items T2 (WebSocket) and T2b (SSE/incremental) over that pure-merge shape;
@@ -565,21 +578,38 @@ well-understood and small.
 
 ### 7.1 How code generation works in Lean
 
-Status: the generator covers named query and mutation operations over the built-in scalars,
-enums (open output decode, closed input encode), caller-mapped custom scalars, input objects
+Status: the generator covers query, mutation, and subscription operations (one selected by
+name from a multi-operation document, or a sole anonymous operation under the requested name)
+over the built-in scalars, enums (open output decode, closed input encode), caller-mapped
+custom scalars, input objects
 with presence-aware variable encoders, list and nested variable types, aliases, inline and
-compatible named fragments, abstract interface/union selections (with an injected `__typename`
-and a `__typename`-discriminated sum type plus an `other` fallback), and a variable-controlled
-`@include`/`@skip` on a field; it emits the operation's types, decoders, variable encoder, and
-`gqlDocument` text. Nine fixtures with their generated modules and check files are tracked
-under `fixtures/codegen/` and `tests/codegen/`, including the tracked GitHub schema snapshot
+compatible named fragments, parameterized fragments with spread-site argument binding (the
+draft fragment-arguments syntax), abstract interface/union selections (with an injected
+`__typename` and a `__typename`-discriminated sum type plus an `other` fallback), and
+executable directives - `@include`/`@skip` conditions on fields, inline fragments, and
+fragment spreads (literal conditions resolved at generation, variable conditions combined
+into presence), custom directives on the operation, fragment definitions, fields, spreads, and
+inline fragments preserved in `gqlDocument`, `@defer`/`@stream` refused as shape-changing, and
+unsupported placements refused; it emits the operation's types, decoders, variable encoder,
+and `gqlDocument` text. Fourteen fixtures with their generated modules and check files are
+tracked under `fixtures/codegen/` and `tests/codegen/` (including
+`get_user_card.graphql`/`GeneratedUserCard.lean`/`CheckUserCard.lean` for parameterized
+fragments, `anonymous_event.graphql`/`event_added.graphql`/`multi_operation.graphql` for
+operation selection and subscriptions, and
+`directives_schema.graphql`/`directives.graphql`/`GeneratedDirectives.lean`/`CheckDirectives.lean`
+for directives), as is the tracked GitHub schema snapshot
 (`fixtures/codegen/github-schema.graphql`, provenance and the scalar mapping in
 `fixtures/codegen/github-schema.md`) with generated GitHub query and mutation operations. The
-broader design in this section is the intended full-generator direction; the codegen corpus
-sweep (CG4) classifies 278 tracked spec-corpus cases (75 generate and render, 203 refused with
-a recorded stage, category, and diagnostic, and 8 sampled generated modules compile), with the
-remaining unsupported features listed in `tests/codegen-corpus/README.md`. The generator does
-not map transports.
+broader design in this section is the intended full-generator direction; at the CG4 sweep
+the corpus harness classified 278 tracked spec-corpus cases (75 generated and rendered, 203
+refused with a recorded stage, category, and diagnostic, 8 sampled generated modules compiled).
+After the directive coverage the same sweep measures 278 classified, 0 unhandled, 128
+generated and rendered (8 of 128 sampled modules compiled, all 8 ok), and 150 refused (133
+anonymous/multiple operations, 16 model-build other - 11 `@defer` refusals and 5
+empty abstract selections, and 1 validation other on the outside-spec
+`experimental_disableErrorPropagation` fixture). G8 re-measured and re-pinned the records; the
+remaining unsupported features are listed in `tests/codegen-corpus/README.md`. The generator
+does not map transports.
 
 Generation is an ordinary Lean program, not a macro. A Lake executable in its own package
 (`codegen`) imports the core's parser, schema model, and validator, reads the pinned SDL
@@ -704,15 +734,15 @@ Then, in order:
 | L5 | GraphQL-over-HTTP request/response mapping | L1, L4, `sc-http-lean` |
 | L6 | Code generation for operation types and decoders | L2, L3, L4 |
 | L7 | Pagination helper and connection types | L4 |
-| L8 | Streaming: `graphql-transport-ws` state machine and handle, with the `websocket-std` and `websocket-leanin` adapters landed (the queue-backed pull handle remains) | L1, L4, WebSocket transport |
-| L9 | Incremental delivery merge (landed) and multipart reader | L4, streaming transport |
+| L8 | Streaming: `graphql-transport-ws` state machine, handle, and queue-backed subscription pull handle, landed over the `websocket-std` and `websocket-leanin` adapters | L1, L4, WebSocket transport |
+| L9 | Incremental delivery merge (landed) and `multipart/mixed` reader (landed) | L4, streaming transport |
 
 L1–L7 are the library. A protocol-specific client is a separate repository on top of it, not a
 stage here. L8–L9 are optional.
 
-Deferred until there is demand: multiplexed queue policy, active-stream reconnect and
-resubscribe (the SSE adapter offers a caller-triggered fresh open carrying `Last-Event-ID`), the
-`multipart/mixed` reader, macros, pagination conventions, and the server WebSocket integration.
+Deferred until there is demand: resubscribe-on-reconnect for the SSE path (its caller-triggered
+fresh open carries `Last-Event-ID`), macros, pagination conventions, and the server WebSocket
+integration.
 None is needed to settle the core contracts.
 
 If a server-side subscription path is wanted before the WebSocket server exists, SSE is the
@@ -1857,6 +1887,274 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
         "the remaining unsupported features are listed with counts as follow-up scope"
       ],
       "commit": "tests: sweep codegen over a vendored GraphQL spec corpus"
+    },
+    {
+      "id": "G1",
+      "title": "Validation: implicit built-in directives",
+      "outcome": "Validation makes the GraphQL specification's built-in directives (@skip, @include, @deprecated, @specifiedBy, @oneOf) available when the schema SDL does not declare them: executable applications of @skip and @include validate at their specified locations on fields, fragment spreads, and inline fragments, and a schema that declares a built-in directive keeps its declaration; unknown non-built-in directives still fail, and the built-in directives' locations, repeatability, and arguments validate against their specification definitions.",
+      "dependsOn": [
+        "L2b",
+        "L3d"
+      ],
+      "consumes": [
+        "SCHEMA-TYPES",
+        "SCHEMA-SDL",
+        "VALID-FIELDS",
+        "VALID-VARS",
+        "VALID-FRAGS"
+      ],
+      "ownedPaths": [
+        "GraphQL/Validation.lean",
+        "GraphQL/Validation/",
+        "GraphQL/Schema.lean",
+        "GraphQL/Schema/",
+        "tests/validation/",
+        "tests/schema/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "an operation applying @skip and @include at field, fragment-spread, and inline-fragment locations validates against a schema that declares no directives, and the built-in directive table matches the specification",
+        "a schema that declares @skip keeps its declaration, and a placement outside the declared locations is refused",
+        "an undeclared non-built-in directive is refused, so the outside-spec experimental-directive fixture remains a documented refusal",
+        "existing validation and schema checks pass"
+      ],
+      "commit": "validation: make the specification built-in directives implicit"
+    },
+    {
+      "id": "G2",
+      "title": "Fragment arguments (draft RFC 1081) in language, validation, and codegen",
+      "outcome": "The language parses and prints fragment definitions with parameter definitions and fragment spreads with arguments (the draft fragment-arguments syntax from graphql-spec#1081, outside every released edition), validation checks the fragment-argument rules (parameter declarations and defaults, spread argument matching, variable scoping and shadowing, unused or undefined parameters, and coercion of supplied arguments), and codegen generates operations that use parameterized fragments: the generated shape resolves each spread's arguments, and the emitted document carries valid fragment definitions and spreads with their arguments.",
+      "dependsOn": [
+        "G1",
+        "L6"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES",
+        "SCHEMA-SDL",
+        "VALID",
+        "RESP",
+        "GEN"
+      ],
+      "ownedPaths": [
+        "GraphQL/Language.lean",
+        "GraphQL/Language/",
+        "GraphQL/Validation.lean",
+        "GraphQL/Validation/",
+        "codegen/",
+        "tests/language/",
+        "tests/validation/",
+        "tests/codegen/",
+        "fixtures/codegen/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "parse and print round-trip a document with parameterized fragment definitions and argument-bearing spreads",
+        "validation accepts well-formed fragment-argument uses and rejects bad argument names, missing required arguments, and out-of-scope variables with typed errors",
+        "codegen generates a module for an operation using parameterized fragments, and the emitted document parses and validates as a document of the same selection",
+        "the tracked corpus fragment-argument documents parse and validate"
+      ],
+      "commit": "graphql: support fragment arguments in language, validation, and codegen"
+    },
+    {
+      "id": "G3",
+      "title": "Codegen: anonymous and multi-operation documents, and subscriptions",
+      "outcome": "Codegen selects the requested operation from a document that declares one anonymous operation or several named operations (using the requested operation name for the generated namespace and selecting the named operation by name), and generates a subscription operation like a query: the generated module carries the single-root selection's types, decoder, variable encoder, and a `subscription` document text; a document with an ambiguous choice or an unknown requested name is refused with a diagnostic.",
+      "dependsOn": [
+        "G2"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES",
+        "SCHEMA-SDL",
+        "VALID",
+        "RESP",
+        "GEN"
+      ],
+      "ownedPaths": [
+        "codegen/",
+        "tests/codegen/",
+        "fixtures/codegen/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "an anonymous single-operation document generates under the requested operation name, and a document with several named operations generates the selected one by name",
+        "a subscription operation generates a module whose decoder and variable encoder round-trip and whose emitted document is a subscription",
+        "a missing requested operation name in a multi-operation document is refused with a diagnostic and no output written",
+        "existing fixture/check pairs still pass"
+      ],
+      "commit": "codegen: select among operations and generate subscriptions"
+    },
+    {
+      "id": "G4",
+      "title": "Codegen: executable directive coverage",
+      "outcome": "Codegen handles executable directives: literal @include/@skip conditions are resolved at generation time, variable-controlled @include/@skip apply to fields, inline fragments, and fragment spreads (including more than one directive on one response key, combined into the field's presence), and declared or custom directives on the operation, fragment definitions, fields, fragment spreads, and inline fragments are preserved in the emitted document text while their selections keep their ordinary shape; @defer and @stream remain refused as shape-changing directives, and unsupported directive placements are refused with a diagnostic.",
+      "dependsOn": [
+        "G3"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES",
+        "SCHEMA-SDL",
+        "VALID",
+        "RESP",
+        "GEN"
+      ],
+      "ownedPaths": [
+        "codegen/",
+        "tests/codegen/",
+        "fixtures/codegen/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "literal @include/@skip conditions resolve to included or omitted fields and fragments at generation, and variable-controlled conditions on fields, inline fragments, and spreads produce the corresponding presence in the generated decoder",
+        "two conditional directives on one response key generate combined presence and decode both included and excluded shapes",
+        "a custom directive on the operation, a fragment definition, a field, a spread, and an inline fragment is preserved in the emitted document while the response shape is generated",
+        "@defer or @stream is refused with a diagnostic and no output written",
+        "existing fixture/check pairs still pass"
+      ],
+      "commit": "codegen: cover executable directives and conditional selections"
+    },
+    {
+      "id": "G5",
+      "title": "Schema: convert an introspection result to the schema model",
+      "outcome": "A public conversion turns a GraphQL introspection result (`data.__schema` JSON) into the same `Schema` value the SDL parser produces: it reads types (objects, interfaces, unions, enums, input objects, scalars), fields and arguments, implemented interfaces, union members, enum values, input fields, directive definitions and locations, deprecation, descriptions, and default values, and reports a typed diagnostic for a malformed or unsupported introspection document; checks show it agrees with the SDL-parsed model on tracked fixture schemas.",
+      "dependsOn": [
+        "G1"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES",
+        "SCHEMA-SDL"
+      ],
+      "ownedPaths": [
+        "GraphQL/Schema.lean",
+        "GraphQL/Schema/",
+        "tests/schema/",
+        "fixtures/schema/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "an introspection JSON fixture converts to a Schema whose types, fields, arguments, interfaces, unions, enums, input objects, directives, deprecations, and defaults match the same schema parsed from SDL",
+        "a malformed introspection document (missing __schema, bad type kind, unresolved type reference) is refused with a typed diagnostic",
+        "the converted schema validates a fixture operation the same way the SDL-parsed schema does",
+        "existing schema checks pass"
+      ],
+      "commit": "schema: convert introspection JSON to the schema model"
+    },
+    {
+      "id": "G6",
+      "title": "Incremental delivery: multipart/mixed response reader",
+      "outcome": "The incremental delivery core gains a pull-style multipart/mixed response-body reader for HTTP incremental delivery: fed response bytes in arbitrary chunks, it parses the boundary, part headers, JSON payloads, and closing boundary, decodes initial and subsequent parts with the existing ordered merge, and reports typed diagnostics for malformed framing or payloads; the GraphQL-over-HTTP mapping advertises and negotiates the multipart incremental media type, and a loopback check over the LeanIn carrier delivers a multi-part incremental response with ordered partial data and errors.",
+      "dependsOn": [
+        "T2b",
+        "L5"
+      ],
+      "consumes": [
+        "LANG",
+        "RESP",
+        "HTTP"
+      ],
+      "ownedPaths": [
+        "GraphQL/Incremental.lean",
+        "GraphQL/Incremental/",
+        "GraphQL/Protocol.lean",
+        "GraphQL/Protocol/Http.lean",
+        "GraphQL/Protocol/Multipart.lean",
+        "tests/protocol/multipart/",
+        "fixtures/protocol/multipart/",
+        "tests/transport/incremental/",
+        "fixtures/transport/incremental/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a multi-part response fed in split chunks yields the initial result and subsequent incremental payloads merged in order, including indexed error paths",
+        "malformed framing (bad boundary, missing part header terminator, truncated part) and malformed JSON are reported with typed diagnostics",
+        "the HTTP mapping produces a request with the multipart incremental Accept media type and classifies a multipart/mixed response",
+        "a loopback incremental response over the LeanIn carrier is read end to end through the public reader and merge"
+      ],
+      "commit": "protocol: add a multipart/mixed incremental reader"
+    },
+    {
+      "id": "G7",
+      "title": "WebSocket: queue-backed subscription pull handle and caller-triggered reconnect",
+      "outcome": "The graphql-transport-ws layer gains a queue-backed pull handle: a pump driven by the caller's loop keeps one receive outstanding per connection and queues each delivered protocol message for its subscription, so one application loop can pull results for several concurrent subscriptions from one connection without the library owning a loop; the queue has a documented bounded policy with a typed overflow or cancellation outcome, and a caller-triggered reconnect opens a fresh connection and resubscribes the active operations (documented as fresh subscriptions, since the protocol has no resume token). Checks over loopback WebSocket peers prove multiplexed progress for two subscriptions on one connection, queued delivery, cancellation, bounded overflow, and reconnect/resubscribe.",
+      "dependsOn": [
+        "T2",
+        "T3a",
+        "T3b",
+        "T6"
+      ],
+      "consumes": [
+        "LANG",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "GraphQL/Protocol/Ws.lean",
+        "GraphQL/Protocol/Ws/",
+        "packages/transport-ws-std/",
+        "packages/transport-ws-leanin/",
+        "tests/protocol/ws/",
+        "tests/transport/ws/",
+        "tests/transport/ws-leanin/",
+        "fixtures/transport/ws/",
+        "fixtures/transport/ws-leanin/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "two subscriptions on one connection both deliver queued messages through the pull handle while a single receive pump is outstanding",
+        "the queue applies its documented bound and reports a typed overflow or cancellation outcome",
+        "a caller-triggered reconnect opens a new connection and resubscribes the active operations, and those subscriptions deliver again on the new connection",
+        "existing WebSocket protocol and adapter checks pass"
+      ],
+      "commit": "ws: add a queue-backed subscription pull handle and reconnect"
+    },
+    {
+      "id": "G8",
+      "title": "Corpus sweep: refresh the pinned conformance records",
+      "outcome": "On the finished language, validation, and generator, the tracked corpus sweep is rerun and the three standalone contracts (ProvenanceContract, CorpusContract, CompileContract) and the sweep README are refreshed for the final classification counts and the sampling rule: every tracked case is classified with zero unhandled failures, the compile sample is compiled, and the remaining refusals are documented (including the outside-spec experimental-directive fixture).",
+      "dependsOn": [
+        "CG1",
+        "CG2",
+        "CG3",
+        "CG4",
+        "CH1",
+        "G1",
+        "G2",
+        "G3",
+        "G4"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES",
+        "SCHEMA-SDL",
+        "VALID",
+        "RESP",
+        "GEN"
+      ],
+      "ownedPaths": [
+        "codegen/",
+        "tests/codegen/",
+        "fixtures/codegen/",
+        "tests/codegen-corpus/",
+        "fixtures/codegen-corpus/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "the sweep classifies every tracked case with zero unhandled failures and prints the summary and compile sample",
+        "ProvenanceContract, CorpusContract, and CompileContract pass on the final bytes with the refreshed counts and sample rule",
+        "the README classification tables and the remaining-refusals list match the live sweep output",
+        "the representative sample of generated modules compiles"
+      ],
+      "commit": "tests: refresh the codegen corpus conformance records"
     }
   ]
 }

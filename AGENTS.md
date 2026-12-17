@@ -29,13 +29,21 @@
   `LEAN_PATH` (for example `LEAN_PATH="$PWD/.lake/build/lib/lean" lean -o <dir>/Generated.olean
   fixtures/codegen/Generated.lean`), then run each matching check file with `<dir>` and the root
   build on `LEAN_PATH` (`LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean" lean --run
-  tests/codegen/CheckEvent.lean`). The nine pairs are `Generated`/`Check`, `Event`/`CheckEvent`,
-  `Tournament`/`CheckTournament`, `ListOps`/`CheckListOps`,
+  tests/codegen/CheckEvent.lean`). The fourteen pairs are `Generated`/`Check`,
+  `Event`/`CheckEvent`, `Tournament`/`CheckTournament`, `ListOps`/`CheckListOps`,
   `FilteredEvents`/`CheckFilteredEvents`, `AddEvent`/`CheckAddEvent`,
-  `AbstractTypes`/`CheckAbstractTypes`, `RepositoryIssues`/`CheckRepositoryIssues`, and
-  `CreateIssue`/`CheckCreateIssue`. The checks invoke
-  `codegen/.lake/build/bin/codegen`; `Check.lean` also compile-verifies every tracked generated
-  module itself. The stock command above cannot resolve `Generated`.
+  `AbstractTypes`/`CheckAbstractTypes`, `RepositoryIssues`/`CheckRepositoryIssues`,
+  `CreateIssue`/`CheckCreateIssue`, `UserCard`/`CheckUserCard`,
+  `AnonymousEvent`/`CheckAnonymousEvent`, `SelectedOperation`/`CheckSelectedOperation`,
+  `EventAdded`/`CheckEventAdded`, and `Directives`/`CheckDirectives`; seven standalone CLI
+  checks (`CheckOperationSelection.lean`, `CheckSubscriptionOperation.lean`,
+  `CheckRefusalObservation.lean`, `CheckDirectiveConditions.lean`,
+  `CheckDirectivePreservation.lean`, `CheckDirectiveRefusal.lean`,
+  `CheckDirectiveAbstract.lean`) run the same way without a generated module - the four
+  directive checks without a pre-compiled tracked module (they compile their own scratch
+  modules). The checks
+  invoke `codegen/.lake/build/bin/codegen`; `Check.lean` also compile-verifies every tracked
+  generated module itself. The stock command above cannot resolve `Generated`.
 - The integration check is a second exception: `tests/integration` is its own Lake package whose
   default target is the `integration-check` executable. Build it with
   `nix develop "path:$PWD" -c lake -d tests/integration build`, then run
@@ -78,6 +86,12 @@
   `lake build` and `lake -d codegen build` first). Three standalone contract files beside it
   (`ProvenanceContract.lean`, `CorpusContract.lean`, `CompileContract.lean`) run with
   `nix develop "path:$PWD" -c lake env lean --run tests/codegen-corpus/<file>`.
+- The multipart incremental transport check is a ninth exception: `tests/transport/incremental`
+  is its own Lake package whose default target is the `transport-incremental-check` executable.
+  Build it with `nix develop "path:$PWD" -c lake -d tests/transport/incremental build`, then run
+  `tests/transport/incremental/.lake/build/bin/transport-incremental-check` from the repository
+  root or from the package directory; each case compiles the tracked
+  `fixtures/transport/incremental/peer.c` with `cc` and starts it on `127.0.0.1`.
 - A check names the actor, the boundary, and the observable outcome. It exits nonzero on a
   mismatch and prints one result per case.
 - A public route is proved by an executed check over its public entry point. A build or a type

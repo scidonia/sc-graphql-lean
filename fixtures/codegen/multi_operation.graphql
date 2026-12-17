@@ -1,0 +1,13 @@
+query SelectedOperation {
+  event(id: "e1", until: "2024-01-01T00:00:00Z") {
+    id
+    title
+  }
+}
+
+query OtherOperation {
+  users {
+    id
+    name
+  }
+}

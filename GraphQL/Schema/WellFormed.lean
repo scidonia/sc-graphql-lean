@@ -1,4 +1,5 @@
 import GraphQL.Schema.Type
+import GraphQL.Schema.Builtins
 
 /-!
 # `GraphQL.Schema.WellFormed`
@@ -22,7 +23,7 @@ A schema default must be a constant. Every default-bearing input value — a fie
 input-object field, or a directive-definition argument — is refused when its default contains a
 variable reference anywhere, including inside list elements and object fields. An applied
 directive's arguments are executable values rather than schema defaults, so they are not
-checked here.
+checked as defaults here.
 
 An object or interface definition must name each of its final fields only once. Because an
 assembled definition carries no extension provenance, a duplicate name in the final field list
@@ -48,12 +49,33 @@ outer type is non-null such as `[T!]!`, and a non-null reference with a default 
 the cycle, because such a field can be omitted or given an empty list, so a finite value remains
 constructible.
 
+A directive application attached to a type-system site is checked against its effective
+directive definition: the schema's declared definition when it declares one under that name, and
+the specification's built-in directive definitions otherwise. A directive whose effective
+definition omits the site's location is refused, and a non-repeatable directive applied more than
+once at the same site is refused. An application whose name has neither a declared nor a built-in
+definition is not refused here. Every site that carries attached directives is checked: the
+schema definition, each type definition, field definition, argument definition, input-field
+definition, enum value, and directive definition. Arguments of a field or directive definition are
+checked at the argument-definition location, and an input object's fields at the input-field
+location.
+
+A type-system directive application's arguments are checked against that same effective
+definition, uniformly for built-in and declared directives. An argument name the definition does
+not declare is refused, a repeated argument name is refused, an argument the definition requires
+(non-null type without a default value) is refused when the application omits it, and a constant
+literal whose type is incompatible with the declared argument type is refused. An argument value
+that contains a variable anywhere is not type-checked here: an applied directive's argument is an
+executable value rather than a schema default, and variable compatibility belongs to executable
+document validation. Placement and repetition errors precede argument errors, and both precede the
+input-cycle error in `Schema.errors`.
+
 The checks are pure and total, and they depend only on the schema model.
 -/
 
 namespace GraphQL.Schema
 
-open GraphQL.Language (TypeRef Value)
+open GraphQL.Language (Argument Directive TypeRef Value)
 
 /-- One of a schema's three operation roots. -/
 inductive RootOperation where
@@ -99,6 +121,27 @@ inductive InterfaceImplementationReason where
   | missingDeprecation (fieldName : String)
 deriving Repr, BEq
 
+/-- Why a type-system directive application is refused. -/
+inductive DirectiveApplicationReason where
+  /-- The directive's effective definition does not list the site's location. -/
+  | misplaced
+  /-- The directive is non-repeatable and is applied more than once at the same site. -/
+  | repeated
+deriving Repr, BEq
+
+/-- Why an argument of a type-system directive application is refused. -/
+inductive DirectiveArgumentReason where
+  /-- The directive's effective definition declares no argument with this name. -/
+  | unknown
+  /-- The application supplies the same argument name more than once. -/
+  | duplicate
+  /-- The directive's effective definition declares this argument as required, and the
+  application omits it. -/
+  | missingRequired
+  /-- The supplied constant literal is incompatible with the argument's declared type. -/
+  | incompatibleType
+deriving Repr, BEq
+
 /-- A reason a schema is not well formed. -/
 inductive SchemaError where
   /-- The schema supplies no query root operation type. -/
@@ -121,6 +164,15 @@ inductive SchemaError where
   /-- An input value's default references a variable, but a schema default must be
   constant. -/
   | nonConstantDefault (name : String)
+  /-- A directive application at a type-system site is refused: the directive's effective
+  definition omits the site's location, or the directive is non-repeatable and applied more than
+  once at the same site. -/
+  | directiveApplication (name : String) (location : DirectiveLocation)
+      (reason : DirectiveApplicationReason)
+  /-- An argument of a directive application at a type-system site is refused: the effective
+  definition does not declare the argument, the application repeats it, omits a required
+  argument, or supplies a constant literal incompatible with its declared type. -/
+  | directiveArgument (name argumentName : String) (reason : DirectiveArgumentReason)
   /-- Input objects reference each other only through required singular fields, so no finite
   value can be provided for them. The names trace the cycle from its first object back to it. -/
   | requiredInputCycle (names : List String)
@@ -519,6 +571,139 @@ where
     | [] => false
     | (_, value) :: rest => containsVariable value || anyObjectFieldVariable rest
 
+/-- The number of constructors in a type reference. -/
+private def typeRefSize : TypeRef → Nat
+  | .named _ => 1
+  | .list element => 1 + typeRefSize element
+  | .nonNull inner => 1 + typeRefSize inner
+
+mutual
+
+/-- The number of constructors in a value, including nested list elements and object fields. -/
+private def valueNodeCount : Value → Nat
+  | .list values => 1 + valueListCount values
+  | .object fields => 1 + objectFieldCount fields
+  | _ => 1
+
+/-- The total node count of a list of values. -/
+private def valueListCount : List Value → Nat
+  | [] => 0
+  | value :: rest => valueNodeCount value + valueListCount rest
+
+/-- The total node count of an object literal's field values. -/
+private def objectFieldCount : List (String × Value) → Nat
+  | [] => 0
+  | (_, value) :: rest => valueNodeCount value + objectFieldCount rest
+
+end
+
+/-- Whether every name in a list is distinct. -/
+private def namesDistinct : List String → Bool
+  | [] => true
+  | name :: rest => !rest.contains name && namesDistinct rest
+
+/-- The largest type-reference size declared anywhere in the schema, over type-definition
+fields and directives and their arguments. Every nested input-object field's type reference comes
+from one of these declarations, so this bounds the type constructors an input-object descent can
+introduce. -/
+private def schemaTypeRefBound (schema : Schema) : Nat :=
+  let fieldTypeRefs (fields : List FieldDefinition) : List TypeRef :=
+    fields.flatMap fun field =>
+      field.typeRef :: field.arguments.map fun argument => argument.typeRef
+  let typeRefs (definition : TypeDefinition) : List TypeRef :=
+    match definition with
+    | .scalar _ => []
+    | .object definition => fieldTypeRefs definition.fields
+    | .interface definition => fieldTypeRefs definition.fields
+    | .union _ => []
+    | .enum _ => []
+    | .inputObject definition =>
+      definition.inputFields.map fun input => input.typeRef
+  let directiveTypeRefs :=
+    schema.directiveDefinitions.flatMap fun directive =>
+      directive.arguments.map fun argument => argument.typeRef
+  let allTypeRefs := schema.types.flatMap typeRefs ++ directiveTypeRefs
+  allTypeRefs.foldl (fun bound typeRef => max bound (typeRefSize typeRef)) 0
+
+/-- Literal compatibility with an explicit step budget. A variable reference is compatible with
+any type; variable-bearing values are filtered out before this helper runs, and a nested variable
+is accepted here for totality. -/
+private def literalCompatibleFuel (schema : Schema) : Nat → TypeRef → Value → Bool
+  | 0, _, _ => false
+  | fuel + 1, typeRef, value =>
+    match value with
+    | .variable _ => true
+    | .null =>
+      match typeRef with
+      | .nonNull _ => false
+      | _ => true
+    | _ =>
+      match typeRef with
+      | .nonNull inner => literalCompatibleFuel schema fuel inner value
+      | .list inner =>
+        match value with
+        | .list values =>
+          values.all fun element => literalCompatibleFuel schema fuel inner element
+        | _ => literalCompatibleFuel schema fuel inner value
+      | .named name =>
+        match name with
+        | "Int" =>
+          match value with
+          | .int _ => true
+          | _ => false
+        | "Float" =>
+          match value with
+          | .int _ => true
+          | .float _ => true
+          | _ => false
+        | "String" =>
+          match value with
+          | .string _ => true
+          | _ => false
+        | "Boolean" =>
+          match value with
+          | .boolean _ => true
+          | _ => false
+        | "ID" =>
+          match value with
+          | .int _ => true
+          | .string _ => true
+          | _ => false
+        | _ =>
+          match schema.findType name with
+          | some (.scalar _) => true
+          | some (.enum definition) =>
+            match value with
+            | .enum valueName =>
+              definition.values.any fun entry => entry.name == valueName
+            | _ => false
+          | some (.inputObject definition) =>
+            match value with
+            | .object fields =>
+              let names := fields.map fun field => field.1
+              let distinct := namesDistinct names
+              let known := fields.all fun field =>
+                match definition.inputFields.find? (fun input => input.name == field.1) with
+                | some input => literalCompatibleFuel schema fuel input.typeRef field.2
+                | none => false
+              let required := definition.inputFields.all fun input =>
+                if argumentIsRequired input then names.contains input.name else true
+              distinct && known && required
+            | _ => false
+          | _ => true
+
+/-- Whether `value` is a constant literal compatible with `typeRef`. A value containing a variable
+anywhere is accepted unchecked, because an applied directive's argument is an executable value
+rather than a schema default. The work is bounded by the value's node count times the largest
+type-reference size in the schema, which covers every type constructor a nested input-object
+descent can encounter. -/
+private def literalCompatible (schema : Schema) (typeRef : TypeRef) (value : Value) : Bool :=
+  if containsVariable value then
+    true
+  else
+    let typeBound := max (typeRefSize typeRef) (schemaTypeRefBound schema)
+    literalCompatibleFuel schema (valueNodeCount value * typeBound + 1) typeRef value
+
 /-- The constant-default error of an input value definition, when its default references a
 variable. -/
 private def defaultError (input : InputValueDefinition) : List SchemaError :=
@@ -552,6 +737,159 @@ def Schema.defaultValueErrors (schema : Schema) : List SchemaError :=
 /-- Whether every schema default is constant. -/
 def Schema.defaultValuesWellFormed (schema : Schema) : Bool :=
   schema.defaultValueErrors.isEmpty
+
+/-- The directive sites of one field definition: the field's own applications at the
+field-definition location, then its arguments in declaration order at the argument-definition
+location. -/
+private def fieldDirectiveSites (field : FieldDefinition) :
+    List (DirectiveLocation × List Directive) :=
+  (.fieldDefinition, field.directives) ::
+    field.arguments.map fun argument => (.argumentDefinition, argument.directives)
+
+/-- The directive sites of one type definition, in declaration order: the definition's own
+applications at its kind's location, then its contained sites. -/
+private def typeDefinitionDirectiveSites :
+    TypeDefinition → List (DirectiveLocation × List Directive)
+  | .scalar definition =>
+    [(.scalar, definition.directives)]
+  | .object definition =>
+    (.object, definition.directives) :: definition.fields.flatMap fieldDirectiveSites
+  | .interface definition =>
+    (.interface, definition.directives) :: definition.fields.flatMap fieldDirectiveSites
+  | .union definition =>
+    [(.union, definition.directives)]
+  | .enum definition =>
+    (.enum, definition.directives) ::
+      definition.values.map fun value => (.enumValue, value.directives)
+  | .inputObject definition =>
+    (.inputObject, definition.directives) ::
+      definition.inputFields.map fun input => (.inputFieldDefinition, input.directives)
+
+/-- The directive sites of one directive definition: its own attached applications at the
+directive-definition location, then its arguments in declaration order at the
+argument-definition location. -/
+private def directiveDefinitionDirectiveSites (definition : DirectiveDefinition) :
+    List (DirectiveLocation × List Directive) :=
+  (.directiveDefinition, definition.directives) ::
+    definition.arguments.map fun argument => (.argumentDefinition, argument.directives)
+
+/-- Every type-system directive site of a schema, paired with its location, in declaration order:
+the schema definition's own applications, then each type definition's sites, then each directive
+definition's sites. -/
+private def directiveSites (schema : Schema) :
+    List (DirectiveLocation × List Directive) :=
+  [(.schema, schema.directives)] ++
+    schema.types.flatMap typeDefinitionDirectiveSites ++
+    schema.directiveDefinitions.flatMap directiveDefinitionDirectiveSites
+
+/-- The directive-application errors at one site, in declared order: a resolved directive whose
+effective definition omits `location`, then a resolved non-repeatable directive whose name was
+already applied earlier at the same site. An application whose name has no effective definition
+contributes no error. -/
+private def directiveApplicationsAt
+    (schema : Schema) (location : DirectiveLocation) (directives : List Directive) :
+    List SchemaError :=
+  go [] directives
+where
+  /-- Walk the attached applications, reporting each resolved application's location and
+  repeat errors in declaration order. -/
+  go : List String → List Directive → List SchemaError
+    | _, [] => []
+    | seen, directive :: rest =>
+      let here :=
+        match effectiveDirectiveDefinition schema directive.name with
+        | none => []
+        | some definition =>
+          let locationErrors :=
+            if definition.locations.contains location then
+              []
+            else
+              [SchemaError.directiveApplication directive.name location .misplaced]
+          let repeatErrors :=
+            if !definition.repeatable && seen.contains directive.name then
+              [SchemaError.directiveApplication directive.name location .repeated]
+            else
+              []
+          locationErrors ++ repeatErrors
+      here ++ go (directive.name :: seen) rest
+
+/-- The directive-application errors of a schema, in declaration order: the schema definition's
+own applications, then each type definition's sites, then each directive definition's sites. -/
+def Schema.directiveApplicationErrors (schema : Schema) : List SchemaError :=
+  (directiveSites schema).flatMap fun (location, directives) =>
+    directiveApplicationsAt schema location directives
+
+/-- Whether every type-system directive application resolves to an effective definition that
+lists its site's location and, when non-repeatable, is applied at most once at that site. -/
+def Schema.directiveApplicationsWellFormed (schema : Schema) : Bool :=
+  schema.directiveApplicationErrors.isEmpty
+
+/-- The argument errors of one directive application against its effective definition: missing
+required arguments in the definition's argument order, then supplied-argument errors in the
+application's argument order — for each supplied argument, an undeclared name, a duplicate
+occurrence, and a constant literal incompatible with the declared type. A duplicate occurrence is
+reported once and its literal is not checked; an undeclared argument has no declared type. -/
+private def directiveApplicationArgumentErrors
+    (schema : Schema) (name : String) (definition : DirectiveDefinition)
+    (arguments : List Argument) : List SchemaError :=
+  let missing :=
+    definition.arguments.filterMap fun declared =>
+      if argumentIsRequired declared &&
+          !arguments.any (fun supplied => supplied.name == declared.name) then
+        some (.directiveArgument name declared.name .missingRequired)
+      else
+        none
+  let supplied := go [] arguments
+  missing ++ supplied
+where
+  go : List String → List Argument → List SchemaError
+    | _, [] => []
+    | seen, argument :: rest =>
+      let declared? := definition.arguments.find? fun declared =>
+        declared.name == argument.name
+      let unknownErrors :=
+        match declared? with
+        | none => [.directiveArgument name argument.name .unknown]
+        | some _ => []
+      let duplicate := seen.contains argument.name
+      let duplicateErrors :=
+        if duplicate then
+          [.directiveArgument name argument.name .duplicate]
+        else
+          []
+      let typeErrors :=
+        match declared? with
+        | some declared =>
+          if duplicate then
+            []
+          else if literalCompatible schema declared.typeRef argument.value then
+            []
+          else
+            [.directiveArgument name argument.name .incompatibleType]
+        | none => []
+      unknownErrors ++ duplicateErrors ++ typeErrors ++ go (argument.name :: seen) rest
+
+/-- The directive-argument errors at one site, in declared application order. -/
+private def directiveArgumentsAt
+    (schema : Schema) (directives : List Directive) : List SchemaError :=
+  directives.flatMap fun directive =>
+    match effectiveDirectiveDefinition schema directive.name with
+    | none => []
+    | some definition =>
+      directiveApplicationArgumentErrors schema directive.name definition directive.arguments
+
+/-- The directive-argument errors of a schema, in declaration order over the same type-system
+sites as `directiveApplicationErrors`: the schema definition's applications, then each type
+definition's sites, then each directive definition's sites. -/
+def Schema.directiveArgumentErrors (schema : Schema) : List SchemaError :=
+  (directiveSites schema).flatMap fun (_, directives) =>
+    directiveArgumentsAt schema directives
+
+/-- Whether every type-system directive application supplies only arguments its effective
+definition declares, repeats none, omits no required argument, and gives every constant literal
+a value compatible with its declared type. -/
+def Schema.directiveArgumentsWellFormed (schema : Schema) : Bool :=
+  schema.directiveArgumentErrors.isEmpty
 
 /-- Whether `name` is the declared name of an input-object type. -/
 private def namesInputObject (schema : Schema) (name : String) : Bool :=
@@ -634,13 +972,17 @@ def Schema.inputCyclesWellFormed (schema : Schema) : Bool :=
 
 /-- Every error of a schema, in a deterministic order: the operation-root errors, then the
 type-reference errors, then the interface-compatibility errors, then the duplicate-field errors,
-then the constant-default errors, then the input-cycle error. -/
+then the constant-default errors, then the directive-application errors, then the
+directive-argument errors, then the input-cycle error. -/
 def Schema.errors (schema : Schema) : List SchemaError :=
   schema.rootErrors ++ schema.typeReferenceErrors ++ schema.interfaceCompatibilityErrors ++
-    schema.duplicateFieldErrors ++ schema.defaultValueErrors ++ schema.inputCycleErrors
+    schema.duplicateFieldErrors ++ schema.defaultValueErrors ++
+    schema.directiveApplicationErrors ++ schema.directiveArgumentErrors ++
+    schema.inputCycleErrors
 
 /-- Whether the schema's operation roots, type references, interface implementations, duplicate
-field names, constant defaults, and input cycles are well formed. -/
+field names, constant defaults, directive applications, directive arguments, and input cycles are
+well formed. -/
 def Schema.wellFormed (schema : Schema) : Bool :=
   schema.errors.isEmpty
 

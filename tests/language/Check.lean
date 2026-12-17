@@ -71,6 +71,7 @@ private def expectedDocument : Document :=
                         [.field none "appearsIn" [] [] none]
                     , .fragmentSpread
                         { name := "HeroDetails"
+                          arguments := []
                           directives :=
                             [{ name := "include"
                                arguments := [{ name := "if", value := .variable "withFriends" }] }] }
@@ -79,6 +80,7 @@ private def expectedDocument : Document :=
           }
       , .fragment
           { name := "HeroDetails"
+            parameters := []
             typeCondition := "Character"
             directives := []
             selectionSet :=
@@ -228,6 +230,59 @@ private def checkFragmentDirectiveVariable : List (String × Except String Unit)
         | .ok reparsed => bindsVariable reparsed
   [("a fragment-definition directive binds its variable through print and reparse", outcome)]
 
+/-- Actor: a downstream Lean client parsing and printing a document with fragment parameters and
+spread arguments.
+Boundary: `GraphQL.Language.parse` and `GraphQL.Language.printDocument`.
+Outcome: `parse` accepts a document whose fragment definition declares parameters and whose
+fragment spreads supply arguments, and printing that document followed by reparsing yields a
+document equal to the first parse. -/
+private def checkFragmentArguments : List (String × Except String Unit) :=
+  let source : String :=
+    "query {\n  ...Card(email: true, flag: $flag)\n  ...Bio\n}\n\nfragment Card($email: Boolean! = false, $flag: Boolean! = true) on User {\n  name @skip(if: $flag)\n  ...Bio(show: $flag)\n}\n\nfragment Bio($show: Boolean!) on User {\n  bio\n}"
+  let parsed := parseOrFail source
+  let accepted : Except String Unit :=
+    match parsed with
+    | .ok _ => .ok ()
+    | .error message => .error message
+  let roundTrips : Except String Unit :=
+    match parsed with
+    | .error message => .error message
+    | .ok document =>
+      let printed := printDocument document
+      match parse printed with
+      | .error error =>
+          .error
+            s!"reparsing the printed document failed at {describePosition error}: {error.message}; printed {repr printed}"
+      | .ok reparsed =>
+          if reparsed == document then .ok ()
+          else
+            .error
+              s!"the reparsed document differs from the parsed document; printed {repr printed}"
+  [ ("a document with fragment parameters and spread arguments parses", accepted)
+  , ("printing and reparsing that document preserves the parsed document", roundTrips)
+  ]
+
+/-- Actor: a downstream Lean client parsing a fragment definition whose parameter default is a
+variable.
+Boundary: `GraphQL.Language.parse`.
+Outcome: the source is rejected with the parser's constant-value error at line 1, column 26, the
+`$y` token, never accepted as a `Document`. -/
+private def checkFragmentParameterDefaultConstant : List (String × Except String Unit) :=
+  let source : String := "fragment A($x: Boolean = $y) on User { name }"
+  let outcome : Except String Unit :=
+    match parse source with
+    | .ok _ => .error "parse accepted a variable as a fragment parameter default"
+    | .error error =>
+      if error.message = "a variable is not allowed in a constant value"
+          && error.position.line = 1
+          && error.position.column = 26 then
+        .ok ()
+      else
+        .error
+          s!"rejected at {describePosition error} with `{error.message}`, expected line 1, column 26 with `a variable is not allowed in a constant value`"
+  [("a fragment parameter default variable is rejected as a constant value at line 1, column 26",
+      outcome)]
+
 def main : IO Unit := do
   let canonicalSource ← IO.FS.readFile "tests/language/fixtures/canonical.graphql"
   let bracedSource ← IO.FS.readFile "tests/language/fixtures/braced-escape.graphql"
@@ -245,6 +300,10 @@ def main : IO Unit := do
         checkMalformedEscape malformedEscapeSource)
     , ("A fragment-definition directive binds a variable through print and reparse",
         checkFragmentDirectiveVariable)
+    , ("A document with fragment parameters and spread arguments parses and round-trips",
+        checkFragmentArguments)
+    , ("A fragment parameter default variable is rejected as a constant value",
+        checkFragmentParameterDefaultConstant)
     ]
   let mut failures := 0
   for (scenario, observations) in checks do

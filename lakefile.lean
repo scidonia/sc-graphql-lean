@@ -15,7 +15,7 @@ invoke it; an adapter package carries its effects. The WebSocket protocol core i
 -/
 
 package graphql where
-  version := v!"0.2.0"
+  version := v!"0.3.0"
   description := "A pure GraphQL library for Lean 4."
   keywords := #["graphql", "client", "schema", "parser"]
   license := "Apache-2.0"

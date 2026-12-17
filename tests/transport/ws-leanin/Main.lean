@@ -1,4 +1,5 @@
 import GraphQL.Protocol.Ws
+import GraphQL.Protocol.Ws.Pull
 import Lean
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
@@ -63,6 +64,22 @@ The cases:
   sending a WebSocket close frame, reporting `CARRIER_EOF` once it has done so. The public
   `Session.receive` reports that clean carrier end as `Inbound.ended`, and the phase read from the
   same returned session's connection is `closed`.
+* `LI11`: two subscriptions under `li11-mux-a` and `li11-mux-b` deliver through pulls while one
+  pump loop performs every receive; each subscription pulls its own results in order and its
+  completion.
+* `LI12`: a subscription with capacity 2 receives three results; the two fitting results drain in
+  FIFO order and the third is dropped with the typed overflow outcome through pull.
+* `LI13`: cancelling an active operation sends exactly one complete, reports the typed cancelled
+  outcome through pull, and leaves the connection usable for a second subscription that delivers.
+* `LI14`: a caller-triggered reconnect closes the old carrier, opens a fresh connection, and
+  resubscribes the active operation as a fresh subscription; the result queued on the first
+  connection does not cross and the new connection's result is delivered.
+
+The pull-handle cases (`LI11`–`LI14`) drive the exported `TransportWsLeanin.PullHandle` surface:
+each `pump` call performs one receive, subscriptions deliver through bounded queues and pure pulls,
+cancellation completes only the targeted operation, and a caller-triggered reconnect opens a fresh
+connection and resubscribes the active operations as fresh subscriptions without carrying queued
+results across.
 
 The clock is read only by the harness's own watchdog and compile waits and by the transport's own
 read bounds. A correct exchange finishes well inside the carrier reads established at connect and
@@ -75,11 +92,12 @@ step that cannot be confirmed is reported and the run stops there instead of sta
 case, so a miss cannot leave a process behind or race a later case.
 
 Run one case with its name, or every case with no argument:
-  transport-ws-leanin-check [LI1|LI2|LI3|LI4|LI5|LI6|LI7|LI8|LI9|LI10]
+  transport-ws-leanin-check [LI1|LI2|LI3|LI4|LI5|LI6|LI7|LI8|LI9|LI10|LI11|LI12|LI13|LI14]
 -/
 
 open Lean (Json)
 open GraphQL.Protocol.Ws
+open GraphQL.Protocol.Ws.Pull
 
 namespace TransportWsLeaninCheck
 
@@ -609,6 +627,110 @@ private def readySession (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor
     Phase.ready (TransportWsLeanin.Session.connection session).phase
   pure session
 
+/-! ## Pull handle operations -/
+
+/-- Open a pull handle on the peer's URL and observe the initial `connection_init` row, returning
+the acknowledged handle. -/
+private def openVerifiedHandle (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (peer : Peer) : IO TransportWsLeanin.PullHandle := do
+  let controls ← readControls
+  let handle ←
+    match ← runEA lp e
+        (TransportWsLeanin.PullHandle.open checkConfig (peerUrl peer "/graphql") controls) with
+    | .error error => throw (IO.userError s!"the pull handle opens and acknowledges: {error}")
+    | .ok handle => pure handle
+  expectText peer "the peer observes connection_init with no payload" (.connectionInit none)
+  pure handle
+
+private def pullSubscribe (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (handle : TransportWsLeanin.PullHandle) (id : String) (payload : SubscribePayload)
+    (capacity : Nat := defaultCapacity) : IO TransportWsLeanin.PullHandle := do
+  match ← runEA lp e
+      (TransportWsLeanin.PullHandle.subscribe handle id payload capacity) with
+  | .error error => throw (IO.userError s!"the pull handle subscribes {id}: {error}")
+  | .ok handle => pure handle
+
+private def cancelPull (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (handle : TransportWsLeanin.PullHandle) (id : String) :
+    IO TransportWsLeanin.PullHandle := do
+  match ← runEA lp e (TransportWsLeanin.PullHandle.cancel handle id) with
+  | .error error => throw (IO.userError s!"the pull handle cancels {id}: {error}")
+  | .ok handle => pure handle
+
+private def closePullHandle (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (handle : TransportWsLeanin.PullHandle) : IO Unit := do
+  match ← runEA lp e (TransportWsLeanin.PullHandle.close handle) with
+  | .error error => throw (IO.userError s!"the pull handle closes the connection: {error}")
+  | .ok _ => pure ()
+
+private def pumpOnce (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (handle : TransportWsLeanin.PullHandle) (detail : String) :
+    IO (TransportWsLeanin.PullHandle × TransportWsLeanin.PumpStep) := do
+  match ← runEA lp e (TransportWsLeanin.PullHandle.pump handle) with
+  | .error error => throw (IO.userError s!"{detail}: pump ended as {error}")
+  | .ok pair => pure pair
+
+private def expectPumpEnqueued (detail : String) (id : String)
+    (step : TransportWsLeanin.PumpStep) : IO Unit :=
+  match step with
+  | .message (.enqueued _ actual) => expectEq detail id actual
+  | _ => throw (IO.userError s!"{detail}: the pump did not report an enqueued result for {id}")
+
+private def expectPumpCompleted (detail : String) (id : String)
+    (step : TransportWsLeanin.PumpStep) : IO Unit :=
+  match step with
+  | .message (.completed _ actual) => expectEq detail id actual
+  | _ => throw (IO.userError s!"{detail}: the pump did not report completion for {id}")
+
+private def expectPumpOverflow (detail : String) (id : String)
+    (step : TransportWsLeanin.PumpStep) : IO Unit :=
+  match step with
+  | .message (.overflow _ actual) => expectEq detail id actual
+  | _ => throw (IO.userError s!"{detail}: the pump did not report overflow for {id}")
+
+private def pullDelivered (handle : TransportWsLeanin.PullHandle) (id : String)
+    (detail : String) (expected : Json) : IO TransportWsLeanin.PullHandle := do
+  let (handle, outcome) := TransportWsLeanin.PullHandle.pull handle id
+  match outcome with
+  | .delivered _ payload =>
+    unless expected == payload do
+      throw (IO.userError
+        s!"{detail}: expected {expected.compress}, got {payload.compress}")
+    pure handle
+  | _ => throw (IO.userError s!"{detail}: the pull did not deliver a queued result")
+
+private def pullCompleted (handle : TransportWsLeanin.PullHandle) (id : String)
+    (detail : String) : IO TransportWsLeanin.PullHandle := do
+  let (handle, outcome) := TransportWsLeanin.PullHandle.pull handle id
+  match outcome with
+  | .completed _ => pure handle
+  | _ => throw (IO.userError s!"{detail}: the pull did not report completion")
+
+private def pullOverflow (handle : TransportWsLeanin.PullHandle) (id : String)
+    (detail : String) : IO TransportWsLeanin.PullHandle := do
+  let (handle, outcome) := TransportWsLeanin.PullHandle.pull handle id
+  match outcome with
+  | .overflow _ => pure handle
+  | _ => throw (IO.userError s!"{detail}: the pull did not report overflow")
+
+private def pullCancelled (handle : TransportWsLeanin.PullHandle) (id : String)
+    (detail : String) : IO TransportWsLeanin.PullHandle := do
+  let (handle, outcome) := TransportWsLeanin.PullHandle.pull handle id
+  match outcome with
+  | .cancelled _ => pure handle
+  | _ => throw (IO.userError s!"{detail}: the pull did not report cancellation")
+
+private def pullIdle (handle : TransportWsLeanin.PullHandle) (id : String)
+    (detail : String) : IO TransportWsLeanin.PullHandle := do
+  let (handle, outcome) := TransportWsLeanin.PullHandle.pull handle id
+  match outcome with
+  | .idle _ => pure handle
+  | _ => throw (IO.userError s!"{detail}: the pull did not report the queue idle")
+
+private def expectCloseCode (peer : Peer) (code : Nat) : IO Unit := do
+  let row ← peer.nextLine
+  expectEq "the peer observes the close frame's code" s!"CLOSE {code}" row
+
 /-- The distinct wrong selection the `li2-wrong` fixture mode writes. -/
 private def wrongProtocol : String := "not-graphql-transport-ws"
 
@@ -673,6 +795,35 @@ private def li9PeerCloseCode : Nat := 4002
 
 /-- The close reason the LI9 peer initiates with, distinct from any other case's text. -/
 private def li9PeerCloseReason : String := "t3b-li9-peer-close"
+
+/-- The first subscription payload the LI11 multiplexed progress case requests. -/
+private def li11SubscribeOne : SubscribePayload :=
+  { query := "subscription Li11StreamA { li11A { id } }" }
+
+/-- The second subscription payload the LI11 multiplexed progress case requests. -/
+private def li11SubscribeTwo : SubscribePayload :=
+  { query := "subscription Li11StreamB { li11B { id } }" }
+
+/-- The subscription payload the LI12 bounded overflow case requests. -/
+private def li12Subscribe : SubscribePayload :=
+  { query := "subscription Li12Bounded { li12Bounded { id } }" }
+
+/-- The subscription payload the LI13 cancellation case cancels. -/
+private def li13CancelSubscribe : SubscribePayload :=
+  { query := "subscription Li13Cancel { li13Cancel { id } }" }
+
+/-- The distinct subscription payload the LI13 follow-on subscription requests. -/
+private def li13SecondSubscribe : SubscribePayload :=
+  { query := "subscription Li13Second { li13Second { id } }" }
+
+/-- The subscription payload the LI14 reconnect resubscribes. -/
+private def li14Subscribe : SubscribePayload :=
+  { query := "subscription Li14Resub { li14Resub { id } }" }
+
+/-- A result payload tagged with `mark`, so the pull assertions bind the delivered result to the
+distinct value the peer sent rather than to a shared fixture. -/
+private def taggedResult (mark : String) : Json :=
+  Json.mkObj [("data", Json.mkObj [("result", Json.str mark)])]
 
 /-! ## Cases -/
 
@@ -990,6 +1141,121 @@ private def caseLi10 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : 
         (.ended, Phase.closed)
         (inbound, (TransportWsLeanin.Session.connection returned).phase)
 
+/-- Two subscriptions under `li11-mux-a` and `li11-mux-b` deliver through pulls while one pump
+loop performs every receive: three results and two completions are received through five pump
+calls, then each subscription pulls its own results in order and its completion. -/
+private def caseLi11 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Unit := do
+  withPeerProgram 120000 "LI11" fun executable => do
+    withPeer "LI11" executable "li11" fun peer => do
+      let handle ← openVerifiedHandle lp e peer
+      let handle ← pullSubscribe lp e handle "li11-mux-a" li11SubscribeOne
+      expectText peer "the peer observes the li11-mux-a subscription"
+        (.subscribe "li11-mux-a" li11SubscribeOne)
+      let handle ← pullSubscribe lp e handle "li11-mux-b" li11SubscribeTwo
+      expectText peer "the peer observes the li11-mux-b subscription"
+        (.subscribe "li11-mux-b" li11SubscribeTwo)
+      let (handle, first) ← pumpOnce lp e handle "the first pumped message"
+      expectPumpEnqueued "the pump enqueues the first li11-mux-a result" "li11-mux-a" first
+      let (handle, second) ← pumpOnce lp e handle "the second pumped message"
+      expectPumpEnqueued "the pump enqueues the li11-mux-b result" "li11-mux-b" second
+      let (handle, third) ← pumpOnce lp e handle "the third pumped message"
+      expectPumpEnqueued "the pump enqueues the second li11-mux-a result" "li11-mux-a" third
+      let (handle, fourth) ← pumpOnce lp e handle "the fourth pumped message"
+      expectPumpCompleted "the pump reports completion of li11-mux-a" "li11-mux-a" fourth
+      let (handle, fifth) ← pumpOnce lp e handle "the fifth pumped message"
+      expectPumpCompleted "the pump reports completion of li11-mux-b" "li11-mux-b" fifth
+      let handle ← pullDelivered handle "li11-mux-a" "li11-mux-a pulls its first result"
+        (taggedResult "li11-a-1")
+      let handle ← pullDelivered handle "li11-mux-a" "li11-mux-a pulls its second result"
+        (taggedResult "li11-a-2")
+      let handle ← pullCompleted handle "li11-mux-a" "li11-mux-a pulls its completion"
+      let handle ← pullDelivered handle "li11-mux-b" "li11-mux-b pulls its result"
+        (taggedResult "li11-b-1")
+      let handle ← pullCompleted handle "li11-mux-b" "li11-mux-b pulls its completion"
+      closePullHandle lp e handle
+
+/-- A subscription with capacity 2 receives three results: the two fitting results stay queued
+and drain in order, the third is dropped with the typed overflow outcome. -/
+private def caseLi12 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Unit := do
+  withPeerProgram 120000 "LI12" fun executable => do
+    withPeer "LI12" executable "li12" fun peer => do
+      let handle ← openVerifiedHandle lp e peer
+      let handle ← pullSubscribe lp e handle "li12-bounded-op" li12Subscribe (capacity := 2)
+      expectText peer "the peer observes the li12-bounded-op subscription"
+        (.subscribe "li12-bounded-op" li12Subscribe)
+      let (handle, first) ← pumpOnce lp e handle "the first pumped result"
+      expectPumpEnqueued "the first result fits the two-entry queue" "li12-bounded-op" first
+      let (handle, second) ← pumpOnce lp e handle "the second pumped result"
+      expectPumpEnqueued "the second result fits the two-entry queue" "li12-bounded-op" second
+      let (handle, third) ← pumpOnce lp e handle "the third pumped result"
+      expectPumpOverflow "the third result overflows the two-entry queue" "li12-bounded-op" third
+      let handle ← pullDelivered handle "li12-bounded-op" "the queue delivers its first result"
+        (taggedResult "li12-bounded-1")
+      let handle ← pullDelivered handle "li12-bounded-op" "the queue delivers its second result"
+        (taggedResult "li12-bounded-2")
+      let handle ← pullOverflow handle "li12-bounded-op"
+        "the queue reports the dropped third result"
+      closePullHandle lp e handle
+
+/-- Cancelling one subscription sends exactly one complete, reports the typed cancelled outcome,
+and leaves the connection usable for a second subscription that still delivers. -/
+private def caseLi13 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Unit := do
+  withPeerProgram 120000 "LI13" fun executable => do
+    withPeer "LI13" executable "li13" fun peer => do
+      let handle ← openVerifiedHandle lp e peer
+      let handle ← pullSubscribe lp e handle "li13-cancel-op" li13CancelSubscribe
+      expectText peer "the peer observes the li13-cancel-op subscription"
+        (.subscribe "li13-cancel-op" li13CancelSubscribe)
+      let handle ← cancelPull lp e handle "li13-cancel-op"
+      expectText peer "the peer observes exactly one complete for the cancelled operation"
+        (.complete "li13-cancel-op")
+      let handle ← pullCancelled handle "li13-cancel-op"
+        "the cancelled operation reports the typed cancelled outcome"
+      let handle ← pullSubscribe lp e handle "li13-next-op" li13SecondSubscribe
+      expectText peer "the peer observes the li13-next-op subscription on the same connection"
+        (.subscribe "li13-next-op" li13SecondSubscribe)
+      let (handle, step) ← pumpOnce lp e handle "the pumped follow-on operation result"
+      expectPumpEnqueued "the pump enqueues the follow-on operation result" "li13-next-op" step
+      let handle ← pullDelivered handle "li13-next-op"
+        "the follow-on operation delivers its result" (taggedResult "li13-second-1")
+      closePullHandle lp e handle
+
+/-- A caller-triggered reconnect closes the old carrier, opens a fresh connection, handshakes,
+and resubscribes the active operation as a fresh subscription; the result queued on the old
+connection does not cross, and the fresh subscription delivers a new result. -/
+private def caseLi14 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Unit := do
+  withPeerProgram 120000 "LI14" fun executable => do
+    withPeer "LI14" executable "li14" fun peer => do
+      let handle ← openVerifiedHandle lp e peer
+      let handle ← pullSubscribe lp e handle "li14-resub-op" li14Subscribe
+      expectText peer "the first connection subscribes li14-resub-op"
+        (.subscribe "li14-resub-op" li14Subscribe)
+      let (handle, step) ← pumpOnce lp e handle "the first connection's pumped result"
+      expectPumpEnqueued "the pump enqueues li14-resub-1 on the first connection"
+        "li14-resub-op" step
+      let controls ← readControls
+      let handle ←
+        match ← runEA lp e
+            (TransportWsLeanin.PullHandle.reconnect handle checkConfig
+              (peerUrl peer "/graphql") controls) with
+        | .error error => throw (IO.userError s!"the pull handle reconnects: {error}")
+        | .ok handle => pure handle
+      expectCloseCode peer 1000
+      expectText peer "the second connection sends connection_init with no payload"
+        (.connectionInit none)
+      expectText peer "the second connection resubscribes li14-resub-op with its original payload"
+        (.subscribe "li14-resub-op" li14Subscribe)
+      let (handle, step) ← pumpOnce lp e handle "the new connection's pumped result"
+      expectPumpEnqueued "the pump enqueues li14-resub-2 on the new connection"
+        "li14-resub-op" step
+      let handle ← pullDelivered handle "li14-resub-op"
+        "the resubscribed operation delivers li14-resub-2 and not li14-resub-1"
+        (taggedResult "li14-resub-2")
+      let handle ← pullIdle handle "li14-resub-op"
+        "no queued result from the old connection crosses the reconnect boundary"
+      closePullHandle lp e handle
+      expectCloseCode peer 1000
+
 /-! ## Entry point -/
 
 /-- Run a list of case actions in order. A setup timeout thrown from one action propagates here,
@@ -1107,7 +1373,11 @@ def runCases (only? : Option String) : IO UInt32 := do
         ("LI7", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI7" (caseLi7 lp e)),
         ("LI8", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI8" (caseLi8 lp e)),
         ("LI9", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI9" (caseLi9 lp e)),
-        ("LI10", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI10" (caseLi10 lp e))]
+        ("LI10", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI10" (caseLi10 lp e)),
+        ("LI11", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI11" (caseLi11 lp e)),
+        ("LI12", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI12" (caseLi12 lp e)),
+        ("LI13", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI13" (caseLi13 lp e)),
+        ("LI14", LeanIn.Runtime.withCarrierLoop fun lp => runCase "LI14" (caseLi14 lp e))]
       match only? with
       | some requested =>
           if cases.any (fun entry => entry.1 == requested) then
@@ -1131,7 +1401,7 @@ def run (args : List String) : IO UInt32 :=
   | [name] => runCases (some name)
   | _ => do
       IO.println "FAIL CASE: pass at most one case name \
-        (LI1, LI2, LI3, LI4, LI5, LI6, LI7, LI8, LI9, or LI10)"
+        (LI1, LI2, LI3, LI4, LI5, LI6, LI7, LI8, LI9, LI10, LI11, LI12, LI13, or LI14)"
       pure 1
 
 end TransportWsLeaninCheck

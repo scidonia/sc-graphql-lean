@@ -126,9 +126,12 @@ private def validationLayerName : GraphQL.Validation.ValidationLayer → String
   | .fragments => "fragment"
 
 /-- Pick the operation name passed to `buildOperation` from the document's operations: the sole
-operation's name when the document has one, or the first named operation when there are several
-(so the library's multiple-operation diagnostic is reached), and `""` when no operation is named
-or none is declared. -/
+operation's declared name (or `""` when that operation is anonymous), the first named operation
+when several operations are present, and `""` when no operation is named or none is declared.
+`buildOperation` then applies its own selection and anonymous/ambiguous-operation refusal rules:
+several named operations select the first named; an anonymous operation alongside named ones, or
+several anonymous operations, are refused; a sole anonymous operation passes `""` and reaches the
+requested-name refusal. -/
 private def operationNameFor (document : Document) : String :=
   let operations := document.definitions.filterMap fun definition =>
     match definition with

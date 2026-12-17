@@ -1,4 +1,5 @@
 import GraphQL.Protocol.Ws
+import GraphQL.Protocol.Ws.Pull
 import Lean
 
 /-!
@@ -11,7 +12,9 @@ Boundary: `GraphQL.Protocol.Ws.Message.encode`, `Message.decode`, `Message.rende
 `Message.parse` for the codec cases; `Connection.start`, `Connection.close`,
 `Connection.send`, `Connection.receive`, `Connection.operation?`, and the returned
 `Outcome`/`Refusal` for the transition cases; and the compiler-resolved import closure of
-`GraphQL.Protocol.Ws` for the structure case.
+`GraphQL.Protocol.Ws` for the structure case. The queue cases use `GraphQL.Protocol.Ws.Pull`'s
+`Pump.register`, `Pump.deliver`, `Pump.pull`, `Pump.cancel`, `Pump.observeConnectionClosed`, and
+`Pump.activeRegister` surface.
 
 Each case prints one result and the run exits nonzero when any case does not hold. The messages,
 connections, and payloads are inline values of the shapes the protocol defines; no fixture,
@@ -20,6 +23,7 @@ clock, network, or external service is involved.
 
 open Lean (Json)
 open GraphQL.Protocol.Ws
+open GraphQL.Protocol.Ws.Pull
 
 /-- The number of members of a JSON object. -/
 private def memberCount (members : Std.TreeMap.Raw String Json) : Nat :=
@@ -1054,6 +1058,247 @@ private def checkSubscriptionCloseAfterComplete : Except String Unit := do
     (closed.state == .completed)
     s!"closing the completed handle left the state {repr closed.state}, expected completed"
 
+/-! ## Pull pump and queue -/
+
+/-- The constructor name of a pull outcome, for a diagnostic. -/
+private def pullOutcomeName : PullOutcome → String
+  | .delivered _ _ => "delivered"
+  | .idle _ => "idle"
+  | .overflow _ => "overflow"
+  | .cancelled _ => "cancelled"
+  | .completed _ => "completed"
+  | .failed _ _ => "failed"
+  | .connectionFailed _ => "connectionFailed"
+  | .unregistered _ _ => "unregistered"
+
+/-- The constructor name of a deliver outcome, for a diagnostic. -/
+private def deliverOutcomeName : DeliverOutcome → String
+  | .enqueued _ _ => "enqueued"
+  | .completed _ _ => "completed"
+  | .failed _ _ _ => "failed"
+  | .overflow _ _ => "overflow"
+  | .refused _ _ => "refused"
+
+/-- The delivery enqueued a result for exactly `id`, and its public pump projection agrees. -/
+private def expectDeliverEnqueued (label : String) (outcome : DeliverOutcome)
+    (id : String) : Except String Pump :=
+  match outcome with
+  | .enqueued pump actualId =>
+    if actualId != id then
+      .error s!"{label}: the enqueued outcome names {actualId}, expected {id}"
+    else if DeliverOutcome.pump outcome != pump then
+      .error s!"{label}: DeliverOutcome.pump does not return the enqueued pump"
+    else .ok pump
+  | _ =>
+    .error s!"{label}: the outcome is {deliverOutcomeName outcome}, expected enqueued for {id}"
+
+/-- The delivery overflowed exactly `id`, and its public pump projection agrees. -/
+private def expectDeliverOverflow (label : String) (outcome : DeliverOutcome)
+    (id : String) : Except String Pump :=
+  match outcome with
+  | .overflow pump actualId =>
+    if actualId != id then
+      .error s!"{label}: the overflow outcome names {actualId}, expected {id}"
+    else if DeliverOutcome.pump outcome != pump then
+      .error s!"{label}: DeliverOutcome.pump does not return the overflow pump"
+    else .ok pump
+  | _ =>
+    .error s!"{label}: the outcome is {deliverOutcomeName outcome}, expected overflow for {id}"
+
+/-- The delivery was refused with exactly `reason`, left the pump equal to `expected`, and its
+public pump and refusal projections agree. -/
+private def expectDeliverRefused (label : String) (outcome : DeliverOutcome)
+    (expected : Pump) (reason : DeliverRefusal) : Except String Unit :=
+  match outcome with
+  | .refused pump actualReason =>
+    if actualReason != reason then
+      .error s!"{label}: the refusal is {repr actualReason}, expected {repr reason}"
+    else if pump != expected then
+      .error s!"{label}: the refused outcome's pump differs from the input pump"
+    else if DeliverOutcome.pump outcome != expected then
+      .error s!"{label}: DeliverOutcome.pump does not return the refused pump"
+    else
+      match DeliverOutcome.refusal? outcome with
+      | some projection =>
+        if projection != reason then
+          .error s!"{label}: DeliverOutcome.refusal? is {repr projection}, expected {repr reason}"
+        else .ok ()
+      | none =>
+        .error s!"{label}: a refused outcome reports no refusal, expected {repr reason}"
+  | _ =>
+    .error s!"{label}: the outcome is {deliverOutcomeName outcome}, expected the refusal {repr reason}"
+
+/-- The pull delivered exactly `payload`, and its public pump projection agrees. -/
+private def expectPullDelivered (label : String) (outcome : PullOutcome)
+    (payload : Json) : Except String Pump :=
+  match outcome with
+  | .delivered pump actualPayload =>
+    if actualPayload != payload then
+      .error s!"{label}: the delivered payload is {actualPayload.compress}, expected {payload.compress}"
+    else if PullOutcome.pump outcome != pump then
+      .error s!"{label}: PullOutcome.pump does not return the delivered pump"
+    else .ok pump
+  | _ =>
+    .error s!"{label}: the outcome is {pullOutcomeName outcome}, expected delivered"
+
+/-- The pull produced exactly `expected`, and its public pump projection agrees. -/
+private def expectPull (label : String) (outcome : PullOutcome)
+    (expected : PullOutcome) : Except String Unit :=
+  if outcome != expected then
+    .error s!"{label}: the outcome is {pullOutcomeName outcome}, expected {pullOutcomeName expected}"
+  else if PullOutcome.pump outcome != PullOutcome.pump expected then
+    .error s!"{label}: PullOutcome.pump does not return the outcome's pump"
+  else .ok ()
+
+/-- Case: results delivered up to the bound and after a pull refills the queue drain exactly in
+FIFO order, and the active subscription then pulls idle. -/
+private def checkPullFifoDelivery : Except String Unit := do
+  let payload : SubscribePayload :=
+    { query := "subscription WatchTicks { ticks }", operationName := some "WatchTicks" }
+  let pump := Pump.register ({} : Pump) "op-1" payload 3
+  let result (name : String) : Json :=
+    Json.mkObj [("data", Json.mkObj [("tick", Json.str name)])]
+  let first := result "one"
+  let second := result "two"
+  let third := result "three"
+  let fourth := result "four"
+  let pump ← expectDeliverEnqueued "PullFifoDelivery (deliver first)"
+    (Pump.deliver pump (.next "op-1" first)) "op-1"
+  let pump ← expectDeliverEnqueued "PullFifoDelivery (deliver second)"
+    (Pump.deliver pump (.next "op-1" second)) "op-1"
+  let pump ← expectDeliverEnqueued "PullFifoDelivery (deliver third)"
+    (Pump.deliver pump (.next "op-1" third)) "op-1"
+  let pump ← expectPullDelivered "PullFifoDelivery (pull first)" (Pump.pull pump "op-1") first
+  let pump ← expectDeliverEnqueued "PullFifoDelivery (deliver fourth)"
+    (Pump.deliver pump (.next "op-1" fourth)) "op-1"
+  let pump ← expectPullDelivered "PullFifoDelivery (pull second)" (Pump.pull pump "op-1") second
+  let pump ← expectPullDelivered "PullFifoDelivery (pull third)" (Pump.pull pump "op-1") third
+  let pump ← expectPullDelivered "PullFifoDelivery (pull fourth)" (Pump.pull pump "op-1") fourth
+  expectPull "PullFifoDelivery (idle)" (Pump.pull pump "op-1") (.idle pump)
+
+/-- Case: a delivery beyond the capacity drops the overflowing message, removes the subscription
+from the active register, and is observed as `overflow` only after the queued results drain in
+FIFO order. -/
+private def checkPullOverflowAfterDrain : Except String Unit := do
+  let payload : SubscribePayload := { query := "subscription WatchEvents { events }" }
+  let pump := Pump.register ({} : Pump) "op-1" payload 2
+  let result (name : String) : Json :=
+    Json.mkObj [("data", Json.mkObj [("event", Json.str name)])]
+  let first := result "one"
+  let second := result "two"
+  let third := result "three"
+  let pump ← expectDeliverEnqueued "PullOverflowAfterDrain (deliver first)"
+    (Pump.deliver pump (.next "op-1" first)) "op-1"
+  let pump ← expectDeliverEnqueued "PullOverflowAfterDrain (deliver second)"
+    (Pump.deliver pump (.next "op-1" second)) "op-1"
+  let pump ← expectDeliverOverflow "PullOverflowAfterDrain (deliver third)"
+    (Pump.deliver pump (.next "op-1" third)) "op-1"
+  let _ ← requireCondition "PullOverflowAfterDrain (register)"
+    ((Pump.activeRegister pump).size == 0)
+    s!"the overflowing subscription is still active: {repr (Pump.activeRegister pump)}"
+  let pump ← expectPullDelivered "PullOverflowAfterDrain (pull first)"
+    (Pump.pull pump "op-1") first
+  let pump ← expectPullDelivered "PullOverflowAfterDrain (pull second)"
+    (Pump.pull pump "op-1") second
+  let _ ← expectPull "PullOverflowAfterDrain (overflow)" (Pump.pull pump "op-1") (.overflow pump)
+  expectPull "PullOverflowAfterDrain (repeated)" (Pump.pull pump "op-1") (.overflow pump)
+
+/-- Case: cancelling an active subscription clears its queued results, removes it from the active
+register, reports `cancelled` through pull, and refuses a later delivery as inactive. -/
+private def checkPullCancel : Except String Unit := do
+  let payload : SubscribePayload := { query := "subscription WatchTicks { ticks }" }
+  let pump := Pump.register ({} : Pump) "op-1" payload 2
+  let queued := Json.mkObj [("data", Json.mkObj [("tick", Json.str "queued")])]
+  let pump ← expectDeliverEnqueued "PullCancel (deliver)"
+    (Pump.deliver pump (.next "op-1" queued)) "op-1"
+  let cancelled := Pump.cancel pump "op-1"
+  let _ ← requireCondition "PullCancel (register)"
+    ((Pump.activeRegister cancelled).size == 0)
+    s!"the cancelled subscription is still active: {repr (Pump.activeRegister cancelled)}"
+  let _ ← expectPull "PullCancel (pull)" (Pump.pull cancelled "op-1") (.cancelled cancelled)
+  expectDeliverRefused "PullCancel (deliver after cancel)"
+    (Pump.deliver cancelled (.next "op-1" queued)) cancelled (.inactiveOperation "op-1")
+
+/-- Case: pulling an active subscription with an empty queue on a live connection returns idle
+and leaves the registered subscription and its queue unchanged. -/
+private def checkPullIdle : Except String Unit := do
+  let payload : SubscribePayload := { query := "subscription WatchTicks { ticks }" }
+  let pump := Pump.register ({} : Pump) "op-1" payload 2
+  let _ ← expectPull "PullIdle" (Pump.pull pump "op-1") (.idle pump)
+  requireCondition "PullIdle (register)"
+    ((Pump.activeRegister pump).size == 1)
+    s!"the idle active subscription left the register: {repr (Pump.activeRegister pump)}"
+
+/-- Case: a next, complete, or error delivered for an id with no subscription is refused as that
+unknown operation and leaves the pump unchanged. -/
+private def checkPullDeliverUnregistered : Except String Unit := do
+  let pump : Pump := {}
+  let payload : Json := Json.mkObj [("data", Json.mkObj [("tick", Json.str "late")])]
+  let errors : Array Json := #[Json.mkObj [("message", Json.str "no such operation")]]
+  let _ ← expectDeliverRefused "PullDeliverUnregistered (next)"
+    (Pump.deliver pump (.next "op-9" payload)) pump (.unknownOperation "op-9")
+  let _ ← expectDeliverRefused "PullDeliverUnregistered (complete)"
+    (Pump.deliver pump (.complete "op-9")) pump (.unknownOperation "op-9")
+  expectDeliverRefused "PullDeliverUnregistered (error)"
+    (Pump.deliver pump (.error "op-9" errors)) pump (.unknownOperation "op-9")
+
+/-- Case: the active register returns every active subscription's id and verbatim payload in
+registration order, and omits a cancelled subscription. -/
+private def checkPullRegisterQuery : Except String Unit := do
+  let payloadB : SubscribePayload :=
+    { query := "subscription WatchB { b }"
+      operationName := some "WatchB"
+      variables := some (Json.mkObj [("n", Json.str "1")]) }
+  let payloadA : SubscribePayload := { query := "subscription WatchA { a }" }
+  let payloadC : SubscribePayload :=
+    { query := "subscription WatchC { c }", extensions := some Json.null }
+  let pump := Pump.register ({} : Pump) "op-b" payloadB
+  let pump := Pump.register pump "op-a" payloadA 16
+  let pump := Pump.register pump "op-c" payloadC
+  let expected : Array Registration :=
+    #[ { id := "op-b", payload := payloadB }
+     , { id := "op-a", payload := payloadA }
+     , { id := "op-c", payload := payloadC } ]
+  let actual := Pump.activeRegister pump
+  let _ ← requireCondition "PullRegisterQuery"
+    (actual == expected)
+    s!"the active register is {repr actual}, expected {repr expected}"
+  let afterCancel := Pump.cancel pump "op-b"
+  let expectedAfter : Array Registration :=
+    #[{ id := "op-a", payload := payloadA }, { id := "op-c", payload := payloadC }]
+  requireCondition "PullRegisterQuery (after cancel)"
+    (Pump.activeRegister afterCancel == expectedAfter)
+    s!"the active register after cancel is {repr (Pump.activeRegister afterCancel)}, \
+      expected {repr expectedAfter}"
+
+/-- Case: observing the connection close keeps active subscriptions in the active register,
+drains their queued results, then reports the connection-failure outcome through pull; an active
+empty subscription on a closed connection reports that failure directly. -/
+private def checkPullConnectionClosed : Except String Unit := do
+  let payload : SubscribePayload := { query := "subscription WatchTicks { ticks }" }
+  let pump := Pump.register ({} : Pump) "op-1" payload 2
+  let result (name : String) : Json :=
+    Json.mkObj [("data", Json.mkObj [("tick", Json.str name)])]
+  let first := result "one"
+  let second := result "two"
+  let pump ← expectDeliverEnqueued "PullConnectionClosed (deliver first)"
+    (Pump.deliver pump (.next "op-1" first)) "op-1"
+  let pump ← expectDeliverEnqueued "PullConnectionClosed (deliver second)"
+    (Pump.deliver pump (.next "op-1" second)) "op-1"
+  let closed := Pump.observeConnectionClosed pump
+  let _ ← requireCondition "PullConnectionClosed (register)"
+    (Pump.activeRegister closed == #[{ id := "op-1", payload := payload }])
+    s!"the active register after close is {repr (Pump.activeRegister closed)}, \
+      expected op-1 with its payload"
+  let closed ← expectPullDelivered "PullConnectionClosed (pull first)"
+    (Pump.pull closed "op-1") first
+  let closed ← expectPullDelivered "PullConnectionClosed (pull second)"
+    (Pump.pull closed "op-1") second
+  let _ ← expectPull "PullConnectionClosed (failure)"
+    (Pump.pull closed "op-1") (.connectionFailed closed)
+  let emptyClosed := Pump.observeConnectionClosed (Pump.register ({} : Pump) "op-2" payload 1)
+  expectPull "PullConnectionClosed (empty)" (Pump.pull emptyClosed "op-2") (.connectionFailed emptyClosed)
+
 /-! ## Entry point -/
 
 private def report (label : String) (result : Except String Unit) : IO Bool := do
@@ -1111,7 +1356,14 @@ unsafe def main : IO Unit := do
     , ("SubscriptionNextAfterError", checkSubscriptionNextAfterError)
     , ("SubscriptionNextAfterClose", checkSubscriptionNextAfterClose)
     , ("SubscriptionCloseIdempotent", checkSubscriptionCloseIdempotent)
-    , ("SubscriptionCloseAfterComplete", checkSubscriptionCloseAfterComplete) ]
+    , ("SubscriptionCloseAfterComplete", checkSubscriptionCloseAfterComplete)
+    , ("PullFifoDelivery", checkPullFifoDelivery)
+    , ("PullOverflowAfterDrain", checkPullOverflowAfterDrain)
+    , ("PullCancel", checkPullCancel)
+    , ("PullIdle", checkPullIdle)
+    , ("PullDeliverUnregistered", checkPullDeliverUnregistered)
+    , ("PullRegisterQuery", checkPullRegisterQuery)
+    , ("PullConnectionClosed", checkPullConnectionClosed) ]
   let mut allOk := true
   for (label, result) in cases do
     let ok ← report label result

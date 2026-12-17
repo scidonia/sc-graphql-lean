@@ -32,7 +32,14 @@ handle; cancel and close are driven between receives.
 
 A `subscribe` may reuse the id of an operation that has already finished. A `complete` for an
 operation that has already finished is refused, not written, and leaves the session unchanged.
+
+`TransportWsStd.PullHandle` builds the queue-backed pull handle over a session: one pump call
+owns the connection's single receive, each subscription's results wait in a bounded queue, and a
+caller-triggered reconnect opens a fresh connection and resubscribes the active operations as
+fresh subscriptions. Its module documentation states the queue, pump, cancellation, and reconnect
+policy.
 -/
 import TransportWsStd.Config
 import TransportWsStd.Error
 import TransportWsStd.Session
+import TransportWsStd.PullHandle

@@ -1,0 +1,7 @@
+subscription EventAdded($status: EventStatus!) {
+  eventAdded(status: $status) {
+    id
+    title
+    status
+  }
+}

@@ -12,7 +12,8 @@ observes either the distinct `LocationPathFailure` or the complete ordered
 `Array VariableError` values -- exact rule, name, and source position for every entry --
 and a rejection is only accepted when the whole array matches.
 
-The checks cover declaration and default validity; variable scope as the owning
+The checks cover declaration and default validity; fragment-parameter declaration
+validity, shadowing, and spread-argument scoping; variable scope as the owning
 operation together with its transitively reachable fragments; allowed variable
 positions under the recursive wrapper compatibility and default exception rules,
 including direct `@oneOf` input-object fields and built-in and custom directive
@@ -105,6 +106,22 @@ private def variableSchema : Schema :=
           arguments := [{ name := "price", typeRef := .nonNull (.named "Money") }]
           locations := [.field] } ] }
 
+/-- The schema of the fragment-argument cases: the query root has one `user`
+field returning a `User` with `name` and `email` fields. -/
+private def argumentQueryType : ObjectTypeDefinition :=
+  { name := "Query"
+    fields := [{ name := "user", typeRef := .named "User" }] }
+
+private def argumentUserType : ObjectTypeDefinition :=
+  { name := "User"
+    fields :=
+      [ { name := "name", typeRef := .named "String" }
+      , { name := "email", typeRef := .named "String" } ] }
+
+private def argumentSchema : Schema :=
+  { queryRoot := some "Query"
+    types := [.object argumentQueryType, .object argumentUserType] }
+
 /-! ## Observations -/
 
 /-- Parse `source`, validate it against `schema`, and observe that the result is exactly
@@ -125,6 +142,50 @@ private def expectErrors
       let actual := errors.toList
       if actual.length == expected.length &&
           (actual.zip expected).all (fun pair => decide (pair.1 = pair.2)) then
+        .ok ()
+      else
+        .error s!"`{source}` reported {repr actual}, expected {repr expected}"
+
+/-- One variable error observed as complete field values: the rule's constructor
+name, the variable or parameter name, and the source position. -/
+private structure VariableObservation where
+  rule : String
+  name : String
+  position : SourcePosition
+deriving Repr, DecidableEq
+
+/-- The final dot-separated segment of a rendered value, which drops the module
+qualification `repr` adds to a constructor. -/
+private def lastRenderedSegment (text : String) : String :=
+  match text.splitOn "." |>.getLast? with
+  | some segment => segment
+  | none => text
+
+/-- The canonical constructor rendering of a value. -/
+private def renderedLast {α : Type} [Repr α] (value : α) : String :=
+  lastRenderedSegment s!"{repr value}"
+
+/-- Observe each error by its complete field values. -/
+private def observeVariable (error : VariableError) : VariableObservation :=
+  { rule := renderedLast error.rule
+    name := error.name
+    position := error.position }
+
+/-- Parse `source`, validate it against `schema`, and observe that the reported
+errors have exactly the expected complete field values in order. -/
+private def expectObservedErrors
+    (schema : Schema) (source : String) (expected : List VariableObservation) :
+    Except String Unit :=
+  match parseLocated source with
+  | .error error =>
+    .error s!"the source `{source}` did not parse: {error.message} at {repr error.position}"
+  | .ok located =>
+    match validateVariables schema located with
+    | .error failure =>
+      .error s!"validation failed at the location path {repr failure.path} for `{source}`"
+    | .ok errors =>
+      let actual := errors.toList.map observeVariable
+      if actual = expected then
         .ok ()
       else
         .error s!"`{source}` reported {repr actual}, expected {repr expected}"
@@ -212,6 +273,58 @@ private def customDirectiveArgumentTypeMismatchRefused : Except String Unit :=
     "query Q($flag: Boolean) { search @flag(if: $flag) }"
     [{ rule := .disallowedPosition, name := "flag", position := { line := 1, column := 44 } }]
 
+/-! ## Fragment parameters and spread arguments -/
+
+private def shadowedParameterAccepted : Except String Unit :=
+  expectErrors argumentSchema
+    "query Q($flag: Boolean!) {\n  user {\n    ...Card(flag: $flag)\n  }\n}\n\nfragment Card($email: Boolean! = false, $flag: Boolean! = true) on User {\n  name @skip(if: $flag)\n  email @include(if: $email)\n}"
+    []
+
+private def duplicateParameterRefused : Except String Unit :=
+  expectObservedErrors argumentSchema
+    "query Q {\n  user {\n    ...A\n  }\n}\n\nfragment A($x: Boolean = true, $x: Boolean) on User {\n  name\n}"
+    [ { rule := "duplicateParameter"
+        name := "x"
+        position := { line := 7, column := 32 } } ]
+
+private def nonInputParameterRefused : Except String Unit :=
+  expectObservedErrors argumentSchema
+    "query Q {\n  user {\n    ...A\n  }\n}\n\nfragment A($x: User) on User {\n  name\n}"
+    [ { rule := "nonInputParameterType"
+        name := "x"
+        position := { line := 7, column := 12 } } ]
+
+private def parameterDefaultTypeRefused : Except String Unit :=
+  expectObservedErrors argumentSchema
+    "query Q {\n  user {\n    ...A\n  }\n}\n\nfragment A($x: Boolean = 3) on User {\n  name\n}"
+    [ { rule := "parameterDefaultType"
+        name := "x"
+        position := { line := 7, column := 26 } } ]
+
+private def outOfScopeSpreadArgumentRefused : Except String Unit :=
+  expectObservedErrors argumentSchema
+    "query Q {\n  user {\n    ...A(x: $nope)\n  }\n}\n\nfragment A($x: Boolean) on User {\n  name\n}"
+    [ { rule := "undefinedVariable"
+        name := "nope"
+        position := { line := 3, column := 13 } } ]
+
+private def spreadArgumentPositionRefused : Except String Unit :=
+  expectObservedErrors argumentSchema
+    "query Q($v: Boolean) {\n  user {\n    ...A(x: $v)\n  }\n}\n\nfragment A($x: Boolean!) on User {\n  name @skip(if: $x)\n}"
+    [ { rule := "disallowedPosition"
+        name := "v"
+        position := { line := 3, column := 13 } } ]
+
+private def spreadArgumentOnlyUseAccepted : Except String Unit :=
+  expectObservedErrors argumentSchema
+    "query Q($v: Boolean!) {\n  user {\n    ...A(x: $v)\n  }\n}\n\nfragment A($x: Boolean!) on User {\n  name @skip(if: $x)\n}"
+    []
+
+private def bodyParameterWithoutOperationVariablesAccepted : Except String Unit :=
+  expectObservedErrors argumentSchema
+    "query Q {\n  user {\n    ...Card\n  }\n}\n\nfragment Card($flag: Boolean! = true) on User {\n  name @skip(if: $flag)\n}"
+    []
+
 /-! ## Groups -/
 
 private def checkDeclarations : List (String × Except String Unit) :=
@@ -255,6 +368,25 @@ private def checkPositions : List (String × Except String Unit) :=
       customDirectiveArgumentTypeMismatchRefused)
   ]
 
+private def checkFragmentArguments : List (String × Except String Unit) :=
+  [ ("a fragment parameter shadows an operation variable in the body while a spread argument reads the operation variable",
+      shadowedParameterAccepted)
+  , ("a repeated fragment parameter name is refused at the second parameter",
+      duplicateParameterRefused)
+  , ("an object type as a fragment parameter type is refused at the parameter",
+      nonInputParameterRefused)
+  , ("a fragment parameter default of the wrong type is refused at the default token",
+      parameterDefaultTypeRefused)
+  , ("a spread argument naming an undeclared variable is refused at its value token",
+      outOfScopeSpreadArgumentRefused)
+  , ("an operation variable that does not fit the target parameter's non-null location is refused at the spread argument",
+      spreadArgumentPositionRefused)
+  , ("an operation variable used only as a spread argument is not reported unused",
+      spreadArgumentOnlyUseAccepted)
+  , ("a fragment parameter is in scope in its body even when the operation declares no variables",
+      bodyParameterWithoutOperationVariablesAccepted)
+  ]
+
 def main : IO Unit := do
   let checks : List (String × List (String × Except String Unit)) :=
     [ ("Variable declarations and defaults validate against their declared types",
@@ -262,6 +394,8 @@ def main : IO Unit := do
     , ("Variable scope is the owning operation and its reachable fragments", checkScope)
     , ("Variable uses are allowed at their locations under the wrapper and default rules",
         checkPositions)
+    , ("Fragment parameters shadow operation variables and spread arguments read the enclosing scope",
+        checkFragmentArguments)
     ]
   let mut failures := 0
   for (scenario, observations) in checks do

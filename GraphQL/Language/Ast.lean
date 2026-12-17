@@ -6,6 +6,12 @@ its directives, and a selection set; a selection is a field, a fragment spread,
 or an inline fragment; and a value distinguishes variables, scalar literals,
 lists, and objects. Type references are named, list, or non-null.
 
+A fragment definition may declare parameters after its name, and a fragment
+spread may supply arguments after the fragment name. This is the draft
+fragment-arguments proposal (graphql-spec#1081), outside every released
+edition; the parameter grammar is the same as that of an operation's variable
+definition.
+
 A selection set is a list of selections. An operation or fragment always has
 one (possibly empty, printed `{}`); a field has `none` when it has no nested
 selection set and `some []` when it has an empty one. A field selection carries
@@ -66,7 +72,7 @@ deriving Repr, BEq
 /-- One field of an object literal. -/
 abbrev ObjectField := String × Value
 
-/-- One argument of a field or directive. -/
+/-- One argument of a field, directive, or fragment spread. -/
 structure Argument where
   /-- The argument name. -/
   name : String
@@ -82,7 +88,8 @@ structure Directive where
   arguments : List Argument
 deriving Repr, BEq
 
-/-- One entry of a variable-definition list. -/
+/-- One entry of an operation's variable-definition list or a fragment
+definition's parameter list; the written grammar is the same in both. -/
 structure VariableDefinition where
   /-- The variable name, without the `$`. -/
   name : String
@@ -94,10 +101,15 @@ structure VariableDefinition where
   directives : List Directive
 deriving Repr, BEq
 
-/-- A named fragment spread. -/
+/-- A named fragment spread. A spread may supply arguments to the fragment's
+parameters under the draft fragment-arguments proposal (graphql-spec#1081),
+outside every released edition. -/
 structure FragmentSpread where
   /-- The fragment name, without the `...`. -/
   name : String
+  /-- Arguments supplied to the fragment's parameters, in source order. Empty
+  when none were written. -/
+  arguments : List Argument := []
   /-- Directives on the spread. -/
   directives : List Directive
 deriving Repr, BEq
@@ -134,10 +146,14 @@ structure OperationDefinition where
   selectionSet : SelectionSet
 deriving Repr, BEq
 
-/-- A fragment definition. -/
+/-- A fragment definition. A definition may declare parameters after its name
+under the draft fragment-arguments proposal (graphql-spec#1081), outside every
+released edition. -/
 structure FragmentDefinition where
   /-- The fragment name. -/
   name : String
+  /-- The parameter definitions, in source order. Empty when none were written. -/
+  parameters : List VariableDefinition := []
   /-- The type condition's type name. -/
   typeCondition : String
   /-- The fragment's directives. -/

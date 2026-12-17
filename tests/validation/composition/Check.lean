@@ -20,8 +20,10 @@ complete `Except ValidationError Unit` result and, for a rejection, the
 
 The checks cover each layer's isolated rejection with its complete typed error, the fixed
 fields → variables → fragments priority returning the first rejecting layer's first error, the
-all-accept path, and an unresolved location path preserved with its exact path and originating
-layer. The last three cases update only a `LocatedDocument`'s public `document` field and keep
+all-accept path, fragment-argument document twins whose rejection is positioned at the spread
+argument rather than a fragment body, and an unresolved location path preserved with its exact
+path and originating layer. The last three cases update only a `LocatedDocument`'s public
+`document` field and keep
 its original position index, so a position the new document structure needs is absent. Schemas
 and source text are inline; the checks are pure and deterministic, with no clock or network.
 -/
@@ -63,6 +65,22 @@ private def listArgumentSchema : Schema :=
               [ { name := "lookup"
                   typeRef := .named "String"
                   arguments := [{ name := "a", typeRef := .list (.named "Int") }] } ] } ] }
+
+/-- The schema of the fragment-argument twins: the query root has one `user` field returning a
+`User` with `name` and `email` fields. -/
+private def fragmentArgumentQueryType : ObjectTypeDefinition :=
+  { name := "Query"
+    fields := [{ name := "user", typeRef := .named "User" }] }
+
+private def fragmentArgumentUserType : ObjectTypeDefinition :=
+  { name := "User"
+    fields :=
+      [ { name := "name", typeRef := .named "String" }
+      , { name := "email", typeRef := .named "String" } ] }
+
+private def fragmentArgumentSchema : Schema :=
+  { queryRoot := some "Query"
+    types := [.object fragmentArgumentQueryType, .object fragmentArgumentUserType] }
 
 /-- The schema of the cross-chain merge case: `container` is composite, and its two leaf fields
 give the conflicting response key `x` a differing field name on each chain. -/
@@ -323,6 +341,15 @@ private def acceptedDocument : Except String Unit :=
     (.ok ())
     none
 
+private def builtinDirectivePlacementAccepted : Except String Unit :=
+  expectComposed compositionSchema
+    "query {\n  lookup(a: 1) @skip(if: false) @include(if: true)\n  holder @skip(if: false) {\n    ok\n    ...F @skip(if: false) @include(if: true)\n    ... on Holder @include(if: true) { ok }\n  }\n}\nfragment F on Holder { ok }"
+    { fields := .empty
+      variables := .empty
+      fragments := .empty }
+    (.ok ())
+    none
+
 /-! ## Unresolved location paths -/
 
 private def unresolvedFieldFailure : ValidationError :=
@@ -366,6 +393,35 @@ private def unresolvedFragmentPath : Except String Unit :=
   expectSwapped compositionSchema "query { holder }" "query { holder { ...Missing } }"
     none unresolvedFragmentFailure .fragments
 
+/-! ## Fragment-argument layer order -/
+
+/-- The well-formed document whose fragment parameter shadows the operation variable in
+the body, while the spread argument reads the operation variable. -/
+private def wellFormedFragmentArgumentsSource : String :=
+  "query Q($flag: Boolean!) {\n  user {\n    ...Card(flag: $flag)\n  }\n}\n\nfragment Card($email: Boolean! = false, $flag: Boolean! = true) on User {\n  name @skip(if: $flag)\n  email @include(if: $email)\n}"
+
+/-- The mixed twin: a spread argument supplies an undeclared variable and names no
+declared parameter. -/
+private def mixedFragmentArgumentsSource : String :=
+  "query Q($flag: Boolean!) {\n  user {\n    ...Card(flag: $flag, x: $nope)\n  }\n}\n\nfragment Card($email: Boolean! = false, $flag: Boolean! = true) on User {\n  name @skip(if: $flag)\n  email @include(if: $email)\n}"
+
+private def mixedFragmentArgumentError : VariableError :=
+  { rule := .undefinedVariable
+    name := "nope"
+    position := { line := 3, column := 29 } }
+
+private def wellFormedFragmentArgumentsAccepted : Except String Unit :=
+  expectComposed fragmentArgumentSchema wellFormedFragmentArgumentsSource
+    { fields := .empty }
+    (.ok ())
+    none
+
+private def mixedFragmentArgumentsRejected : Except String Unit :=
+  expectComposed fragmentArgumentSchema mixedFragmentArgumentsSource
+    { fields := .empty }
+    (.error (.variables mixedFragmentArgumentError))
+    (some .variables)
+
 /-! ## Check groups -/
 
 private def checkIsolatedRejections : List (String × Except String Unit) :=
@@ -386,6 +442,8 @@ private def checkLayerPriority : List (String × Except String Unit) :=
       crossChainPriorityRejected)
   , ("a document every layer accepts returns `.ok ()`",
       acceptedDocument)
+  , ("an operation applying @skip and @include on fields, a fragment spread, and an inline fragment is accepted",
+      builtinDirectivePlacementAccepted)
   ]
 
 private def checkLocationPaths : List (String × Except String Unit) :=
@@ -397,6 +455,13 @@ private def checkLocationPaths : List (String × Except String Unit) :=
       unresolvedFragmentPath)
   ]
 
+private def checkFragmentArguments : List (String × Except String Unit) :=
+  [ ("a well-formed fragment-argument document is accepted by every layer",
+      wellFormedFragmentArgumentsAccepted)
+  , ("a mixed fragment-argument document is rejected by the variable layer at the spread-argument reference",
+      mixedFragmentArgumentsRejected)
+  ]
+
 def main : IO Unit := do
   let checks : List (String × List (String × Except String Unit)) :=
     [ ("Each layer's isolated rejection is preserved as its complete typed error",
@@ -404,6 +469,8 @@ def main : IO Unit := do
     , ("The first rejecting layer wins with its own first error", checkLayerPriority)
     , ("An unresolved location path stops the check with its exact path and layer",
         checkLocationPaths)
+    , ("Fragment-argument documents cross the composed layers at the spread-argument reference",
+        checkFragmentArguments)
     ]
   let mut failures := 0
   for (scenario, observations) in checks do

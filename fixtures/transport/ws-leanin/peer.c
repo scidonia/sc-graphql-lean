@@ -47,6 +47,20 @@
  *             it, acknowledge it, then shut its write side down and close the socket without
  *             sending a WebSocket Close frame; report `CARRIER_EOF` after the close and do not
  *             wait for another client frame
+ *   li11      echo the actual offered subprotocol, parse the client's `connection_init`, report
+ *             it, acknowledge it, report the two subscribes, send next for li11-mux-a, next for
+ *             li11-mux-b, next for li11-mux-a, complete li11-mux-a, and complete li11-mux-b, then
+ *             answer the close handshake
+ *   li12      echo the actual offered subprotocol, parse the client's `connection_init`, report
+ *             it, acknowledge it, report the li12-bounded-op subscribe, send three nexts for it,
+ *             then answer the close handshake
+ *   li13      echo the actual offered subprotocol, parse the client's `connection_init`, report
+ *             it, acknowledge it, report the li13-cancel-op subscribe and its complete, report
+ *             the li13-next-op subscribe, send one next for it, then answer the close handshake
+ *   li14      serve two sequential connections: each echoes the actual offered subprotocol,
+ *             parses and reports the client's `connection_init`, acknowledges it, reports the
+ *             li14-resub-op subscribe, sends one next for it (li14-resub-1 on the first
+ *             connection, li14-resub-2 on the second), then answers the close handshake
  *
  * Output rows: `PORT <port>`, `OFFER [hex]`, `SELECTED [hex]`, `TEXT <hex octets>`,
  * `CLOSE <code> <hex reason>`, `CLIENT_CLOSE_EMPTY`, `CARRIER_EOF`, and `ERROR <detail>` before a
@@ -58,7 +72,7 @@
  * ERROR rather than accepted.
  *
  * Usage:
- *   peer <li1|li2-none|li2-wrong|li3|li4|li5|li6|li7|li8|li9|li10>
+ *   peer <li1|li2-none|li2-wrong|li3|li4|li5|li6|li7|li8|li9|li10|li11|li12|li13|li14>
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -579,13 +593,123 @@ static int send_upgrade(int fd, const char *accept, const char *protocol) {
   return send_all(fd, response, (size_t)written);
 }
 
+/* Report the client's next text frame as the exact text it wrote, or report why it could not be
+ * read. */
+static int report_next_text(int fd, const char *detail) {
+  Frame frame;
+  memset(&frame, 0, sizeof(frame));
+  int received = recv_frame(fd, &frame);
+  if (received <= 0) {
+    return fail(detail);
+  }
+  if (frame.opcode != 0x1) {
+    free_frame(&frame);
+    return fail(detail);
+  }
+  report_text(&frame);
+  free_frame(&frame);
+  return 0;
+}
+
+/* Write one `next` message for the operation id carrying the exact payload text. */
+static int send_next_payload(int fd, const char *id, const char *payload) {
+  char message[1024];
+  int written = snprintf(message, sizeof(message),
+                         "{\"type\":\"next\",\"id\":\"%s\",\"payload\":%s}", id, payload);
+  if (written <= 0 || (size_t)written >= sizeof(message)) {
+    return -1;
+  }
+  return send_text(fd, message);
+}
+
+/* Write one `complete` message for the operation id. */
+static int send_complete_id(int fd, const char *id) {
+  char message[256];
+  int written = snprintf(message, sizeof(message), "{\"type\":\"complete\",\"id\":\"%s\"}", id);
+  if (written <= 0 || (size_t)written >= sizeof(message)) {
+    return -1;
+  }
+  return send_text(fd, message);
+}
+
+/* One connection of the li14 script: upgrade echoing the offered subprotocol, report and
+ * acknowledge the client's connection_init, report the resub-op subscribe, send one next carrying
+ * `payload`, then drain to the close. The script prints no OFFER/SELECTED rows. */
+static int serve_li14_connection(int listener, const char *payload) {
+  int fd;
+  do {
+    fd = accept(listener, NULL, NULL);
+  } while (fd < 0 && errno == EINTR);
+  if (fd < 0) {
+    return fail("the peer could not accept the connection");
+  }
+  unsigned char head[HEAD_CAP];
+  size_t head_length = 0;
+  if (read_head(fd, head, sizeof(head), &head_length) != 0) {
+    close(fd);
+    return fail("the li14 upgrade request head was not read");
+  }
+  char key[256];
+  if (header_value((const char *)head, "sec-websocket-key", key, sizeof(key)) != 0) {
+    close(fd);
+    return fail("the li14 request carries no Sec-WebSocket-Key");
+  }
+  char accept[64];
+  if (accept_key(key, accept, sizeof(accept)) != 0) {
+    close(fd);
+    return fail("the li14 Sec-WebSocket-Accept was not computed");
+  }
+  char offered[256];
+  int has_offer = header_value((const char *)head, "sec-websocket-protocol", offered,
+                               sizeof(offered)) == 0 &&
+                  offered[0] != '\0';
+  const char *selected = has_offer ? offered : NULL;
+  if (send_upgrade(fd, accept, selected) != 0) {
+    close(fd);
+    return fail("the li14 upgrade response was not written");
+  }
+  if (report_next_text(fd, "the li14 connection_init frame was not read") != 0) {
+    close(fd);
+    return 1;
+  }
+  if (send_text(fd, ack_message) != 0) {
+    close(fd);
+    return fail("the li14 connection_ack was not written");
+  }
+  if (report_next_text(fd, "the li14 subscribe frame was not read") != 0) {
+    close(fd);
+    return 1;
+  }
+  if (send_next_payload(fd, "li14-resub-op", payload) != 0) {
+    close(fd);
+    return fail("the li14 operation result was not written");
+  }
+  int status = drain_until_close(fd);
+  close(fd);
+  return status == 0 ? 0 : 1;
+}
+
+/* Serve the two sequential connections of the li14 script on one listener. */
+static int serve_li14_pair(int listener) {
+  if (serve_li14_connection(listener, "{\"data\":{\"result\":\"li14-resub-1\"}}") != 0) {
+    close(listener);
+    return 1;
+  }
+  if (serve_li14_connection(listener, "{\"data\":{\"result\":\"li14-resub-2\"}}") != 0) {
+    close(listener);
+    return 1;
+  }
+  close(listener);
+  return 0;
+}
+
 /* ------------------------------------------------------------------------------------------- */
 /* Entry point.                                                                                */
 /* ------------------------------------------------------------------------------------------- */
 
 int main(int argc, char **argv) {
   if (argc != 2) {
-    return fail("usage: peer <li1|li2-none|li2-wrong|li3|li4|li5|li6|li7|li8|li9|li10>");
+    return fail("usage: peer <li1|li2-none|li2-wrong|li3|li4|li5|li6|li7|li8|li9|li10|li11|li12|li13|li14>");
   }
   const char *mode = argv[1];
   int script_li1 = strcmp(mode, "li1") == 0;
@@ -599,8 +723,13 @@ int main(int argc, char **argv) {
   int script_li8 = strcmp(mode, "li8") == 0;
   int script_li9 = strcmp(mode, "li9") == 0;
   int script_li10 = strcmp(mode, "li10") == 0;
+  int script_li11 = strcmp(mode, "li11") == 0;
+  int script_li12 = strcmp(mode, "li12") == 0;
+  int script_li13 = strcmp(mode, "li13") == 0;
+  int script_li14 = strcmp(mode, "li14") == 0;
   if (!script_li1 && !script_none && !script_wrong && !script_li3 && !script_li4 && !script_li5 &&
-      !script_li6 && !script_li7 && !script_li8 && !script_li9 && !script_li10) {
+      !script_li6 && !script_li7 && !script_li8 && !script_li9 && !script_li10 && !script_li11 &&
+      !script_li12 && !script_li13 && !script_li14) {
     char detail[128];
     snprintf(detail, sizeof(detail), "unknown script %s", mode);
     return fail(detail);
@@ -631,6 +760,10 @@ int main(int argc, char **argv) {
   printf("PORT %d\n", (int)ntohs(address.sin_port));
   fflush(stdout);
 
+  if (script_li14) {
+    return serve_li14_pair(listener);
+  }
+
   int fd = accept(listener, NULL, NULL);
   if (fd < 0) {
     return fail("the peer could not accept the connection");
@@ -658,13 +791,13 @@ int main(int argc, char **argv) {
                   offered[0] != '\0';
   const char *selected = NULL;
   if (script_li1 || script_li3 || script_li4 || script_li5 || script_li6 || script_li7 ||
-      script_li8 || script_li9 || script_li10) {
+      script_li8 || script_li9 || script_li10 || script_li11 || script_li12 || script_li13) {
     selected = has_offer ? offered : NULL;
   } else if (script_wrong) {
     selected = wrong_protocol;
   }
   if (!script_li3 && !script_li4 && !script_li5 && !script_li6 && !script_li7 && !script_li8 &&
-      !script_li9 && !script_li10) {
+      !script_li9 && !script_li10 && !script_li11 && !script_li12 && !script_li13) {
     report_field("OFFER", has_offer ? offered : NULL);
     report_field("SELECTED", selected);
   }
@@ -674,7 +807,8 @@ int main(int argc, char **argv) {
   }
 
   if (!script_li1 && !script_li3 && !script_li4 && !script_li5 && !script_li6 && !script_li7 &&
-      !script_li8 && !script_li9 && !script_li10) {
+      !script_li8 && !script_li9 && !script_li10 && !script_li11 && !script_li12 &&
+      !script_li13) {
     /* The upgrade is refused by the client below; release the connection cleanly. */
     close(fd);
     return 0;
@@ -823,6 +957,53 @@ int main(int argc, char **argv) {
     }
     report_text(&frame);
     free_frame(&frame);
+  }
+  if (script_li11) {
+    /* Report the two subscribes, then send next for A, next for B, next for A, complete A, and
+     * complete B, in that order, before draining to the close. */
+    if (report_next_text(fd, "the peer could not read the client's li11 first subscribe") != 0) {
+      return 1;
+    }
+    if (report_next_text(fd, "the peer could not read the client's li11 second subscribe") != 0) {
+      return 1;
+    }
+    if (send_next_payload(fd, "li11-mux-a", "{\"data\":{\"result\":\"li11-a-1\"}}") != 0 ||
+        send_next_payload(fd, "li11-mux-b", "{\"data\":{\"result\":\"li11-b-1\"}}") != 0 ||
+        send_next_payload(fd, "li11-mux-a", "{\"data\":{\"result\":\"li11-a-2\"}}") != 0 ||
+        send_complete_id(fd, "li11-mux-a") != 0 ||
+        send_complete_id(fd, "li11-mux-b") != 0) {
+      return fail("the peer could not write the li11 messages");
+    }
+  }
+  if (script_li12) {
+    /* Report the bounded-op subscribe, send three nexts for it, then drain to the close. */
+    if (report_next_text(fd, "the peer could not read the client's li12 subscribe") != 0) {
+      return 1;
+    }
+    if (send_next_payload(fd, "li12-bounded-op",
+                          "{\"data\":{\"result\":\"li12-bounded-1\"}}") != 0 ||
+        send_next_payload(fd, "li12-bounded-op",
+                          "{\"data\":{\"result\":\"li12-bounded-2\"}}") != 0 ||
+        send_next_payload(fd, "li12-bounded-op",
+                          "{\"data\":{\"result\":\"li12-bounded-3\"}}") != 0) {
+      return fail("the peer could not write the li12 operation results");
+    }
+  }
+  if (script_li13) {
+    /* Report the cancelled operation's subscribe and complete, report the follow-on subscribe,
+     * send one next for it, then drain to the close. */
+    if (report_next_text(fd, "the peer could not read the client's li13 subscribe") != 0) {
+      return 1;
+    }
+    if (report_next_text(fd, "the peer could not read the client's li13 complete") != 0) {
+      return 1;
+    }
+    if (report_next_text(fd, "the peer could not read the client's li13 follow-on subscribe") != 0) {
+      return 1;
+    }
+    if (send_next_payload(fd, "li13-next-op", "{\"data\":{\"result\":\"li13-second-1\"}}") != 0) {
+      return fail("the peer could not write the li13 follow-on result");
+    }
   }
   int drained = drain_until_close(fd);
   close(fd);

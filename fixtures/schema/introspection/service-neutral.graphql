@@ -1,0 +1,141 @@
+scalar ID
+scalar String
+scalar Int
+scalar Float
+scalar Boolean
+
+"An RFC 3339 timestamp."
+scalar Timestamp @specifiedBy(url: "https://example.invalid/timestamp")
+
+"An object with a stable identity."
+interface Node {
+  "The stable identifier."
+  id: ID!
+}
+
+"An object with a display name."
+interface Named implements Node {
+  "The stable identifier."
+  id: ID!
+  "The display name."
+  name: String!
+}
+
+"An ordered page request."
+input PageInput {
+  "The maximum number of entries to return."
+  first: Int = 20
+  "An opaque cursor to continue after."
+  after: String
+}
+
+"A filter over entries."
+input FilterInput {
+  "The search term."
+  term: String
+  "Whether only active entries match."
+  active: Boolean = true
+}
+
+"A one-of entry selector."
+input ChoiceInput @oneOf {
+  byId: ID
+  byName: String
+}
+
+"The kind of an entry."
+enum EntryKind {
+  "A written entry."
+  ARTICLE
+  "A person entry."
+  PERSON @deprecated(reason: "use ARTICLE")
+  ARCHIVED @deprecated(reason: "No longer supported")
+}
+
+"A grouping of related entries."
+type Category implements Node & Named {
+  "The stable identifier."
+  id: ID!
+  "The display name."
+  name: String!
+  "The entries in this category."
+  entries(
+    "The page request."
+    page: PageInput = {first: 10}
+    "The entry kind to match."
+    kind: EntryKind
+  ): [Entry!]!
+  oldName: String @deprecated(reason: "use name")
+}
+
+"A written entry."
+type Entry implements Node & Named {
+  "The stable identifier."
+  id: ID!
+  "The display name."
+  name: String!
+  "When the entry was created."
+  createdAt: Timestamp!
+  "The category the entry belongs to."
+  category: Category
+  "Free-form metadata values."
+  metadata: [String!]
+  "The kind of entry."
+  kind: EntryKind
+}
+
+"Any entry or category."
+union SearchResult = Entry | Category
+
+"The root query object."
+type Query {
+  "Find an entry by identifier."
+  entry(
+    "The entry identifier."
+    id: ID!
+  ): Entry
+  "List entries matching a request."
+  entries(
+    "The page request."
+    page: PageInput
+    "The entry kind to match."
+    kind: EntryKind
+    "The entry filter."
+    filter: FilterInput = {term: "all", active: true}
+  ): [Entry!]!
+  "Search entries and categories."
+  search(
+    "The search term."
+    term: String!
+  ): [SearchResult!]!
+  "Find any node by identifier."
+  node(
+    "The node identifier."
+    id: ID!
+  ): Node
+  "Find an entry by one-of choice."
+  lookup(
+    "The one-of selector."
+    choice: ChoiceInput!
+  ): Entry
+}
+
+"The root mutation object."
+type Mutation {
+  "Create an entry with a name."
+  createEntry(
+    "The entry name."
+    name: String!
+  ): Entry!
+}
+
+"The root subscription object."
+type Subscription {
+  "Observe newly created entries."
+  entryCreated: Entry!
+}
+
+directive @skip(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+directive @include(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+directive @deprecated(reason: String! = "No longer supported") on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | ENUM_VALUE | DIRECTIVE_DEFINITION
+directive @specifiedBy(url: String!) on SCALAR
