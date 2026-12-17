@@ -1,4 +1,5 @@
 import GraphQL.Schema.Introspection
+import GraphQL.Schema.SDL
 import Lean.Data.Json
 
 /-!
@@ -15,11 +16,14 @@ reason, input fields with defaults, directive definitions with every location an
 descriptions, deprecation, specified-by and one-of attachments, root operation types, nested type
 references, and object-literal default values, and observes the converted `Schema` equal to a
 hand-written expected model. The document-shape case observes the response-envelope and
-`__schema`-wrapper forms. The refusal cases observe the exact `IntrospectionError` constructor
-and JSON location for a missing `__schema`, a non-object document, an unknown type kind, an
-unresolved type reference, and an unparseable default-value string. The conversion is pure and
-deterministic; no clock, network, or file read is involved. Every case runs, and the process
-exits nonzero only after all of them have reported.
+`__schema`-wrapper forms. The fixture-agreement case reads the tracked service-neutral
+introspection document and its SDL twin and observes the converted schema equal to the
+SDL-parsed one. The refusal cases observe the exact `IntrospectionError` constructor and JSON
+location for a missing `__schema`, a non-object document, an unknown type kind, an unresolved
+type reference, and an unparseable default-value string. The conversion is pure and
+deterministic; no clock or network is involved, and the only file reads are the two tracked
+local fixtures. Every case runs, and the process exits nonzero only after all of them have
+reported.
 -/
 
 open GraphQL.Schema
@@ -60,6 +64,22 @@ private def convertRefused (what text : String) : Except String IntrospectionErr
   match fromIntrospection json with
   | .ok schema => .error s!"{what}: conversion succeeded with {repr schema}, expected a refusal"
   | .error error => .ok error
+
+/-- The tracked service-neutral introspection fixture path, relative to the repository root. -/
+private def introspectionFixturePath : String :=
+  "fixtures/schema/introspection/service-neutral.json"
+
+/-- The tracked SDL twin fixture path, relative to the repository root. -/
+private def sdlFixturePath : String :=
+  "fixtures/schema/introspection/service-neutral.graphql"
+
+/-- Read a tracked fixture, reporting an unreadable file as the case's failure. -/
+private def readFixture (path : String) : IO (Except String String) := do
+  try
+    let text ← IO.FS.readFile path
+    pure (.ok text)
+  catch error =>
+    pure (.error s!"could not read the fixture {path}: {error}")
 
 /-- The attached directive application for a deprecated member with `reason`. -/
 private def deprecatedWith (reason : String) : Directive :=
@@ -363,6 +383,25 @@ private def checkDocumentShapes : Except String Unit := do
   expectBEq "the __schema wrapper document" wrappedSchema expected
   expectBEq "the data.__schema envelope document" envelopedSchema expected
 
+/-! ## Fixture agreement -/
+
+/-- The consumer reads the tracked introspection document and SDL twin and observes their
+schemas are equal. -/
+private def checkServiceNeutralFixtures (jsonText sdlText : String) : Except String Unit := do
+  let json ← parseJson "the tracked introspection fixture" jsonText
+  let converted ←
+    match fromIntrospection json with
+    | .ok schema => .ok schema
+    | .error error =>
+        .error s!"the tracked introspection fixture was refused: {error.message}"
+  let parsed ←
+    match SDL.parse sdlText with
+    | .error error =>
+        .error s!"the tracked SDL twin was refused: {error.message} at line \
+          {error.position.line}, column {error.position.column}"
+    | .ok schema => .ok schema
+  expectBEq "the introspection fixture's schema against its SDL twin" converted parsed
+
 /-! ## Typed refusals -/
 
 /-- The consumer observes a document without `__schema` is refused as `missingSchema`. -/
@@ -434,11 +473,22 @@ private def checkMalformedDefaultValue : Except String Unit := do
   | other => .error s!"observed refusal {repr other}, expected malformedValue"
 
 def main : IO Unit := do
+  let jsonFixture ← readFixture introspectionFixturePath
+  let sdlFixture ← readFixture sdlFixturePath
+  let fixtureCase : Except String Unit :=
+    match jsonFixture with
+    | .error message => .error message
+    | .ok jsonText =>
+        match sdlFixture with
+        | .error message => .error message
+        | .ok sdlText => checkServiceNeutralFixtures jsonText sdlText
   let checks : List (String × Except String Unit) :=
     [ ("An inline introspection document covering every carried surface converts to the expected
         schema", checkBroadConversion)
     , ("The envelope and wrapper document shapes convert to the same schema",
         checkDocumentShapes)
+    , ("The tracked service-neutral introspection fixture agrees with its SDL twin",
+        fixtureCase)
     , ("A document without __schema is refused as missingSchema", checkMissingSchema)
     , ("A non-object document is refused as notObject", checkNonObjectDocument)
     , ("An unknown type kind is refused as badTypeKind", checkUnknownTypeKind)

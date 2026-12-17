@@ -56,3 +56,23 @@ reference; and `malformedValue "__schema.types[0].inputFields[0].defaultValue" "
 unparseable default value. The rendered `message` for the empty-object `missingSchema` refusal is
 `"document: __schema is missing"`, and for the `notObject` refusal is
 `"document: expected a JSON object"`.
+
+### IC3
+
+Boundary action: the consumer holds the tracked fixture files at the repository root —
+`fixtures/schema/introspection/service-neutral.json` and
+`fixtures/schema/introspection/service-neutral.graphql` — converts the introspection result with
+`GraphQL.Schema.Introspection.fromIntrospection` and parses its SDL twin with
+`GraphQL.Schema.SDL.parse`, exercised by `tests/schema/introspection/Check.lean` case
+`checkServiceNeutralFixtures` ("The tracked service-neutral introspection fixture agrees with its
+SDL twin").
+
+Then: the converted introspection fixture equals the SDL-parsed twin as whole `Schema` values
+(`expectBEq` over the entire model), covering roots, built-in scalar declarations, a
+`specifiedBy`-attached scalar, two interfaces (one implementing the other), defaulted input
+objects including an object-literal default and an `@oneOf` input object, an enum with deprecated
+values (explicit and default reason), objects with a deprecated field and `[Entry!]!`-nested
+references, a two-member union, and the four explicitly written built-in directive definitions.
+Both operands bind to their tracked file contents — the left side is the conversion of the JSON
+fixture's bytes, the right side is the parse of the SDL twin's bytes — asserted as
+parsed-structure equality, not token presence.

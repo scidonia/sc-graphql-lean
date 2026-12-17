@@ -1,0 +1,254 @@
+{
+  "__schema": {
+    "queryType": {"name": "Query"},
+    "mutationType": {"name": "Mutation"},
+    "subscriptionType": {"name": "Subscription"},
+    "types": [
+      {"kind": "SCALAR", "name": "ID"},
+      {"kind": "SCALAR", "name": "String"},
+      {"kind": "SCALAR", "name": "Int"},
+      {"kind": "SCALAR", "name": "Float"},
+      {"kind": "SCALAR", "name": "Boolean"},
+      {"kind": "SCALAR", "name": "Timestamp",
+       "description": "An RFC 3339 timestamp.",
+       "specifiedByURL": "https://example.invalid/timestamp"},
+      {"kind": "INTERFACE", "name": "Node",
+       "description": "An object with a stable identity.",
+       "interfaces": [],
+       "fields": [
+         {"name": "id", "description": "The stable identifier.", "args": [],
+          "type": {"kind": "NON_NULL", "ofType": {"kind": "SCALAR", "name": "ID"}},
+          "isDeprecated": false, "deprecationReason": null}
+       ]},
+      {"kind": "INTERFACE", "name": "Named",
+       "description": "An object with a display name.",
+       "interfaces": [{"kind": "INTERFACE", "name": "Node"}],
+       "fields": [
+         {"name": "id", "description": "The stable identifier.", "args": [],
+          "type": {"kind": "NON_NULL", "ofType": {"kind": "SCALAR", "name": "ID"}},
+          "isDeprecated": false, "deprecationReason": null},
+         {"name": "name", "description": "The display name.", "args": [],
+          "type": {"kind": "NON_NULL", "ofType": {"kind": "SCALAR", "name": "String"}},
+          "isDeprecated": false, "deprecationReason": null}
+       ]},
+      {"kind": "INPUT_OBJECT", "name": "PageInput",
+       "description": "An ordered page request.",
+       "inputFields": [
+         {"name": "first", "description": "The maximum number of entries to return.",
+          "type": {"kind": "SCALAR", "name": "Int"}, "defaultValue": "20",
+          "isDeprecated": false, "deprecationReason": null},
+         {"name": "after", "description": "An opaque cursor to continue after.",
+          "type": {"kind": "SCALAR", "name": "String"},
+          "isDeprecated": false, "deprecationReason": null}
+       ]},
+      {"kind": "INPUT_OBJECT", "name": "FilterInput",
+       "description": "A filter over entries.",
+       "inputFields": [
+         {"name": "term", "description": "The search term.",
+          "type": {"kind": "SCALAR", "name": "String"},
+          "isDeprecated": false, "deprecationReason": null},
+         {"name": "active", "description": "Whether only active entries match.",
+          "type": {"kind": "SCALAR", "name": "Boolean"}, "defaultValue": "true",
+          "isDeprecated": false, "deprecationReason": null}
+       ]},
+      {"kind": "INPUT_OBJECT", "name": "ChoiceInput",
+       "description": "A one-of entry selector.",
+       "isOneOf": true,
+       "inputFields": [
+         {"name": "byId", "description": null,
+          "type": {"kind": "SCALAR", "name": "ID"},
+          "isDeprecated": false, "deprecationReason": null},
+         {"name": "byName", "description": null,
+          "type": {"kind": "SCALAR", "name": "String"},
+          "isDeprecated": false, "deprecationReason": null}
+       ]},
+      {"kind": "ENUM", "name": "EntryKind",
+       "description": "The kind of an entry.",
+       "enumValues": [
+         {"name": "ARTICLE", "description": "A written entry.",
+          "isDeprecated": false, "deprecationReason": null},
+         {"name": "PERSON", "description": "A person entry.",
+          "isDeprecated": true, "deprecationReason": "use ARTICLE"},
+         {"name": "ARCHIVED", "description": null,
+          "isDeprecated": true, "deprecationReason": "No longer supported"}
+       ]},
+      {"kind": "OBJECT", "name": "Category",
+       "description": "A grouping of related entries.",
+       "interfaces": [{"kind": "INTERFACE", "name": "Node"},
+                      {"kind": "INTERFACE", "name": "Named"}],
+       "fields": [
+         {"name": "id", "description": "The stable identifier.", "args": [],
+          "type": {"kind": "NON_NULL", "ofType": {"kind": "SCALAR", "name": "ID"}},
+          "isDeprecated": false, "deprecationReason": null},
+         {"name": "name", "description": "The display name.", "args": [],
+          "type": {"kind": "NON_NULL", "ofType": {"kind": "SCALAR", "name": "String"}},
+          "isDeprecated": false, "deprecationReason": null},
+         {"name": "entries", "description": "The entries in this category.",
+          "args": [
+            {"name": "page", "description": "The page request.",
+             "type": {"kind": "INPUT_OBJECT", "name": "PageInput"},
+             "defaultValue": "{first: 10}",
+             "isDeprecated": false, "deprecationReason": null},
+            {"name": "kind", "description": "The entry kind to match.",
+             "type": {"kind": "ENUM", "name": "EntryKind"},
+             "isDeprecated": false, "deprecationReason": null}
+          ],
+          "type": {"kind": "NON_NULL", "ofType": {"kind": "LIST", "ofType":
+            {"kind": "NON_NULL", "ofType": {"kind": "OBJECT", "name": "Entry"}}}},
+          "isDeprecated": false, "deprecationReason": null},
+         {"name": "oldName", "description": null, "args": [],
+          "type": {"kind": "SCALAR", "name": "String"},
+          "isDeprecated": true, "deprecationReason": "use name"}
+       ]},
+      {"kind": "OBJECT", "name": "Entry",
+       "description": "A written entry.",
+       "interfaces": [{"kind": "INTERFACE", "name": "Node"},
+                      {"kind": "INTERFACE", "name": "Named"}],
+       "fields": [
+         {"name": "id", "description": "The stable identifier.", "args": [],
+          "type": {"kind": "NON_NULL", "ofType": {"kind": "SCALAR", "name": "ID"}},
+          "isDeprecated": false, "deprecationReason": null},
+         {"name": "name", "description": "The display name.", "args": [],
+          "type": {"kind": "NON_NULL", "ofType": {"kind": "SCALAR", "name": "String"}},
+          "isDeprecated": false, "deprecationReason": null},
+         {"name": "createdAt", "description": "When the entry was created.", "args": [],
+          "type": {"kind": "NON_NULL",
+                   "ofType": {"kind": "SCALAR", "name": "Timestamp"}},
+          "isDeprecated": false, "deprecationReason": null},
+         {"name": "category", "description": "The category the entry belongs to.",
+          "args": [],
+          "type": {"kind": "OBJECT", "name": "Category"},
+          "isDeprecated": false, "deprecationReason": null},
+         {"name": "metadata", "description": "Free-form metadata values.", "args": [],
+          "type": {"kind": "LIST", "ofType":
+            {"kind": "NON_NULL", "ofType": {"kind": "SCALAR", "name": "String"}}},
+          "isDeprecated": false, "deprecationReason": null},
+         {"name": "kind", "description": "The kind of entry.", "args": [],
+          "type": {"kind": "ENUM", "name": "EntryKind"},
+          "isDeprecated": false, "deprecationReason": null}
+       ]},
+      {"kind": "UNION", "name": "SearchResult",
+       "description": "Any entry or category.",
+       "possibleTypes": [{"kind": "OBJECT", "name": "Entry"},
+                         {"kind": "OBJECT", "name": "Category"}]},
+      {"kind": "OBJECT", "name": "Query",
+       "description": "The root query object.",
+       "interfaces": [],
+       "fields": [
+         {"name": "entry", "description": "Find an entry by identifier.",
+          "args": [
+            {"name": "id", "description": "The entry identifier.",
+             "type": {"kind": "NON_NULL",
+                      "ofType": {"kind": "SCALAR", "name": "ID"}},
+             "isDeprecated": false, "deprecationReason": null}
+          ],
+          "type": {"kind": "OBJECT", "name": "Entry"},
+          "isDeprecated": false, "deprecationReason": null},
+         {"name": "entries", "description": "List entries matching a request.",
+          "args": [
+            {"name": "page", "description": "The page request.",
+             "type": {"kind": "INPUT_OBJECT", "name": "PageInput"},
+             "isDeprecated": false, "deprecationReason": null},
+            {"name": "kind", "description": "The entry kind to match.",
+             "type": {"kind": "ENUM", "name": "EntryKind"},
+             "isDeprecated": false, "deprecationReason": null},
+            {"name": "filter", "description": "The entry filter.",
+             "type": {"kind": "INPUT_OBJECT", "name": "FilterInput"},
+             "defaultValue": "{term: \"all\", active: true}",
+             "isDeprecated": false, "deprecationReason": null}
+          ],
+          "type": {"kind": "NON_NULL", "ofType": {"kind": "LIST", "ofType":
+            {"kind": "NON_NULL", "ofType": {"kind": "OBJECT", "name": "Entry"}}}},
+          "isDeprecated": false, "deprecationReason": null},
+         {"name": "search", "description": "Search entries and categories.",
+          "args": [
+            {"name": "term", "description": "The search term.",
+             "type": {"kind": "NON_NULL",
+                      "ofType": {"kind": "SCALAR", "name": "String"}},
+             "isDeprecated": false, "deprecationReason": null}
+          ],
+          "type": {"kind": "NON_NULL", "ofType": {"kind": "LIST", "ofType":
+            {"kind": "NON_NULL", "ofType": {"kind": "UNION", "name": "SearchResult"}}}},
+          "isDeprecated": false, "deprecationReason": null},
+         {"name": "node", "description": "Find any node by identifier.",
+          "args": [
+            {"name": "id", "description": "The node identifier.",
+             "type": {"kind": "NON_NULL",
+                      "ofType": {"kind": "SCALAR", "name": "ID"}},
+             "isDeprecated": false, "deprecationReason": null}
+          ],
+          "type": {"kind": "INTERFACE", "name": "Node"},
+          "isDeprecated": false, "deprecationReason": null},
+         {"name": "lookup", "description": "Find an entry by one-of choice.",
+          "args": [
+            {"name": "choice", "description": "The one-of selector.",
+             "type": {"kind": "NON_NULL",
+                      "ofType": {"kind": "INPUT_OBJECT", "name": "ChoiceInput"}},
+             "isDeprecated": false, "deprecationReason": null}
+          ],
+          "type": {"kind": "OBJECT", "name": "Entry"},
+          "isDeprecated": false, "deprecationReason": null}
+       ]},
+      {"kind": "OBJECT", "name": "Mutation",
+       "description": "The root mutation object.",
+       "interfaces": [],
+       "fields": [
+         {"name": "createEntry", "description": "Create an entry with a name.",
+          "args": [
+            {"name": "name", "description": "The entry name.",
+             "type": {"kind": "NON_NULL",
+                      "ofType": {"kind": "SCALAR", "name": "String"}},
+             "isDeprecated": false, "deprecationReason": null}
+          ],
+          "type": {"kind": "NON_NULL", "ofType": {"kind": "OBJECT", "name": "Entry"}},
+          "isDeprecated": false, "deprecationReason": null}
+       ]},
+      {"kind": "OBJECT", "name": "Subscription",
+       "description": "The root subscription object.",
+       "interfaces": [],
+       "fields": [
+         {"name": "entryCreated", "description": "Observe newly created entries.",
+          "args": [],
+          "type": {"kind": "NON_NULL", "ofType": {"kind": "OBJECT", "name": "Entry"}},
+          "isDeprecated": false, "deprecationReason": null}
+       ]}
+    ],
+    "directives": [
+      {"name": "skip", "description": null,
+       "locations": ["FIELD", "FRAGMENT_SPREAD", "INLINE_FRAGMENT"],
+       "args": [
+         {"name": "if", "description": null,
+          "type": {"kind": "NON_NULL", "ofType": {"kind": "SCALAR", "name": "Boolean"}},
+          "isDeprecated": false, "deprecationReason": null}
+       ],
+       "isRepeatable": false},
+      {"name": "include", "description": null,
+       "locations": ["FIELD", "FRAGMENT_SPREAD", "INLINE_FRAGMENT"],
+       "args": [
+         {"name": "if", "description": null,
+          "type": {"kind": "NON_NULL", "ofType": {"kind": "SCALAR", "name": "Boolean"}},
+          "isDeprecated": false, "deprecationReason": null}
+       ],
+       "isRepeatable": false},
+      {"name": "deprecated", "description": null,
+       "locations": ["FIELD_DEFINITION", "ARGUMENT_DEFINITION",
+                     "INPUT_FIELD_DEFINITION", "ENUM_VALUE",
+                     "DIRECTIVE_DEFINITION"],
+       "args": [
+         {"name": "reason", "description": null,
+          "type": {"kind": "NON_NULL", "ofType": {"kind": "SCALAR", "name": "String"}},
+          "defaultValue": "\"No longer supported\"",
+          "isDeprecated": false, "deprecationReason": null}
+       ],
+       "isRepeatable": false},
+      {"name": "specifiedBy", "description": null,
+       "locations": ["SCALAR"],
+       "args": [
+         {"name": "url", "description": null,
+          "type": {"kind": "NON_NULL", "ofType": {"kind": "SCALAR", "name": "String"}},
+          "isDeprecated": false, "deprecationReason": null}
+       ],
+       "isRepeatable": false}
+    ]
+  }
+}
