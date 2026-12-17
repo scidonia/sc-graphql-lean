@@ -262,6 +262,27 @@ private def checkFragmentArguments : List (String × Except String Unit) :=
   , ("printing and reparsing that document preserves the parsed document", roundTrips)
   ]
 
+/-- Actor: a downstream Lean client parsing a fragment definition whose parameter default is a
+variable.
+Boundary: `GraphQL.Language.parse`.
+Outcome: the source is rejected with the parser's constant-value error at line 1, column 26, the
+`$y` token, never accepted as a `Document`. -/
+private def checkFragmentParameterDefaultConstant : List (String × Except String Unit) :=
+  let source : String := "fragment A($x: Boolean = $y) on User { name }"
+  let outcome : Except String Unit :=
+    match parse source with
+    | .ok _ => .error "parse accepted a variable as a fragment parameter default"
+    | .error error =>
+      if error.message = "a variable is not allowed in a constant value"
+          && error.position.line = 1
+          && error.position.column = 26 then
+        .ok ()
+      else
+        .error
+          s!"rejected at {describePosition error} with `{error.message}`, expected line 1, column 26 with `a variable is not allowed in a constant value`"
+  [("a fragment parameter default variable is rejected as a constant value at line 1, column 26",
+      outcome)]
+
 def main : IO Unit := do
   let canonicalSource ← IO.FS.readFile "tests/language/fixtures/canonical.graphql"
   let bracedSource ← IO.FS.readFile "tests/language/fixtures/braced-escape.graphql"
@@ -281,6 +302,8 @@ def main : IO Unit := do
         checkFragmentDirectiveVariable)
     , ("A document with fragment parameters and spread arguments parses and round-trips",
         checkFragmentArguments)
+    , ("A fragment parameter default variable is rejected as a constant value",
+        checkFragmentParameterDefaultConstant)
     ]
   let mut failures := 0
   for (scenario, observations) in checks do
