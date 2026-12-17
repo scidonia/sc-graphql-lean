@@ -12,7 +12,8 @@ Boundary: the public schema values and helpers — `Schema`, its type and direct
 `Schema.rootErrors`/`Schema.rootsWellFormed`, together with
 `Schema.typeReferenceErrors`/`Schema.typeReferencesWellFormed`,
 `Schema.duplicateFieldErrors`/`Schema.duplicateFieldsWellFormed`,
-`Schema.interfaceCompatibilityErrors`/`Schema.interfacesCompatible`, and the combined
+`Schema.interfaceCompatibilityErrors`/`Schema.interfacesCompatible`,
+`Schema.directiveApplicationErrors`/`Schema.directiveApplicationsWellFormed`, and the combined
 `Schema.errors`/`Schema.wellFormed`.
 
 The check constructs one schema covering every schema category and observes that each definition
@@ -40,7 +41,12 @@ definitions. It observes that every object and interface implementation is compa
 interface it declares: inherited interfaces are also declared, every interface field is present
 with equal same-named argument type references and a covariant return type, extra arguments are
 optional, and implementation-only field deprecation is refused while interface-only deprecation
-is accepted. Finally, it observes that an input-object cycle is
+is accepted. It observes that every type-system directive application is checked against its
+effective directive definition: undeclared built-in applications are accepted at their specified
+locations and refused elsewhere, a declared directive keeps its own locations and repeatability
+over the built-in table, a non-repeatable directive applied more than once at one site is
+refused, an application with no effective definition is not refused, and every site carrying
+attached directives is visited. Finally, it observes that an input-object cycle is
 refused only when every edge is a required singular reference — outer non-null, free of list
 wrappers, and without a default value — while a nullable, list-wrapped, or defaulted recursive
 edge is accepted. It is pure and deterministic; no clock or network is involved.
@@ -915,8 +921,8 @@ private def appliedDirectiveVariableAccepted : Except String Unit :=
                 [{ name := "flag"
                    typeRef := .named "Int"
                    directives :=
-                     [{ name := "include"
-                        arguments := [{ name := "if", value := .variable "enabled" }] }] }] } ] }
+                     [{ name := "deprecated"
+                        arguments := [{ name := "reason", value := .variable "enabled" }] }] }] } ] }
   if schema.wellFormed then .ok ()
   else
     .error s!"a variable in an applied directive's arguments produced errors \
@@ -1929,6 +1935,313 @@ private def checkInterfaceCompatibility : List (String × Except String Unit) :=
       unknownInheritedInterfaceReferencesSkipped)
   ]
 
+/-! ## Type-system directive applications -/
+
+private def application (name : String) : Directive :=
+  { name := name, arguments := [] }
+
+private def directiveCheckSchema
+    (extraTypes : List TypeDefinition := [])
+    (directiveDefinitions : List DirectiveDefinition := [])
+    (schemaDirectives : List Directive := []) : Schema :=
+  { queryRoot := some "Query"
+    directives := schemaDirectives
+    types := [.object { name := "Query" }] ++ extraTypes
+    directiveDefinitions := directiveDefinitions }
+
+private def expectDirectiveErrors
+    (schema : Schema) (expected : List SchemaError) : Except String Unit :=
+  if schema.directiveApplicationErrors == expected && schema.errors == expected then
+    .ok ()
+  else
+    .error s!"the directive-application errors are {repr schema.directiveApplicationErrors} \
+      and the schema errors are {repr schema.errors}, expected {repr expected}"
+
+private def specLocationApplicationsAccepted : Except String Unit :=
+  let schema : Schema :=
+    { queryRoot := some "Query"
+      types :=
+        [ .scalar
+            { name := "DateTime", directives := [application "specifiedBy"] }
+        , .interface
+            { name := "Node"
+              fields :=
+                [ { name := "legacy"
+                    typeRef := .named "String"
+                    arguments :=
+                      [ { name := "old"
+                          typeRef := .named "String"
+                          directives := [application "deprecated"] } ]
+                    directives := [application "deprecated"] } ] }
+        , .enum
+            { name := "Role"
+              values :=
+                [{ name := "MEMBER", directives := [application "deprecated"] }] }
+        , .inputObject
+            { name := "Filter"
+              directives := [application "oneOf"]
+              inputFields :=
+                [ { name := "legacy"
+                    typeRef := .named "String"
+                    directives := [application "deprecated"] } ] }
+        , .object
+            { name := "Query"
+              fields :=
+                [ { name := "legacy"
+                    typeRef := .named "String"
+                    arguments :=
+                      [ { name := "old"
+                          typeRef := .named "String"
+                          directives := [application "deprecated"] } ]
+                    directives := [application "deprecated"] } ] } ]
+      directiveDefinitions :=
+        [ { name := "auth"
+            arguments :=
+              [{ name := "old"
+                 typeRef := .named "String"
+                 directives := [application "deprecated"] }]
+            locations := [.fieldDefinition]
+            directives := [application "deprecated"] } ] }
+  expectErrors schema []
+
+private def specifiedByOnFieldRefused : Except String Unit :=
+  let schema := directiveCheckSchema
+    [ .object
+        { name := "Holder"
+          fields :=
+            [{ name := "id"
+               typeRef := .named "String"
+               directives := [application "specifiedBy"] }] } ]
+  expectDirectiveErrors schema
+    [.directiveApplication "specifiedBy" .fieldDefinition .misplaced]
+
+private def oneOfOnScalarRefused : Except String Unit :=
+  let schema := directiveCheckSchema
+    [.scalar { name := "DateTime", directives := [application "oneOf"] }]
+  expectDirectiveErrors schema [.directiveApplication "oneOf" .scalar .misplaced]
+
+private def skipOnFieldRefused : Except String Unit :=
+  let schema := directiveCheckSchema
+    [ .object
+        { name := "Holder"
+          fields :=
+            [{ name := "id"
+               typeRef := .named "String"
+               directives := [application "skip"] }] } ]
+  expectDirectiveErrors schema
+    [.directiveApplication "skip" .fieldDefinition .misplaced]
+
+private def deprecatedOnInputObjectRefused : Except String Unit :=
+  let schema := directiveCheckSchema
+    [.inputObject { name := "Filter", directives := [application "deprecated"] }]
+  expectDirectiveErrors schema
+    [.directiveApplication "deprecated" .inputObject .misplaced]
+
+private def specifiedByOnSchemaRefused : Except String Unit :=
+  let schema := directiveCheckSchema (schemaDirectives := [application "specifiedBy"])
+  expectDirectiveErrors schema [.directiveApplication "specifiedBy" .schema .misplaced]
+
+private def declaredNarrowerLocationsGovern : Except String Unit :=
+  let schema : Schema :=
+    { queryRoot := some "Query"
+      types :=
+        [ .object
+            { name := "Query"
+              fields :=
+                [ { name := "current"
+                    typeRef := .named "String"
+                    directives := [application "deprecated"] }
+                , { name := "legacy"
+                    typeRef := .named "String"
+                    arguments :=
+                      [ { name := "old"
+                          typeRef := .named "String"
+                          directives := [application "deprecated"] } ] } ] } ]
+      directiveDefinitions :=
+        [{ name := "deprecated", locations := [.fieldDefinition] }] }
+  expectDirectiveErrors schema
+    [.directiveApplication "deprecated" .argumentDefinition .misplaced]
+
+private def declaredDirectiveWinsOverBuiltinTable : Except String Unit :=
+  let schema := directiveCheckSchema
+    [ .scalar { name := "DateTime", directives := [application "oneOf"] } ]
+    (directiveDefinitions :=
+      [{ name := "oneOf", locations := [.scalar] }])
+  expectDirectiveErrors schema []
+
+private def duplicateDeprecatedRefused : Except String Unit :=
+  let schema := directiveCheckSchema
+    [ .object
+        { name := "Holder"
+          fields :=
+            [{ name := "id"
+               typeRef := .named "String"
+               directives := [application "deprecated", application "deprecated"] }] } ]
+  expectDirectiveErrors schema
+    [.directiveApplication "deprecated" .fieldDefinition .repeated]
+
+private def duplicateSpecifiedByOnScalarRefused : Except String Unit :=
+  let schema := directiveCheckSchema
+    [ .scalar
+        { name := "DateTime"
+          directives := [application "specifiedBy", application "specifiedBy"] } ]
+  expectDirectiveErrors schema
+    [.directiveApplication "specifiedBy" .scalar .repeated]
+
+private def duplicateNonRepeatableDeclaredRefused : Except String Unit :=
+  let schema := directiveCheckSchema
+    [ .object
+        { name := "Holder"
+          directives := [application "mark", application "mark"] } ]
+    (directiveDefinitions :=
+      [{ name := "mark", locations := [.object] }])
+  expectDirectiveErrors schema
+    [.directiveApplication "mark" .object .repeated]
+
+private def repeatableDeclaredAccepted : Except String Unit :=
+  let schema := directiveCheckSchema
+    [ .object
+        { name := "Holder"
+          fields :=
+            [{ name := "id"
+               typeRef := .named "String"
+               directives := [application "tag", application "tag"] }] } ]
+    (directiveDefinitions :=
+      [{ name := "tag", repeatable := true, locations := [.fieldDefinition] }])
+  expectErrors schema []
+
+private def misplacedAndRepeatedOrder : Except String Unit :=
+  let schema := directiveCheckSchema
+    [ .object
+        { name := "Holder"
+          fields :=
+            [{ name := "id"
+               typeRef := .named "String"
+               directives := [application "skip", application "skip"] }] } ]
+  expectDirectiveErrors schema
+    [ .directiveApplication "skip" .fieldDefinition .misplaced
+    , .directiveApplication "skip" .fieldDefinition .misplaced
+    , .directiveApplication "skip" .fieldDefinition .repeated ]
+
+private def undeclaredDirectiveApplicationsAccepted : Except String Unit :=
+  let schema := directiveCheckSchema
+    [ .object
+        { name := "Holder"
+          directives := [application "cost"]
+          fields :=
+            [{ name := "id"
+               typeRef := .named "String"
+               directives := [application "cost", application "cost"] }] } ]
+  expectErrors schema []
+
+private def everyDirectiveSiteVisited : Except String Unit :=
+  let app := application "specifiedBy"
+  let schema : Schema :=
+    { queryRoot := some "Query"
+      directives := [app]
+      types :=
+        [ .scalar { name := "DateTime" }
+        , .object
+            { name := "Query"
+              directives := [app]
+              fields :=
+                [ { name := "f"
+                    typeRef := .named "String"
+                    directives := [app]
+                    arguments :=
+                      [{ name := "a", typeRef := .named "String", directives := [app] }] } ] }
+        , .interface
+            { name := "Node"
+              directives := [app]
+              fields :=
+                [ { name := "g"
+                    typeRef := .named "String"
+                    directives := [app]
+                    arguments :=
+                      [{ name := "b", typeRef := .named "String", directives := [app] }] } ] }
+        , .union { name := "Result", members := ["Query"], directives := [app] }
+        , .enum
+            { name := "Role"
+              directives := [app]
+              values := [{ name := "ADMIN", directives := [app] }] }
+        , .inputObject
+            { name := "Filter"
+              directives := [app]
+              inputFields :=
+                [{ name := "x", typeRef := .named "String", directives := [app] }] } ]
+      directiveDefinitions :=
+        [ { name := "mark"
+            arguments := [{ name := "y", typeRef := .named "String", directives := [app] }]
+            locations := [.fieldDefinition]
+            directives := [app] } ] }
+  expectDirectiveErrors schema
+    [ .directiveApplication "specifiedBy" .schema .misplaced
+    , .directiveApplication "specifiedBy" .object .misplaced
+    , .directiveApplication "specifiedBy" .fieldDefinition .misplaced
+    , .directiveApplication "specifiedBy" .argumentDefinition .misplaced
+    , .directiveApplication "specifiedBy" .interface .misplaced
+    , .directiveApplication "specifiedBy" .fieldDefinition .misplaced
+    , .directiveApplication "specifiedBy" .argumentDefinition .misplaced
+    , .directiveApplication "specifiedBy" .union .misplaced
+    , .directiveApplication "specifiedBy" .enum .misplaced
+    , .directiveApplication "specifiedBy" .enumValue .misplaced
+    , .directiveApplication "specifiedBy" .inputObject .misplaced
+    , .directiveApplication "specifiedBy" .inputFieldDefinition .misplaced
+    , .directiveApplication "specifiedBy" .directiveDefinition .misplaced
+    , .directiveApplication "specifiedBy" .argumentDefinition .misplaced ]
+
+private def directiveErrorsFollowDefaultsAndPrecedeCycles : Except String Unit :=
+  let schema : Schema :=
+    { queryRoot := some "Query"
+      types :=
+        [ .object
+            { name := "Query"
+              fields :=
+                [ { name := "lookup"
+                    typeRef := .named "String"
+                    arguments :=
+                      [{ name := "token"
+                         typeRef := .named "String"
+                         defaultValue := some (.variable "token") }]
+                    directives := [application "skip"] } ] }
+        , .inputObject
+            { name := "First"
+              inputFields := [{ name := "second", typeRef := .nonNull (.named "Second") }] }
+        , .inputObject
+            { name := "Second"
+              inputFields := [{ name := "first", typeRef := .nonNull (.named "First") }] } ] }
+  expectErrors schema
+    [ .nonConstantDefault "token"
+    , .directiveApplication "skip" .fieldDefinition .misplaced
+    , .requiredInputCycle ["First", "Second", "First"] ]
+
+private def checkDirectiveApplications : List (String × Except String Unit) :=
+  [ ("built-in applications are accepted at their specification locations",
+      specLocationApplicationsAccepted)
+  , ("a built-in application at a misplaced location is refused", specifiedByOnFieldRefused)
+  , ("`@oneOf` on a scalar is refused", oneOfOnScalarRefused)
+  , ("an executable directive on a field definition is refused", skipOnFieldRefused)
+  , ("`@deprecated` on an input object is refused", deprecatedOnInputObjectRefused)
+  , ("`@specifiedBy` on a schema definition is refused", specifiedByOnSchemaRefused)
+  , ("a declared directive's narrower locations govern", declaredNarrowerLocationsGovern)
+  , ("a declared directive's locations win over the built-in table entirely",
+      declaredDirectiveWinsOverBuiltinTable)
+  , ("a repeated non-repeatable built-in application is refused", duplicateDeprecatedRefused)
+  , ("a repeated built-in application on a scalar is refused",
+      duplicateSpecifiedByOnScalarRefused)
+  , ("a repeated non-repeatable declared application is refused",
+      duplicateNonRepeatableDeclaredRefused)
+  , ("a repeatable declared directive applied twice is accepted", repeatableDeclaredAccepted)
+  , ("the second of two misplaced applications is also reported as repeated",
+      misplacedAndRepeatedOrder)
+  , ("applications with no effective definition are not refused here",
+      undeclaredDirectiveApplicationsAccepted)
+  , ("every type-system site carrying directives is visited in declaration order",
+      everyDirectiveSiteVisited)
+  , ("directive errors follow default errors and precede the input cycle",
+      directiveErrorsFollowDefaultsAndPrecedeCycles)
+  ]
+
 def main : IO Unit := do
   let checks : List (String × List (String × Except String Unit)) :=
     [ ("A schema retrieves each declared type definition intact", checkLookup)
@@ -1944,6 +2257,7 @@ def main : IO Unit := do
     , ("Well-formedness refuses incompatible interface implementations",
         checkInterfaceCompatibility)
     , ("Well-formedness refuses only a required singular input-object cycle", checkInputCycles)
+    , ("Well-formedness checks type-system directive applications", checkDirectiveApplications)
     ]
   let mut failures := 0
   for (scenario, observations) in checks do

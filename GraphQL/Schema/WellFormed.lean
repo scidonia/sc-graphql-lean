@@ -1,4 +1,5 @@
 import GraphQL.Schema.Type
+import GraphQL.Schema.Builtins
 
 /-!
 # `GraphQL.Schema.WellFormed`
@@ -48,12 +49,22 @@ outer type is non-null such as `[T!]!`, and a non-null reference with a default 
 the cycle, because such a field can be omitted or given an empty list, so a finite value remains
 constructible.
 
+A directive application attached to a type-system site is checked against its effective
+directive definition: the schema's declared definition when it declares one under that name, and
+the specification's built-in directive definitions otherwise. A directive whose effective
+definition omits the site's location is refused, and a non-repeatable directive applied more than
+once at the same site is refused. An application whose name has neither a declared nor a built-in
+definition is not refused here. Every site that carries attached directives is checked: the schema
+definition, each type definition, field definition, argument definition, input-field definition,
+enum value, and directive definition. Arguments of a field or directive definition are checked at
+the argument-definition location, and an input object's fields at the input-field location.
+
 The checks are pure and total, and they depend only on the schema model.
 -/
 
 namespace GraphQL.Schema
 
-open GraphQL.Language (TypeRef Value)
+open GraphQL.Language (Directive TypeRef Value)
 
 /-- One of a schema's three operation roots. -/
 inductive RootOperation where
@@ -99,6 +110,14 @@ inductive InterfaceImplementationReason where
   | missingDeprecation (fieldName : String)
 deriving Repr, BEq
 
+/-- Why a type-system directive application is refused. -/
+inductive DirectiveApplicationReason where
+  /-- The directive's effective definition does not list the site's location. -/
+  | misplaced
+  /-- The directive is non-repeatable and is applied more than once at the same site. -/
+  | repeated
+deriving Repr, BEq
+
 /-- A reason a schema is not well formed. -/
 inductive SchemaError where
   /-- The schema supplies no query root operation type. -/
@@ -121,6 +140,11 @@ inductive SchemaError where
   /-- An input value's default references a variable, but a schema default must be
   constant. -/
   | nonConstantDefault (name : String)
+  /-- A directive application at a type-system site is refused: the directive's effective
+  definition omits the site's location, or the directive is non-repeatable and applied more than
+  once at the same site. -/
+  | directiveApplication (name : String) (location : DirectiveLocation)
+      (reason : DirectiveApplicationReason)
   /-- Input objects reference each other only through required singular fields, so no finite
   value can be provided for them. The names trace the cycle from its first object back to it. -/
   | requiredInputCycle (names : List String)
@@ -553,6 +577,96 @@ def Schema.defaultValueErrors (schema : Schema) : List SchemaError :=
 def Schema.defaultValuesWellFormed (schema : Schema) : Bool :=
   schema.defaultValueErrors.isEmpty
 
+/-- The directive-application errors at one site, in declared order: a resolved directive whose
+effective definition omits `location`, then a resolved non-repeatable directive whose name was
+already applied earlier at the same site. An application whose name has no effective definition
+contributes no error. -/
+private def directiveApplicationsAt
+    (schema : Schema) (location : DirectiveLocation) (directives : List Directive) :
+    List SchemaError :=
+  go [] directives
+where
+  /-- Walk the attached applications, reporting each resolved application's location and
+  repeat errors in declaration order. -/
+  go : List String → List Directive → List SchemaError
+    | _, [] => []
+    | seen, directive :: rest =>
+      let here :=
+        match effectiveDirectiveDefinition schema directive.name with
+        | none => []
+        | some definition =>
+          let locationErrors :=
+            if definition.locations.contains location then
+              []
+            else
+              [SchemaError.directiveApplication directive.name location .misplaced]
+          let repeatErrors :=
+            if !definition.repeatable && seen.contains directive.name then
+              [SchemaError.directiveApplication directive.name location .repeated]
+            else
+              []
+          locationErrors ++ repeatErrors
+      here ++ go (directive.name :: seen) rest
+
+/-- The directive-application errors attached to an input value definition at `location`: field
+and directive-definition arguments use the argument-definition location, and input-object fields
+use the input-field location. -/
+private def inputValueDirectiveErrors
+    (schema : Schema) (location : DirectiveLocation) (input : InputValueDefinition) :
+    List SchemaError :=
+  directiveApplicationsAt schema location input.directives
+
+/-- The directive-application errors of a field definition: the field's own applications at the
+field-definition location, then its arguments in declaration order at the argument-definition
+location. -/
+private def fieldDirectiveErrors
+    (schema : Schema) (field : FieldDefinition) : List SchemaError :=
+  directiveApplicationsAt schema .fieldDefinition field.directives ++
+    field.arguments.flatMap (inputValueDirectiveErrors schema .argumentDefinition)
+
+/-- The directive-application errors of one type definition, in declaration order: the
+definition's own applications at its kind's location, then its contained sites. -/
+private def typeDefinitionDirectiveErrors
+    (schema : Schema) : TypeDefinition → List SchemaError
+  | .scalar definition =>
+    directiveApplicationsAt schema .scalar definition.directives
+  | .object definition =>
+    directiveApplicationsAt schema .object definition.directives ++
+      definition.fields.flatMap (fieldDirectiveErrors schema)
+  | .interface definition =>
+    directiveApplicationsAt schema .interface definition.directives ++
+      definition.fields.flatMap (fieldDirectiveErrors schema)
+  | .union definition =>
+    directiveApplicationsAt schema .union definition.directives
+  | .enum definition =>
+    directiveApplicationsAt schema .enum definition.directives ++
+      definition.values.flatMap fun value =>
+        directiveApplicationsAt schema .enumValue value.directives
+  | .inputObject definition =>
+    directiveApplicationsAt schema .inputObject definition.directives ++
+      definition.inputFields.flatMap
+        (inputValueDirectiveErrors schema .inputFieldDefinition)
+
+/-- The directive-application errors of one directive definition: its own attached applications
+at the directive-definition location, then its arguments in declaration order at the
+argument-definition location. -/
+private def directiveDefinitionDirectiveErrors
+    (schema : Schema) (definition : DirectiveDefinition) : List SchemaError :=
+  directiveApplicationsAt schema .directiveDefinition definition.directives ++
+    definition.arguments.flatMap (inputValueDirectiveErrors schema .argumentDefinition)
+
+/-- The directive-application errors of a schema, in declaration order: the schema definition's
+own applications, then each type definition's sites, then each directive definition's sites. -/
+def Schema.directiveApplicationErrors (schema : Schema) : List SchemaError :=
+  directiveApplicationsAt schema .schema schema.directives ++
+    schema.types.flatMap (typeDefinitionDirectiveErrors schema) ++
+    schema.directiveDefinitions.flatMap (directiveDefinitionDirectiveErrors schema)
+
+/-- Whether every type-system directive application resolves to an effective definition that
+lists its site's location and, when non-repeatable, is applied at most once at that site. -/
+def Schema.directiveApplicationsWellFormed (schema : Schema) : Bool :=
+  schema.directiveApplicationErrors.isEmpty
+
 /-- Whether `name` is the declared name of an input-object type. -/
 private def namesInputObject (schema : Schema) (name : String) : Bool :=
   match schema.findType name with
@@ -634,13 +748,15 @@ def Schema.inputCyclesWellFormed (schema : Schema) : Bool :=
 
 /-- Every error of a schema, in a deterministic order: the operation-root errors, then the
 type-reference errors, then the interface-compatibility errors, then the duplicate-field errors,
-then the constant-default errors, then the input-cycle error. -/
+then the constant-default errors, then the directive-application errors, then the input-cycle
+error. -/
 def Schema.errors (schema : Schema) : List SchemaError :=
   schema.rootErrors ++ schema.typeReferenceErrors ++ schema.interfaceCompatibilityErrors ++
-    schema.duplicateFieldErrors ++ schema.defaultValueErrors ++ schema.inputCycleErrors
+    schema.duplicateFieldErrors ++ schema.defaultValueErrors ++
+    schema.directiveApplicationErrors ++ schema.inputCycleErrors
 
 /-- Whether the schema's operation roots, type references, interface implementations, duplicate
-field names, constant defaults, and input cycles are well formed. -/
+field names, constant defaults, directive applications, and input cycles are well formed. -/
 def Schema.wellFormed (schema : Schema) : Bool :=
   schema.errors.isEmpty
 
