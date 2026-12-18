@@ -19,9 +19,11 @@
   a transport.
 - A transport adapter or a code generator is its own package. The core does not depend on either.
 - The schema-module package (`meta/`, package `schema-module`) is its own package: the
-  validation-facts schema codec library (`SchemaModule.Facts`, with no Lean meta dependency) and
-  the `schema-module-gen` executable. Its generated fixture modules live under
-  `fixtures/schema-module/` and its check package is `tests/schema-module/`.
+  validation-facts schema codec library (`SchemaModule.Facts`, with no Lean meta dependency),
+  the `schema-module-gen` executable, and the `GqlMacro` library (the elaboration-time `gql%`
+  quotation macro and `gqlSchema` registration), which depends on the `codegen` package. Its
+  generated fixture modules live under `fixtures/schema-module/`, and its check packages are
+  `tests/schema-module/` and `tests/macro/`.
 - `ROADMAP.md` records the layer order and the work items.
 
 ## Checks
@@ -108,6 +110,14 @@
   `nix develop "path:$PWD" -c ./tests/schema-module/.lake/build/bin/schema-module-check` from the
   repository root; the check reads tracked fixtures by relative path, invokes
   `meta/.lake/build/bin/schema-module-gen` and `lean`, and bounds its spawned processes at 120 s.
+- The gql-macro check is an eleventh exception: `tests/macro` is its own Lake package whose
+  default target is the `macro-check` executable. Build the root library, `codegen`, and `meta`
+  first (`nix develop "path:$PWD" -c lake build`, `lake -d codegen build`, `lake -d meta build`),
+  build the check package with `nix develop "path:$PWD" -c lake -d tests/macro build`, then run
+  `nix develop "path:$PWD" -c ./tests/macro/.lake/build/bin/macro-check` from the repository
+  root; it compiles consumer and compile-failure probes with `LEAN_PATH` over the root,
+  `codegen`, `meta`, and `http` builds plus temp dirs, reads fixtures by relative path, and
+  bounds spawned processes at 120 s. `fixtures/macro/` holds no tracked files.
 - A check names the actor, the boundary, and the observable outcome. It exits nonzero on a
   mismatch and prints one result per case.
 - A public route is proved by an executed check over its public entry point. A build or a type

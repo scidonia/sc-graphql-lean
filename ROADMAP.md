@@ -228,9 +228,10 @@ network access and a schema change is a reviewable diff. That mirrors the way `s
 treats pinned fixtures.
 
 The generator itself can be a Lake executable that imports the library's own parser and
-validator. That dogfoods the core and avoids a second implementation in another language. A
-`graphql%` macro could come later if the two-step workflow is annoying; it would couple schema
-loading to elaboration and is not the right first move.
+validator. That dogfoods the core and avoids a second implementation in another language. An
+elaboration-time quotation macro arrived later as an additive front end (`gql%`, in `meta/`),
+reading the schema from a generated schema-fact module rather than parsing SDL at elaboration;
+the generator remains the executable that renders the checked-in declarations.
 
 ### 4.4 Protocol
 
@@ -640,9 +641,11 @@ flowchart LR
   G --> H["lake build"]
 ```
 
-Why an executable rather than a `graphql%` macro: the schema is a large external input, the
-output must be inspectable and diffable, and elaboration-time file reads make incremental builds
-and error reporting worse. A macro can later wrap the same generator logic.
+Why an executable rather than a `gql%` macro for generation: the schema is a large external
+input, the output must be inspectable and diffable, and elaboration-time file reads make
+incremental builds and error reporting worse. The `gql%` macro (M4, `meta/`) is additive: it
+parses and validates a raw-string document against a generated schema-fact module at elaboration
+and, in its command form, elaborates the same generator's declarations into the invoking context.
 
 Why not a type-level schema: a large service schema is cyclic; indexing selections by type-level
 names would make inference and compile times worse, and mutation inputs are deep. Generated
