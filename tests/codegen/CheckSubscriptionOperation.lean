@@ -335,7 +335,6 @@ private def checkSubscriptionRoundTrip : IO (Except String Unit) := do
       let wroteOutput ← output.pathExists
       if !wroteOutput then
         return .error s!"the CLI exited 0 but wrote no {output}"
-      let moduleText ← IO.FS.readFile output
       let vocabularyText ← IO.FS.readFile vocabularyOutput
       let live ← match enumConstructor vocabularyText "LIVE" with
         | .error message => return .error message

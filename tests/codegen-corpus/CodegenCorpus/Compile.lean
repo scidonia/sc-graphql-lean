@@ -15,8 +15,9 @@ sorted list and always includes the first and last successes.
 Each sampled case is written to its own subdirectory under the system temp directory: the
 shared vocabulary module as `GeneratedVocabulary.lean` and the operation module as
 `sample_<i>.lean`. The vocabulary module is compiled first with `LEAN_PATH` set to the built
-library directories of the root `graphql` package and the `codegen` package, then the operation
-module is compiled with the sample directory prepended to `LEAN_PATH`. Each compile is bounded
+library directories `.lake/build/lib/lean`, `.lake/packages/http/.lake/build/lib/lean`, and
+`codegen/.lake/build/lib/lean`, then the operation module is compiled with the sample directory
+prepended to that `LEAN_PATH`. Each compile is bounded
 at 120 seconds; a timeout, a spawn failure, or a nonzero compiler exit is reported as a compile
 failure rather than a crash. The temporary directory is removed after the stage on every failure
 path the check controls, and nothing is written into the repository.

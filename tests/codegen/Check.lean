@@ -625,7 +625,9 @@ private def checkAddEventGeneration : IO (Except String Unit) := do
 
 /-- Actor: a package consumer invoking the built executable.
 Boundary: the codegen CLI over a schema derived from the shared event schema by declaring a
-`Subscription` root, and an embedded subscription operation, invoked with the 4-argument form.
+`Subscription` root, and an embedded subscription operation, invoked as
+`codegen operation <schema.graphql> <operation.graphql> <operation-name> <output.lean>
+GeneratedSubscriptionSchema`.
 Outcome: the CLI exits 0, writes the output file, and the module's `gqlDocument` parses to
 exactly one operation definition named `some OnEventAdded` whose operation type is
 `subscription`. -/
