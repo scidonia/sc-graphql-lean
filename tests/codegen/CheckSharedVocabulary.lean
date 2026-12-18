@@ -1902,17 +1902,22 @@ private def checkDocumentedCliRefusals : IO (Except String Unit) := do
     let simpleSchema := directory / "simple_schema.graphql"
     let simpleOperation := directory / "simple_operation.graphql"
     let multiOperation := directory / "multi_operation.graphql"
+    let anonymousOperation := directory / "anonymous_operation.graphql"
+    let twoAnonymousOperation := directory / "two_anonymous_operation.graphql"
+    let mixedAnonymousOperation := directory / "mixed_anonymous_operation.graphql"
     let badFieldOperation := directory / "bad_field_operation.graphql"
     let badSchema := directory / "bad_schema.graphql"
     let badOperation := directory / "bad_operation.graphql"
     let mappingBadJson := directory / "mapping_bad_json.json"
     let mappingNonArray := directory / "mapping_non_array.json"
+    let mappingNonObjectEntry := directory / "mapping_non_object_entry.json"
     let mappingMissingEncoder := directory / "mapping_missing_encoder.json"
     let mappingNonStringName := directory / "mapping_non_string_name.json"
     let mappingUnknownMember := directory / "mapping_unknown_member.json"
     let mappingBadImport := directory / "mapping_bad_import.json"
     let mappingNonStringImport := directory / "mapping_non_string_import.json"
     let missingSchema := directory / "missing_schema.graphql"
+    let missingOperation := directory / "missing_operation.graphql"
     IO.FS.writeFile recursiveSchema (String.intercalate "\n" [
       "input A {",
       "  b: B",
@@ -1969,6 +1974,15 @@ private def checkDocumentedCliRefusals : IO (Except String Unit) := do
       "  probe",
       "}"
     ])
+    IO.FS.writeFile anonymousOperation "query { probe }"
+    IO.FS.writeFile twoAnonymousOperation (String.intercalate "\n" [
+      "query { probe }",
+      "query { probe }"
+    ])
+    IO.FS.writeFile mixedAnonymousOperation (String.intercalate "\n" [
+      "query { probe }",
+      "query NamedProbe { probe }"
+    ])
     IO.FS.writeFile badFieldOperation (String.intercalate "\n" [
       "query Probe {",
       "  bogusField",
@@ -1978,6 +1992,7 @@ private def checkDocumentedCliRefusals : IO (Except String Unit) := do
     IO.FS.writeFile badOperation "query Broken {"
     IO.FS.writeFile mappingBadJson "["
     IO.FS.writeFile mappingNonArray "{}"
+    IO.FS.writeFile mappingNonObjectEntry "[1]"
     IO.FS.writeFile mappingMissingEncoder
       "[{\"name\":\"CustomScalar\",\"leanType\":\"String\",\"decoder\":\"asString\"}]"
     IO.FS.writeFile mappingNonStringName
@@ -2032,6 +2047,18 @@ private def checkDocumentedCliRefusals : IO (Except String Unit) := do
         sv8ExpectErrorRefusal "missing schema file"
           #["vocabulary", missingSchema.toString, out.toString, "ProbeVocab"] out
           ["cannot read", missingSchema.toString]),
+      ("SV8 missing operation file", do
+        let out := directory / "refusal_missing_operation.lean"
+        sv8ExpectErrorRefusal "missing operation file"
+          #["operation", simpleSchema.toString, missingOperation.toString, "Probe",
+            out.toString, "ProbeVocab"] out
+          ["cannot read", missingOperation.toString]),
+      ("SV8 vocabulary --operation missing operation file", do
+        let out := directory / "refusal_vocabulary_operation_missing.lean"
+        sv8ExpectErrorRefusal "missing operation file via vocabulary --operation"
+          #["vocabulary", simpleSchema.toString, out.toString, "ProbeVocab",
+            "--operation", missingOperation.toString ++ ":Probe"] out
+          ["cannot read", missingOperation.toString]),
       ("SV8 schema parse error", do
         let out := directory / "refusal_schema_parse.lean"
         sv8ExpectErrorRefusal "schema parse error"
@@ -2049,6 +2076,24 @@ private def checkDocumentedCliRefusals : IO (Except String Unit) := do
           #["operation", simpleSchema.toString, multiOperation.toString, "MissingProbe",
             out.toString, "ProbeVocab"] out
           ["declares no operation named", "MissingProbe"]),
+      ("SV8 ambiguous operation two anonymous operations", do
+        let out := directory / "refusal_two_anonymous_operations.lean"
+        sv8ExpectErrorRefusal "two anonymous operations"
+          #["operation", simpleSchema.toString, twoAnonymousOperation.toString, "Probe",
+            out.toString, "ProbeVocab"] out
+          ["more than one anonymous operation", "anonymous"]),
+      ("SV8 ambiguous operation anonymous alongside named", do
+        let out := directory / "refusal_anonymous_alongside_named.lean"
+        sv8ExpectErrorRefusal "anonymous operation alongside named operations"
+          #["operation", simpleSchema.toString, mixedAnonymousOperation.toString, "NamedProbe",
+            out.toString, "ProbeVocab"] out
+          ["anonymous operation alongside named operations", "anonymous"]),
+      ("SV8 anonymous operation invalid requested name", do
+        let out := directory / "refusal_anonymous_bad_name.lean"
+        sv8ExpectErrorRefusal "invalid requested operation name for a sole anonymous operation"
+          #["operation", simpleSchema.toString, anonymousOperation.toString, "bad-name",
+            out.toString, "ProbeVocab"] out
+          ["anonymous", "bad-name", "not a GraphQL name"]),
       ("SV8 validation unknown field", do
         let out := directory / "refusal_validation_field.lean"
         sv8ExpectErrorRefusal "validation failure for an unknown field"
@@ -2094,6 +2139,12 @@ private def checkDocumentedCliRefusals : IO (Except String Unit) := do
           #["vocabulary", schemaFixture, out.toString, "ProbeVocab",
             "--mapping", mappingNonArray.toString] out
           ["scalar mapping spec", "JSON array"]),
+      ("SV8 non-object mapping entry", do
+        let out := directory / "refusal_mapping_non_object_entry.lean"
+        sv8ExpectErrorRefusal "non-object mapping entry"
+          #["vocabulary", schemaFixture, out.toString, "ProbeVocab",
+            "--mapping", mappingNonObjectEntry.toString] out
+          ["scalar mapping entry 0", "must be a JSON object"]),
       ("SV8 mapping missing required member", do
         let out := directory / "refusal_mapping_missing_encoder.lean"
         sv8ExpectErrorRefusal "mapping missing required member encoder"

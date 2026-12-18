@@ -313,19 +313,24 @@ green on the final bytes.
 Boundary action: the built `codegen` CLI (`./codegen/.lake/build/bin/codegen`) invoked from the
 repository root with its `vocabulary` and `operation` subcommands over the tracked schema and
 fixture paths and scratch schema, operation, and mapping files written into a temporary
-directory. Each case runs through a bounded process invocation with its own fresh temporary
-output path and observes the exit code, stdout, stderr, and whether that path exists. Usage
-cases run: unknown subcommand `unknown`; `vocabulary` with too few positional arguments;
-`operation` with too few arguments; `vocabulary` with unknown flag `--bogus`; `vocabulary` with
-repeated `--mapping`; and `vocabulary` with malformed `--operation` values lacking a colon or
-carrying an empty path or empty operation name. Semantic refusal cases run: a missing schema
-file; malformed schema `type Query {`; malformed operation `query Broken {`; a two-named-operation
-document requested as `MissingProbe`; an undeclared selected field `bogusField`; invalid
-vocabulary module names `9Bad`, `def`, and `Bad..Name` on `vocabulary` and `9Bad` and `Bad..Name`
-on `operation`; malformed mapping JSON `[`; non-array mapping spec `{}`; a mapping entry omitting
-`encoder`; a mapping entry with `"name": 7`; a mapping entry with unknown member `bogus`; a
-mapping entry with `"import": "9Bad.Module"`; a mapping entry with `"import": 7`; recursive
-input objects `input A { b: B } input B { a: A }` through schema-wide `vocabulary`,
+directory. The scenario runs 36 cases: 8 usage cases and 28 semantic refusal cases. Each case
+runs through a bounded process invocation with its own fresh temporary output path and observes
+the exit code, stdout, stderr, and whether that path exists. Usage cases run: unknown subcommand
+`unknown`; `vocabulary` with too few positional arguments; `operation` with too few arguments;
+`vocabulary` with unknown flag `--bogus`; `vocabulary` with repeated `--mapping`; and `vocabulary`
+with malformed `--operation` values lacking a colon or carrying an empty path or empty operation
+name. Semantic refusal cases run: a missing schema file; a missing operation file through
+`operation` and through `vocabulary --operation`; malformed schema `type Query {`; malformed
+operation `query Broken {`; a two-named-operation document requested as `MissingProbe`; a sole
+anonymous operation `query { probe }` requested as `bad-name`; a two-anonymous-operation document
+`query { probe } query { probe }` and a mixed anonymous-plus-named document
+`query { probe } query NamedProbe { probe }` through `operation`; an undeclared selected field
+`bogusField`; invalid vocabulary module names `9Bad`, `def`, and `Bad..Name` on `vocabulary` and
+`9Bad` and `Bad..Name` on `operation`; malformed mapping JSON `[`; non-array mapping spec `{}`;
+non-object mapping entry `[1]`; a mapping entry omitting `encoder`; a mapping entry with
+`"name": 7`; a mapping entry with unknown member `bogus`; a mapping entry with
+`"import": "9Bad.Module"`; a mapping entry with `"import": 7`; recursive input objects
+`input A { b: B } input B { a: A }` through schema-wide `vocabulary`,
 `vocabulary --operation ...:Probe`, and `operation`; and an unmapped `CustomScalar` in an
 operation output field and in an operation variable.
 
@@ -336,12 +341,15 @@ and
 subcommand lines, and leaves its fresh output path absent. Every semantic refusal exits nonzero,
 prints exactly one nonempty stderr line beginning `error:`, and leaves its fresh output path
 absent; the line carries the branch's tokens: `cannot read` and the missing path; `schema parse
-error`; `operation parse error`; `declares no operation named` and `MissingProbe`; `operation
-validation failed`, `fieldExists`, and `bogusField`; `invalid vocabulary module name`, the
-offending module name, and `dotted Lean module name`; `scalar mapping spec parse error`; `scalar
-mapping spec` and `JSON array`; `missing the member` and `encoder`; `must be a string` and
-`name`; `unknown member` and `bogus`; `9Bad.Module` and `dotted Lean module name`; `must be a
-string` and `import`; `recursive` and `not supported`; and `CustomScalar` and `not mapped`.
+error`; `operation parse error`; `declares no operation named` and `MissingProbe`; `more than one
+anonymous operation` and `anonymous`; `anonymous operation alongside named operations` and
+`anonymous`; `anonymous`, `bad-name`, and `not a GraphQL name`; `operation validation failed`,
+`fieldExists`, and `bogusField`; `invalid vocabulary module name`, the offending module name,
+and `dotted Lean module name`; `scalar mapping spec parse error`; `scalar mapping spec` and
+`JSON array`; `scalar mapping entry 0` and `must be a JSON object`; `missing the member` and
+`encoder`; `must be a string` and `name`; `unknown member` and `bogus`; `9Bad.Module` and
+`dotted Lean module name`; `must be a string` and `import`; `recursive` and `not supported`; and
+`CustomScalar` and `not mapped`.
 
 Classification: `new surface`. Base observation at
 `3337a828d45904dac0425d131cb04ce8d614233c` confirmed in an isolated
