@@ -307,3 +307,62 @@ contain 14 `def GqlEncodeVariables_` declarations (from `fixtures/codegen/Genera
 `Generated.lean:116` and `GeneratedUserCard.lean:107`), found by the same grep detector. No
 pre-fix red is reconstructed and no cut is staged; the generated modules and consumer are pinned
 green on the final bytes.
+
+### SV8 — Documented CLI refusal and validation branches
+
+Boundary action: the built `codegen` CLI (`./codegen/.lake/build/bin/codegen`) invoked from the
+repository root with its `vocabulary` and `operation` subcommands over the tracked schema and
+fixture paths and scratch schema, operation, and mapping files written into a temporary
+directory. Each case runs through a bounded process invocation with its own fresh temporary
+output path and observes the exit code, stdout, stderr, and whether that path exists. Usage
+cases run: unknown subcommand `unknown`; `vocabulary` with too few positional arguments;
+`operation` with too few arguments; `vocabulary` with unknown flag `--bogus`; `vocabulary` with
+repeated `--mapping`; and `vocabulary` with malformed `--operation` values lacking a colon or
+carrying an empty path or empty operation name. Semantic refusal cases run: a missing schema
+file; malformed schema `type Query {`; malformed operation `query Broken {`; a two-named-operation
+document requested as `MissingProbe`; an undeclared selected field `bogusField`; invalid
+vocabulary module names `9Bad`, `def`, and `Bad..Name` on `vocabulary` and `9Bad` and `Bad..Name`
+on `operation`; malformed mapping JSON `[`; non-array mapping spec `{}`; a mapping entry omitting
+`encoder`; a mapping entry with `"name": 7`; a mapping entry with unknown member `bogus`; a
+mapping entry with `"import": "9Bad.Module"`; a mapping entry with `"import": 7`; recursive
+input objects `input A { b: B } input B { a: A }` through schema-wide `vocabulary`,
+`vocabulary --operation ...:Probe`, and `operation`; and an unmapped `CustomScalar` in an
+operation output field and in an operation variable.
+
+Then: every usage case exits nonzero, prints the usage text on stderr containing `usage:`, the
+exact `  codegen vocabulary <schema.graphql> <output.lean> <vocabulary-module> [--mapping <scalar-mapping.json>] [--operation <operation.graphql>:<operation-name>]...`
+and
+`  codegen operation <schema.graphql> <operation.graphql> <operation-name> <output.lean> <vocabulary-module> [scalar-mapping.json]`
+subcommand lines, and leaves its fresh output path absent. Every semantic refusal exits nonzero,
+prints exactly one nonempty stderr line beginning `error:`, and leaves its fresh output path
+absent; the line carries the branch's tokens: `cannot read` and the missing path; `schema parse
+error`; `operation parse error`; `declares no operation named` and `MissingProbe`; `operation
+validation failed`, `fieldExists`, and `bogusField`; `invalid vocabulary module name`, the
+offending module name, and `dotted Lean module name`; `scalar mapping spec parse error`; `scalar
+mapping spec` and `JSON array`; `missing the member` and `encoder`; `must be a string` and
+`name`; `unknown member` and `bogus`; `9Bad.Module` and `dotted Lean module name`; `must be a
+string` and `import`; `recursive` and `not supported`; and `CustomScalar` and `not mapped`.
+
+Classification: `new surface`. Base observation at
+`3337a828d45904dac0425d131cb04ce8d614233c` confirmed in an isolated
+`git archive 3337a828d45904dac0425d131cb04ce8d614233c | tar -x` copy outside the repository:
+`find codegen -type f` lists only `codegen/Codegen.lean`, `codegen/Codegen/Model.lean`,
+`codegen/Codegen/Render.lean`, `codegen/Main.lean`, and package files; `codegen/Main.lean:30`
+carries the single old usage line
+`usage: codegen <schema.graphql> <operation.graphql> <operation-name> <output.lean> [scalar-mapping.json]`;
+`codegen/Main.lean:129-140` accepts only the old four- or five-argument positional forms;
+searches over `codegen/`, `fixtures/codegen/`, `tests/codegen/`, `README.md`, and `AGENTS.md`
+for `validateModuleName|validateVocabularyModule|renderVocabulary` and for
+`codegen vocabulary|codegen operation` exit 1 with no matches; and the equivalent-exposure
+search
+`grep -rnEi 'subcommand|--mapping|--operation|vocabulary-module|validateVocabularyModule|invalid vocabulary module name|codegen vocabulary' codegen fixtures/codegen tests/codegen README.md AGENTS.md`
+exits 1 with no matches. Same-detector control: the base CLI rejects an unknown first argument
+and `vocabulary` as first argument with exit 1, no output, and the old usage line; refuses a
+malformed operation and an unmapped custom scalar with exit 1, no output, and the single
+`error:` stderr lines
+`error: operation parse error at 1:15: expected a field name or alias, found the end of the document`
+and
+`error: custom scalar type CustomScalar is not mapped; supply a mapping for it`;
+and accepts the old positional `GetEvent` invocation with exit 0, writing its output module
+starting with `import GraphQL.Response`. No pre-fix red is reconstructed and no cut is staged;
+the SV8 refusal cases and SV1–SV7 are pinned green on the final bytes.

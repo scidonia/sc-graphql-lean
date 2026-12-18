@@ -228,14 +228,14 @@ private def runVocabulary (args : List String) : IO UInt32 := do
   | .ok options =>
     match validateVocabularyModule options.vocabularyModule with
     | .error message =>
-      IO.eprintln s!"error: {message}"
+      IO.eprintln s!"error: {oneLine message}"
       return 1
     | .ok () =>
       let schemaSource ← readSource options.schemaPath
       let mappingResult ← readScalarMappings options.mappingPath
       match mappingResult with
       | .error message =>
-        IO.eprintln s!"error: {message}"
+        IO.eprintln s!"error: {oneLine message}"
         return 1
       | .ok scalarMappings =>
         let mut operationSources : List OperationSource := []
@@ -246,7 +246,7 @@ private def runVocabulary (args : List String) : IO UInt32 := do
         match generateVocabulary schemaSource operationSources options.vocabularyModule
             scalarMappings with
         | .error message =>
-          IO.eprintln s!"error: {message}"
+          IO.eprintln s!"error: {oneLine message}"
           return 1
         | .ok source =>
           IO.FS.writeFile options.outputPath source
@@ -261,7 +261,7 @@ private def runOperation (args : List String) : IO UInt32 := do
   | .ok options =>
     match validateVocabularyModule options.vocabularyModule with
     | .error message =>
-      IO.eprintln s!"error: {message}"
+      IO.eprintln s!"error: {oneLine message}"
       return 1
     | .ok () =>
       let schemaSource ← readSource options.schemaPath
@@ -269,13 +269,13 @@ private def runOperation (args : List String) : IO UInt32 := do
       let mappingResult ← readScalarMappings options.mappingPath
       match mappingResult with
       | .error message =>
-        IO.eprintln s!"error: {message}"
+        IO.eprintln s!"error: {oneLine message}"
         return 1
       | .ok scalarMappings =>
         match generateOperation schemaSource operationSource options.operationName
             options.vocabularyModule scalarMappings with
         | .error message =>
-          IO.eprintln s!"error: {message}"
+          IO.eprintln s!"error: {oneLine message}"
           return 1
         | .ok source =>
           IO.FS.writeFile options.outputPath source

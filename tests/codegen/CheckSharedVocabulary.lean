@@ -1836,6 +1836,333 @@ private def checkBuilderProbeRequests : IO (Except String Unit) := do
       | .error message => return .error message
       | .ok () => pure (.ok ())
 
+/-! ## SV8: documented CLI refusal and validation branches -/
+
+private def sv8UsageVocabularyLine : String :=
+  "  codegen vocabulary <schema.graphql> <output.lean> <vocabulary-module> [--mapping <scalar-mapping.json>] [--operation <operation.graphql>:<operation-name>]..."
+
+private def sv8UsageOperationLine : String :=
+  "  codegen operation <schema.graphql> <operation.graphql> <operation-name> <output.lean> <vocabulary-module> [scalar-mapping.json]"
+
+private def sv8NonemptyLines (text : String) : List String :=
+  (text.splitOn "\n").filter fun line => !line.trimAscii.toString.isEmpty
+
+/-- Run one usage-refusal case: nonzero exit, the usage text with both subcommand forms on
+stderr, and no fresh output created. -/
+private def sv8ExpectUsageRefusal (label : String) (args : Array String)
+    (outputPath : System.FilePath) : IO (Except String Unit) := do
+  let wroteBefore ← outputPath.pathExists
+  match ← runCli args with
+  | .error message => pure (.error s!"{label}: {message}")
+  | .ok (code, out, err) =>
+    let wroteAfter ← outputPath.pathExists
+    pure do
+      let _ ← expect (code != 0) s!"{label} exited 0, expected nonzero"
+      let _ ← expect (hasLine err "usage:")
+        s!"{label} did not print the usage line: out={out} err={err}"
+      let _ ← expect (hasLine err sv8UsageVocabularyLine)
+        s!"{label} did not print the vocabulary usage form: err={err}"
+      let _ ← expect (hasLine err sv8UsageOperationLine)
+        s!"{label} did not print the operation usage form: err={err}"
+      expect (!wroteBefore && !wroteAfter)
+        s!"{label} created {outputPath} on a usage refusal"
+
+/-- Run one semantic-refusal case: nonzero exit, exactly one nonempty stderr line beginning
+`error:` that carries every required diagnostic token, and no fresh output created. -/
+private def sv8ExpectErrorRefusal (label : String) (args : Array String)
+    (outputPath : System.FilePath) (tokens : List String) : IO (Except String Unit) := do
+  let wroteBefore ← outputPath.pathExists
+  match ← runCli args with
+  | .error message => pure (.error s!"{label}: {message}")
+  | .ok (code, out, err) =>
+    let wroteAfter ← outputPath.pathExists
+    let lines := sv8NonemptyLines err
+    pure do
+      let _ ← expect (code != 0) s!"{label} exited 0, expected nonzero"
+      let _ ← expect (!wroteBefore && !wroteAfter)
+        s!"{label} created {outputPath} on a refusal"
+      let _ ← expect (lines.length == 1)
+        s!"{label} printed {lines.length} nonempty stderr lines, expected exactly one: out={out} err={err}"
+      let diagnostic := (lines[0]?).getD ""
+      let _ ← expect (diagnostic.startsWith "error:")
+        s!"{label} diagnostic did not start with error:: {diagnostic}"
+      for token in tokens do
+        let _ ← expect (diagnostic.contains token)
+          s!"{label} diagnostic did not contain {token}: {diagnostic}"
+      pure ()
+
+private def checkDocumentedCliRefusals : IO (Except String Unit) := do
+  IO.FS.withTempDir fun directory => do
+    let recursiveSchema := directory / "recursive_schema.graphql"
+    let recursiveOperation := directory / "recursive_operation.graphql"
+    let unmappedOutputSchema := directory / "unmapped_output_schema.graphql"
+    let unmappedOutputOperation := directory / "unmapped_output_operation.graphql"
+    let unmappedVariableSchema := directory / "unmapped_variable_schema.graphql"
+    let unmappedVariableOperation := directory / "unmapped_variable_operation.graphql"
+    let simpleSchema := directory / "simple_schema.graphql"
+    let simpleOperation := directory / "simple_operation.graphql"
+    let multiOperation := directory / "multi_operation.graphql"
+    let badFieldOperation := directory / "bad_field_operation.graphql"
+    let badSchema := directory / "bad_schema.graphql"
+    let badOperation := directory / "bad_operation.graphql"
+    let mappingBadJson := directory / "mapping_bad_json.json"
+    let mappingNonArray := directory / "mapping_non_array.json"
+    let mappingMissingEncoder := directory / "mapping_missing_encoder.json"
+    let mappingNonStringName := directory / "mapping_non_string_name.json"
+    let mappingUnknownMember := directory / "mapping_unknown_member.json"
+    let mappingBadImport := directory / "mapping_bad_import.json"
+    let mappingNonStringImport := directory / "mapping_non_string_import.json"
+    let missingSchema := directory / "missing_schema.graphql"
+    IO.FS.writeFile recursiveSchema (String.intercalate "\n" [
+      "input A {",
+      "  b: B",
+      "}",
+      "input B {",
+      "  a: A",
+      "}",
+      "type Query {",
+      "  probe(a: A): String",
+      "}"
+    ])
+    IO.FS.writeFile recursiveOperation (String.intercalate "\n" [
+      "query Probe($a: A) {",
+      "  probe(a: $a)",
+      "}"
+    ])
+    IO.FS.writeFile unmappedOutputSchema (String.intercalate "\n" [
+      "scalar CustomScalar",
+      "type Query {",
+      "  probe: CustomScalar",
+      "}"
+    ])
+    IO.FS.writeFile unmappedOutputOperation (String.intercalate "\n" [
+      "query Probe {",
+      "  probe",
+      "}"
+    ])
+    IO.FS.writeFile unmappedVariableSchema (String.intercalate "\n" [
+      "scalar CustomScalar",
+      "type Query {",
+      "  probe(value: CustomScalar): String",
+      "}"
+    ])
+    IO.FS.writeFile unmappedVariableOperation (String.intercalate "\n" [
+      "query Probe($value: CustomScalar) {",
+      "  probe(value: $value)",
+      "}"
+    ])
+    IO.FS.writeFile simpleSchema (String.intercalate "\n" [
+      "type Query {",
+      "  probe: String",
+      "}"
+    ])
+    IO.FS.writeFile simpleOperation (String.intercalate "\n" [
+      "query Probe {",
+      "  probe",
+      "}"
+    ])
+    IO.FS.writeFile multiOperation (String.intercalate "\n" [
+      "query FirstProbe {",
+      "  probe",
+      "}",
+      "query SecondProbe {",
+      "  probe",
+      "}"
+    ])
+    IO.FS.writeFile badFieldOperation (String.intercalate "\n" [
+      "query Probe {",
+      "  bogusField",
+      "}"
+    ])
+    IO.FS.writeFile badSchema "type Query {"
+    IO.FS.writeFile badOperation "query Broken {"
+    IO.FS.writeFile mappingBadJson "["
+    IO.FS.writeFile mappingNonArray "{}"
+    IO.FS.writeFile mappingMissingEncoder
+      "[{\"name\":\"CustomScalar\",\"leanType\":\"String\",\"decoder\":\"asString\"}]"
+    IO.FS.writeFile mappingNonStringName
+      "[{\"name\":7,\"leanType\":\"String\",\"decoder\":\"asString\",\"encoder\":\"e\"}]"
+    IO.FS.writeFile mappingUnknownMember
+      "[{\"name\":\"CustomScalar\",\"leanType\":\"String\",\"decoder\":\"asString\",\"encoder\":\"e\",\"bogus\":\"x\"}]"
+    IO.FS.writeFile mappingBadImport
+      "[{\"name\":\"CustomScalar\",\"leanType\":\"String\",\"decoder\":\"asString\",\"encoder\":\"e\",\"import\":\"9Bad.Module\"}]"
+    IO.FS.writeFile mappingNonStringImport
+      "[{\"name\":\"CustomScalar\",\"leanType\":\"String\",\"decoder\":\"asString\",\"encoder\":\"e\",\"import\":7}]"
+    let usageCases : List (String × IO (Except String Unit)) := [
+      ("SV8 usage unknown subcommand", do
+        let out := directory / "usage_unknown_subcommand.lean"
+        sv8ExpectUsageRefusal "unknown subcommand"
+          #["unknown", out.toString] out),
+      ("SV8 usage vocabulary too few positional arguments", do
+        let out := directory / "usage_vocabulary_too_few.lean"
+        sv8ExpectUsageRefusal "vocabulary with too few positional arguments"
+          #["vocabulary", schemaFixture, out.toString] out),
+      ("SV8 usage operation too few arguments", do
+        let out := directory / "usage_operation_too_few.lean"
+        sv8ExpectUsageRefusal "operation with too few arguments"
+          #["operation", schemaFixture, simpleOperation.toString, "Probe", out.toString] out),
+      ("SV8 usage vocabulary unknown flag", do
+        let out := directory / "usage_vocabulary_unknown_flag.lean"
+        sv8ExpectUsageRefusal "vocabulary with unknown flag --bogus"
+          #["vocabulary", schemaFixture, out.toString, "ProbeVocab", "--bogus"] out),
+      ("SV8 usage vocabulary repeated --mapping", do
+        let out := directory / "usage_vocabulary_repeated_mapping.lean"
+        sv8ExpectUsageRefusal "vocabulary with repeated --mapping"
+          #["vocabulary", schemaFixture, out.toString, "ProbeVocab",
+            "--mapping", scalarMappingFixture, "--mapping", scalarMappingFixture] out),
+      ("SV8 usage malformed --operation without colon", do
+        let out := directory / "usage_operation_spec_no_colon.lean"
+        sv8ExpectUsageRefusal "--operation value without a colon"
+          #["vocabulary", schemaFixture, out.toString, "ProbeVocab",
+            "--operation", "fixtures/codegen/get_event.graphql"] out),
+      ("SV8 usage malformed --operation with empty path", do
+        let out := directory / "usage_operation_spec_empty_path.lean"
+        sv8ExpectUsageRefusal "--operation value with an empty path"
+          #["vocabulary", schemaFixture, out.toString, "ProbeVocab",
+            "--operation", ":GetEvent"] out),
+      ("SV8 usage malformed --operation with empty name", do
+        let out := directory / "usage_operation_spec_empty_name.lean"
+        sv8ExpectUsageRefusal "--operation value with an empty operation name"
+          #["vocabulary", schemaFixture, out.toString, "ProbeVocab",
+            "--operation", "fixtures/codegen/get_event.graphql:"] out)
+    ]
+    let refusalCases : List (String × IO (Except String Unit)) := [
+      ("SV8 missing schema file", do
+        let out := directory / "refusal_missing_schema.lean"
+        sv8ExpectErrorRefusal "missing schema file"
+          #["vocabulary", missingSchema.toString, out.toString, "ProbeVocab"] out
+          ["cannot read", missingSchema.toString]),
+      ("SV8 schema parse error", do
+        let out := directory / "refusal_schema_parse.lean"
+        sv8ExpectErrorRefusal "schema parse error"
+          #["vocabulary", badSchema.toString, out.toString, "ProbeVocab"] out
+          ["schema parse error"]),
+      ("SV8 operation parse error", do
+        let out := directory / "refusal_operation_parse.lean"
+        sv8ExpectErrorRefusal "operation parse error"
+          #["operation", schemaFixture, badOperation.toString, "Probe",
+            out.toString, "ProbeVocab"] out
+          ["operation parse error"]),
+      ("SV8 unknown operation name", do
+        let out := directory / "refusal_unknown_operation.lean"
+        sv8ExpectErrorRefusal "unknown operation name"
+          #["operation", simpleSchema.toString, multiOperation.toString, "MissingProbe",
+            out.toString, "ProbeVocab"] out
+          ["declares no operation named", "MissingProbe"]),
+      ("SV8 validation unknown field", do
+        let out := directory / "refusal_validation_field.lean"
+        sv8ExpectErrorRefusal "validation failure for an unknown field"
+          #["operation", schemaFixture, badFieldOperation.toString, "Probe",
+            out.toString, "ProbeVocab"] out
+          ["operation validation failed", "fieldExists", "bogusField"]),
+      ("SV8 invalid vocabulary module 9Bad on vocabulary", do
+        let out := directory / "refusal_vocab_module_9Bad.lean"
+        sv8ExpectErrorRefusal "invalid vocabulary module name 9Bad on vocabulary"
+          #["vocabulary", schemaFixture, out.toString, "9Bad"] out
+          ["invalid vocabulary module name", "9Bad", "dotted Lean module name"]),
+      ("SV8 invalid vocabulary module def on vocabulary", do
+        let out := directory / "refusal_vocab_module_def.lean"
+        sv8ExpectErrorRefusal "invalid vocabulary module name def on vocabulary"
+          #["vocabulary", schemaFixture, out.toString, "def"] out
+          ["invalid vocabulary module name", "def", "dotted Lean module name"]),
+      ("SV8 invalid vocabulary module Bad..Name on vocabulary", do
+        let out := directory / "refusal_vocab_module_double_dot.lean"
+        sv8ExpectErrorRefusal "invalid vocabulary module name Bad..Name on vocabulary"
+          #["vocabulary", schemaFixture, out.toString, "Bad..Name"] out
+          ["invalid vocabulary module name", "Bad..Name", "dotted Lean module name"]),
+      ("SV8 invalid vocabulary module 9Bad on operation", do
+        let out := directory / "refusal_op_module_9Bad.lean"
+        sv8ExpectErrorRefusal "invalid vocabulary module name 9Bad on operation"
+          #["operation", schemaFixture, "fixtures/codegen/get_event.graphql", "GetEvent",
+            out.toString, "9Bad"] out
+          ["invalid vocabulary module name", "9Bad", "dotted Lean module name"]),
+      ("SV8 invalid vocabulary module Bad..Name on operation", do
+        let out := directory / "refusal_op_module_double_dot.lean"
+        sv8ExpectErrorRefusal "invalid vocabulary module name Bad..Name on operation"
+          #["operation", schemaFixture, "fixtures/codegen/get_event.graphql", "GetEvent",
+            out.toString, "Bad..Name"] out
+          ["invalid vocabulary module name", "Bad..Name", "dotted Lean module name"]),
+      ("SV8 malformed mapping JSON", do
+        let out := directory / "refusal_mapping_bad_json.lean"
+        sv8ExpectErrorRefusal "malformed mapping JSON"
+          #["vocabulary", schemaFixture, out.toString, "ProbeVocab",
+            "--mapping", mappingBadJson.toString] out
+          ["scalar mapping spec parse error"]),
+      ("SV8 non-array mapping spec", do
+        let out := directory / "refusal_mapping_non_array.lean"
+        sv8ExpectErrorRefusal "non-array mapping spec"
+          #["vocabulary", schemaFixture, out.toString, "ProbeVocab",
+            "--mapping", mappingNonArray.toString] out
+          ["scalar mapping spec", "JSON array"]),
+      ("SV8 mapping missing required member", do
+        let out := directory / "refusal_mapping_missing_encoder.lean"
+        sv8ExpectErrorRefusal "mapping missing required member encoder"
+          #["vocabulary", schemaFixture, out.toString, "ProbeVocab",
+            "--mapping", mappingMissingEncoder.toString] out
+          ["missing the member", "encoder"]),
+      ("SV8 mapping non-string required member", do
+        let out := directory / "refusal_mapping_non_string_name.lean"
+        sv8ExpectErrorRefusal "mapping non-string name member"
+          #["vocabulary", schemaFixture, out.toString, "ProbeVocab",
+            "--mapping", mappingNonStringName.toString] out
+          ["must be a string", "name"]),
+      ("SV8 mapping unknown member", do
+        let out := directory / "refusal_mapping_unknown_member.lean"
+        sv8ExpectErrorRefusal "mapping unknown member bogus"
+          #["vocabulary", schemaFixture, out.toString, "ProbeVocab",
+            "--mapping", mappingUnknownMember.toString] out
+          ["unknown member", "bogus"]),
+      ("SV8 mapping malformed import", do
+        let out := directory / "refusal_mapping_bad_import.lean"
+        sv8ExpectErrorRefusal "mapping malformed import 9Bad.Module"
+          #["vocabulary", schemaFixture, out.toString, "ProbeVocab",
+            "--mapping", mappingBadImport.toString] out
+          ["9Bad.Module", "dotted Lean module name"]),
+      ("SV8 mapping non-string import", do
+        let out := directory / "refusal_mapping_non_string_import.lean"
+        sv8ExpectErrorRefusal "mapping non-string import member"
+          #["vocabulary", schemaFixture, out.toString, "ProbeVocab",
+            "--mapping", mappingNonStringImport.toString] out
+          ["must be a string", "import"]),
+      ("SV8 recursive inputs schema-wide vocabulary", do
+        let out := directory / "refusal_recursive_vocabulary.lean"
+        sv8ExpectErrorRefusal "recursive input objects in schema-wide vocabulary"
+          #["vocabulary", recursiveSchema.toString, out.toString, "RecursiveVocab"] out
+          ["recursive", "not supported"]),
+      ("SV8 recursive inputs vocabulary --operation", do
+        let out := directory / "refusal_recursive_vocabulary_operation.lean"
+        sv8ExpectErrorRefusal "recursive input objects in reachability-limited vocabulary"
+          #["vocabulary", recursiveSchema.toString, out.toString, "RecursiveVocab",
+            "--operation", recursiveOperation.toString ++ ":Probe"] out
+          ["recursive", "not supported"]),
+      ("SV8 recursive inputs operation", do
+        let out := directory / "refusal_recursive_operation.lean"
+        sv8ExpectErrorRefusal "recursive input objects in operation generation"
+          #["operation", recursiveSchema.toString, recursiveOperation.toString, "Probe",
+            out.toString, "RecursiveVocab"] out
+          ["recursive", "not supported"]),
+      ("SV8 unmapped custom scalar in operation output", do
+        let out := directory / "refusal_unmapped_output_scalar.lean"
+        sv8ExpectErrorRefusal "unmapped custom scalar in an operation output field"
+          #["operation", unmappedOutputSchema.toString, unmappedOutputOperation.toString,
+            "Probe", out.toString, "UnmappedVocab"] out
+          ["CustomScalar", "not mapped"]),
+      ("SV8 unmapped custom scalar in operation variable", do
+        let out := directory / "refusal_unmapped_variable_scalar.lean"
+        sv8ExpectErrorRefusal "unmapped custom scalar in an operation variable"
+          #["operation", unmappedVariableSchema.toString, unmappedVariableOperation.toString,
+            "Probe", out.toString, "UnmappedVocab"] out
+          ["CustomScalar", "not mapped"])
+    ]
+    let mut failures : List String := []
+    for (label, check) in usageCases ++ refusalCases do
+      match ← check with
+      | .ok () => pure ()
+      | .error message => failures := failures ++ [s!"{label}: {message}"]
+    match failures with
+    | [] => pure (.ok ())
+    | _ => pure (.error (String.intercalate "; " failures))
+
 def main : IO Unit := do
   let checks : List (String × IO (Except String Unit)) := [
     ("SV1 shared vocabulary across two operations", checkSharedVocabulary),
@@ -1850,7 +2177,9 @@ def main : IO Unit := do
     ("SV6 scalar mapping import compiles the generated module",
       checkImportedScalarMapping),
     ("SV7 builder and Operation binding produce typed requests",
-      checkBuilderProbeRequests)
+      checkBuilderProbeRequests),
+    ("SV8 documented CLI refusal and validation branches",
+      checkDocumentedCliRefusals)
   ]
   let mut failures := 0
   for (scenario, check) in checks do
