@@ -54,8 +54,9 @@ modules.
 
 Nominated base revision: `cb094e6e896518d04f7d33d662c5087c4f4cda80` (the item base; the `GqlMacro`
 implementation and check package sit in the worktree uncommitted). All base observation commands
-below ran in the worktree reading that revision; no cut was staged and no scenario was run
-against it.
+for GM1–GM8 below ran in the worktree reading that revision; no cut was staged and no scenario
+was run against it. The nested inferred-command subsection records its own base observation at
+its own nominated revision.
 
 Worktree state observed:
 

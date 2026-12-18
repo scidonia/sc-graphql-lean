@@ -9,10 +9,11 @@ import GqlMacro.Registration
 /-!
 # `GqlMacro.Command`
 
-The command quotation form: a raw-string GraphQL document validated at elaboration time against a
-generated schema constant, a requested operation selected and generated through the code
-generator with the schema's registered vocabulary module and scalar mappings, and the generated
-declarations elaborated into the invoking namespace.
+The command quotation forms: a raw-string GraphQL document validated at elaboration time against a
+generated schema constant, with an operation selected either by an explicit operation-name
+identifier or inferred from the sole named operation when the name is omitted, generated through
+the code generator with the schema's registered vocabulary module and scalar mappings, and the
+generated declarations elaborated into the invoking namespace.
 -/
 
 namespace GqlMacro
