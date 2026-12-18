@@ -2299,6 +2299,37 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
         "the package builds and its check documents the macro usage"
       ],
       "commit": "meta: add the gql% elaboration-time quotation macro"
+    },
+    {
+      "id": "M5",
+      "title": "Inferred operation name for the gql% command quotation",
+      "outcome": "In command position, `gql% <schemaConstant> r#\"...\"#` can omit the operation-name argument when the document declares exactly one named operation: the macro validates the document, derives the operation name from that operation, and generates the declarations under `Generated_<name>` exactly as the explicit `gql% <schemaConstant> <operationName> r#\"...\"#` form does, with the same schema cache, mapped diagnostics, generated-command remapping, linter behavior, and timing records. A document with no operations, several operations, or a sole anonymous operation is refused in the inferred form with a diagnostic at the invoking command saying the explicit operation-name form is required; the explicit form's existing behavior (including selecting one of several operations and naming a sole anonymous operation) is unchanged.",
+      "dependsOn": [
+        "M4"
+      ],
+      "consumes": [
+        "LANG",
+        "SCHEMA-TYPES",
+        "SCHEMA-SDL",
+        "VALID",
+        "RESP",
+        "HTTP",
+        "GEN"
+      ],
+      "ownedPaths": [
+        "meta/",
+        "tests/macro/",
+        "fixtures/macro/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "an inferred `gql% <schema> r#\"...\"#` command quoting a single named fixture operation elaborates, and its generated namespace, decoder, variables type and encoder, builders, `gqlDocument`, and `GqlRequest` result match the explicit form's output",
+        "inferred commands quoting a sole anonymous operation, a multi-operation document, and a document with no operations each fail elaboration at the invoking command with a diagnostic naming the explicit-name form; positive controls show the explicit form handling those same documents as before",
+        "schema caching and timing records, mapped GraphQL diagnostics, generated-command diagnostic remapping, and linter suppression still hold for the inferred form",
+        "the gql-macro check (existing cases unchanged, new cases documented) and the schema-module check remain green"
+      ],
+      "commit": "meta: infer the gql% operation name for a sole named operation"
     }
   ]
 }
