@@ -10,10 +10,36 @@ import MacroCheck.C7
 /-!
 # The gql-macro check executable
 
-Gathers the case arrays exported by the scenario modules `MacroCheck.C1`, `MacroCheck.C2`,
-`MacroCheck.C3`, `MacroCheck.C4`, `MacroCheck.C5`, `MacroCheck.C6`, and `MacroCheck.C7`, prints one
-result line per case, and exits nonzero when any case failed. Each scenario module defines
-`namespace MacroCheck.C<n>` and exports `def cases : IO (Array CaseResult)`.
+`tests/macro/` checks the elaboration-time GraphQL quotation macro (`GqlMacro`) at check level:
+it drives temporary consumer and compile-failure probes over the tracked fixture schema,
+vocabulary modules, and codegen fixtures, exercising both `gql%` quotation forms, `gqlSchema`
+registration, schema caching and timing, generated diagnostics, and linter isolation.
+
+The executable gathers the case arrays exported by the seven scenario modules and calls
+`reportCases`, which prints one result line per case and exits nonzero when any case failed. Each
+scenario module defines `namespace MacroCheck.C<n>` and exports `def cases : IO (Array CaseResult)`:
+
+- `MacroCheck.C1` - term quotation elaborates to the parsed document with canonical printed text
+  (GM1).
+- `MacroCheck.C2` - registered command quotation elaborates usable generated declarations at
+  file root and inside an enclosing namespace, with scope restoration and no leak (GM2a, GM2b).
+- `MacroCheck.C3` - compile-failure probes for an unknown field, wrong argument type, bad enum
+  value, parse error, schema errors at the schema identifier, and command validation failure
+  (GM3a-GM3f).
+- `MacroCheck.C4` - duplicate expansion diagnostics remapped to the invoking command, with an
+  indented variant and a single-expansion control (GM4).
+- `MacroCheck.C5` - fixture and GitHub codec schema cache-hit sequences, phase timing records,
+  and the macro closure's no-SDL-parse source census (GM5.1-GM5.5).
+- `MacroCheck.C6` - GitHub-scale `RepositoryIssues` command expansion at root and in a nested
+  namespace, with generated declaration use and recorded costs (GM6).
+- `MacroCheck.C7` - no generated-code linter warning leakage under `linter.missingDocs`, with
+  generated-declaration and user-declaration warning controls (GM7).
+
+`MacroCheck.Harness` compiles the tracked schema and vocabulary fixtures into a temporary
+directory, generates and compiles the GitHub codec module with the `meta` package's
+`schema-module-gen`, and spawns child `lean` processes with a 120-second bound and a `LEAN_PATH`
+carrying the built root, `codegen`, `meta`, and `http` libraries plus the scratch module
+directories.
 
 Run from the repository root after building the root `graphql` library, the `codegen` package,
 the `meta` package, and this check package:

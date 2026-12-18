@@ -3,10 +3,11 @@ import Lean
 /-!
 # `MacroCheck.Harness`
 
-Shared helpers for the gql-macro check executable: case reporting, tracked-fixture reads,
-temporary-directory and process helpers, `LEAN_PATH` assembly for spawned `lean` children, and
-compilation of tracked schema and vocabulary fixtures plus generated codec modules into a
-temporary directory.
+Shared helpers for the gql-macro check executable: case reporting and assertions, tracked-fixture
+paths and reads, temporary-directory helpers, captured-output process spawning with a default
+120-second timeout, `LEAN_PATH` assembly for spawned `lean` children, compilation of tracked
+schema and vocabulary fixtures, codec module generation through `schema-module-gen`, and timing
+measurement.
 
 Each scenario module `MacroCheck.C<n>` exports `def cases : IO (Array CaseResult)`.
 `Main` gathers those arrays and calls `reportCases`, which prints one result line per case and
@@ -14,11 +15,18 @@ returns the process exit code. The check runs from the repository root so every 
 is read by its relative path; scratch files go to an OS temporary directory and are removed on
 every controlled path.
 
-The process helpers spawn executables directly with captured stdout and stderr and a 120-second
-timeout by default: a timeout, a spawn failure, or a missing build prerequisite is reported as an
-error string, not a crash. Compiling and running Lean sources puts the built root, `codegen`,
-`meta`, and `http` libraries on `LEAN_PATH`, followed by the working directory and any extra
-directories the caller passes.
+`runProcess` spawns an executable directly with captured stdout and stderr and a 120-second
+timeout by default; a timeout, a spawn failure, or a missing build prerequisite is returned as an
+error string rather than thrown. `runLeanFile` returns captured output for any exit code;
+`compileLean` and `runLeanProgram` treat nonzero exits as error strings carrying a sanitized
+diagnostic. `leanLibraryPath` requires the built root `GraphQL` library, the built `codegen`
+library, the built `meta` library (including `SchemaModule.Facts` and `GqlMacro`), and the built
+`http` dependency library, reporting the exact build command when a directory or `.olean` is
+missing. Compiling and running Lean sources puts the scratch working directory and any extra
+directories first on `LEAN_PATH`, followed by the built root, `codegen`, `meta`, and `http`
+libraries. `compileTrackedModule` copies a tracked module into the scratch directory before
+compiling it, and `generateCodecModule`/`generateGitHubSchemaModule` invoke
+`meta/.lake/build/bin/schema-module-gen` and compile the generated module there.
 -/
 
 namespace MacroCheck
