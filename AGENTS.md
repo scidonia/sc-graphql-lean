@@ -28,26 +28,31 @@
 
 - A check lives under `tests/<area>/` and is run with
   `nix develop "path:$PWD" -c lake env lean --run tests/<area>/Check.lean`.
-- The codegen check is the exception: build `codegen` (`lake -d codegen build`), compile the
-  tracked generated modules `fixtures/codegen/Generated*.lean` into a directory `<dir>` on
-  `LEAN_PATH` (for example `LEAN_PATH="$PWD/.lake/build/lib/lean" lean -o <dir>/Generated.olean
-  fixtures/codegen/Generated.lean`), then run each matching check file with `<dir>` and the root
-  build on `LEAN_PATH` (`LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean" lean --run
-  tests/codegen/CheckEvent.lean`). The fourteen pairs are `Generated`/`Check`,
+- The codegen check is the exception: build the root library and `codegen`
+  (`nix develop "path:$PWD" -c lake build`, then `lake -d codegen build`). Compile the five
+  tracked vocabulary modules (`GeneratedSchema`, `GeneratedGitHubSchema`,
+  `GeneratedDirectivesSchema`, `GeneratedSubscriptionSchema`, `GeneratedAbstractSchema` under
+  `fixtures/codegen/`) into a directory `<dir>` with the root build and the `http` dependency
+  build on `LEAN_PATH` (`"$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean"`),
+  then compile the fourteen tracked operation modules `fixtures/codegen/Generated*.lean` (the
+  remaining files) with `<dir>` and the same builds on `LEAN_PATH`; run each check the same way
+  (`LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean"
+  lean --run tests/codegen/CheckEvent.lean`). The fourteen pairs are `Generated`/`Check`,
   `Event`/`CheckEvent`, `Tournament`/`CheckTournament`, `ListOps`/`CheckListOps`,
   `FilteredEvents`/`CheckFilteredEvents`, `AddEvent`/`CheckAddEvent`,
   `AbstractTypes`/`CheckAbstractTypes`, `RepositoryIssues`/`CheckRepositoryIssues`,
   `CreateIssue`/`CheckCreateIssue`, `UserCard`/`CheckUserCard`,
   `AnonymousEvent`/`CheckAnonymousEvent`, `SelectedOperation`/`CheckSelectedOperation`,
-  `EventAdded`/`CheckEventAdded`, and `Directives`/`CheckDirectives`; seven standalone CLI
+  `EventAdded`/`CheckEventAdded`, and `Directives`/`CheckDirectives`; eight standalone CLI
   checks (`CheckOperationSelection.lean`, `CheckSubscriptionOperation.lean`,
   `CheckRefusalObservation.lean`, `CheckDirectiveConditions.lean`,
   `CheckDirectivePreservation.lean`, `CheckDirectiveRefusal.lean`,
-  `CheckDirectiveAbstract.lean`) run the same way without a generated module - the four
-  directive checks without a pre-compiled tracked module (they compile their own scratch
-  modules). The checks
+  `CheckDirectiveAbstract.lean`, and `CheckSharedVocabulary.lean`) run the same way without a
+  generated module - the four directive checks compile their own scratch modules and
+  `CheckSharedVocabulary.lean` needs only the root and `http` builds on `LEAN_PATH`. The checks
   invoke `codegen/.lake/build/bin/codegen`; `Check.lean` also compile-verifies every tracked
-  generated module itself. The stock command above cannot resolve `Generated`.
+  generated module itself, and `codegen/README.md` documents the CLI and the generated
+  declarations. The stock command above cannot resolve `Generated`.
 - The integration check is a second exception: `tests/integration` is its own Lake package whose
   default target is the `integration-check` executable. Build it with
   `nix develop "path:$PWD" -c lake -d tests/integration build`, then run

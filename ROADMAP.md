@@ -595,9 +595,15 @@ executable directives - `@include`/`@skip` conditions on fields, inline fragment
 fragment spreads (literal conditions resolved at generation, variable conditions combined
 into presence), custom directives on the operation, fragment definitions, fields, spreads, and
 inline fragments preserved in `gqlDocument`, `@defer`/`@stream` refused as shape-changing, and
-unsupported placements refused; it emits the operation's types, decoders, variable encoder,
-and `gqlDocument` text. Fourteen fixtures with their generated modules and check files are
-tracked under `fixtures/codegen/` and `tests/codegen/` (including
+unsupported placements refused; it emits a shared schema vocabulary module per schema (presence
+and array helpers, enums, input objects, mapped-scalar aliases), operation modules that import and
+reference it with each operation's types, decoders, variable encoder, variables builder,
+`Operation` binding, request helper, and `gqlDocument` text, with a large schema's vocabulary
+limit-able to the types reachable from the selected operations. Fourteen fixtures with their
+generated modules and check files are tracked under `fixtures/codegen/` and `tests/codegen/`
+(and the tracked shared schema vocabulary modules `GeneratedSchema`,
+`GeneratedAbstractSchema`, `GeneratedDirectivesSchema`, `GeneratedSubscriptionSchema`, and
+`GeneratedGitHubSchema`), including
 `get_user_card.graphql`/`GeneratedUserCard.lean`/`CheckUserCard.lean` for parameterized
 fragments, `anonymous_event.graphql`/`event_added.graphql`/`multi_operation.graphql` for
 operation selection and subscriptions, and
@@ -618,7 +624,9 @@ does not map transports.
 
 Generation is an ordinary Lean program, not a macro. A Lake executable in its own package
 (`codegen`) imports the core's parser, schema model, and validator, reads the pinned SDL
-and the authored operations, and writes Lean source. The generated files are checked in; the
+and the authored operations, and writes Lean source: its `vocabulary` subcommand emits the
+shared schema vocabulary module (optionally reachability-limited to a set of operations) and
+its `operation` subcommand emits one operation module against a named vocabulary module. The generated files are checked in; the
 runtime client never parses GraphQL, never sees the schema, and does not depend on the generator.
 
 ```mermaid
@@ -640,12 +648,16 @@ Why not a type-level schema: a large service schema is cyclic; indexing selectio
 names would make inference and compile times worse, and mutation inputs are deep. Generated
 ordinary types give the same field-level checking with none of that.
 
-What one operation generates (the example below is target design; the landed generator emits
-`namespace Generated_<Operation>` with `GqlObject_<n>`, `GqlVariables_<Operation>`,
-`GqlDecode_<Operation>`, `GqlEncodeVariables_<Operation>`, and a `gqlDocument : String`
-binding, plus `GqlEnum_<Name>`/`GqlDecodeEnum_<Name>`/`GqlEncodeEnum_<Name>`,
-`GqlInput_<Name>`/`GqlEncodeInput_<Name>`, and the public `GqlAbstract_<id>` sum type (with a
-private `GqlDecodeAbstract_<id>` decoder) where the operation uses them):
+What one operation generates (the example below is target design; the landed generator emits a
+shared vocabulary module in its own namespace with `GqlPresence`, shared array/presence
+helpers, `GqlEnum_<Name>`/`GqlDecodeEnum_<Name>`/`GqlEncodeEnum_<Name>`,
+`GqlInput_<Name>`/`GqlEncodeInput_<Name>`, mapped-scalar aliases with their decoders/encoders,
+and a string-wrapper structure for an enum exceeding the inductive constructor limit; and, in
+`namespace Generated_<Operation>`, `GqlObject_<n>`, `GqlVariables_<Operation>`,
+`GqlBuildVariables_<Operation>`, `GqlDecode_<Operation>`, `GqlEncodeVariables_<Operation>`,
+`GqlOperation_<Operation>`, `GqlRequest_<Operation>`, the public `GqlAbstract_<id>` sum type
+(with a private `GqlDecodeAbstract_<id>` decoder), and a `gqlDocument : String` binding, with
+operation modules importing and opening the shared vocabulary module):
 
 ```lean
 namespace GraphQL.Generated.GetOrder
@@ -696,15 +708,17 @@ Lean-specific decisions:
 - Enums get one constructor per known value plus `other (raw : String)` for output. The fallback
   is output-only; an input enum stays closed, because sending an unknown value is not useful.
 - Custom scalars are explicit. The caller supplies a mapping (each scalar: name, Lean type,
-  decoder, and encoder): the executable takes an optional JSON mapping file as its fifth
-  argument, and the `Codegen` library takes the same mapping as configuration; an unmapped
-  scalar is a generation error, not a silent `String`.
+  decoder, encoder, and optionally the `import` module providing the mapped type or
+  expressions): the executable takes an optional JSON mapping file and the `Codegen` library
+  takes the same mapping as configuration; an unmapped scalar is a generation error, not a
+  silent `String`.
 - Input objects need a presence rule, and derived JSON cannot supply it: `ToJson`/`FromJson` map
   both `none` and `some none` to `{"x":null}` and map absent and null back to `none`. Generate
   presence-aware encoders for every omittable nullable input, including variable and input-field
   defaults; a non-null field with a default may be omitted but may not be null.
-- Generate a typed operation value, including its variables encoder and its document text, so a
-  consumer does not assemble the request by hand.
+- Generate a typed operation value, including its variables encoder, positional variables
+  builder, `Operation` binding and request helper, and its document text, so a consumer does
+  not assemble the request by hand.
 - The document text is embedded as canonical printed text. The printer's stability is therefore
   part of the contract.
 
