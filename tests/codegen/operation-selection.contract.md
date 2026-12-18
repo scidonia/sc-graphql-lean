@@ -1,11 +1,12 @@
 # Operation selection and anonymous documents
 
-Boundary: one invocation of the built `codegen/.lake/build/bin/codegen` executable (the
-four-argument form) from the repository root over the tracked schema
-`fixtures/codegen/schema.graphql` and a scratch operation document written into a temporary
-directory, writing to a fresh temporary output path. The actor is a package consumer invoking
-the executable. The generated module's namespace declaration line and its emitted `gqlDocument`
-string, parsed with `GraphQL.Language.parseLocated`, are the observable output.
+Boundary: one invocation of the built `codegen/.lake/build/bin/codegen` executable through the
+`operation` subcommand with vocabulary module `GeneratedSchema` from the repository root over
+the tracked schema `fixtures/codegen/schema.graphql` and a scratch operation document written
+into a temporary directory, writing to a fresh temporary output path. The actor is a package
+consumer invoking the executable. The generated module's namespace declaration line and its
+emitted `gqlDocument` string, parsed with `GraphQL.Language.parseLocated`, are the observable
+output.
 
 An anonymous single-operation document generates under the requested operation name: the
 namespace and generated identifiers carry the requested name, while the emitted `gqlDocument`
@@ -17,7 +18,7 @@ refused with a diagnostic and no output written.
 
 ## Focused command
 
-- `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckOperationSelection.lean`
+- `LEAN_PATH="$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckOperationSelection.lean`
 
 ### ANON1 — an anonymous single-operation document generates under the requested name
 

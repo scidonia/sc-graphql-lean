@@ -1,8 +1,9 @@
 # Tracked codegen directive coverage
 
 Boundary: the tracked fixture/check pair `fixtures/codegen/directives_schema.graphql`,
-`fixtures/codegen/directives.graphql`, `fixtures/codegen/GeneratedDirectives.lean`, and
-`tests/codegen/CheckDirectives.lean`, plus the tracked generated-module enumeration and
+`fixtures/codegen/directives.graphql`, `fixtures/codegen/GeneratedDirectives.lean`,
+`fixtures/codegen/GeneratedDirectivesSchema.lean`, and `tests/codegen/CheckDirectives.lean`,
+plus the tracked generated-module enumeration and
 compilation check in `tests/codegen/Check.lean` (`checkFixtureModules`, VT22). The repository's
 own check idiom is the detector: a generated-module check compiled with `lean -o` and run with
 `lean --run`, reading the tracked generated module through its public namespace, decoder,
@@ -23,12 +24,14 @@ From the repository root of the worktree, after the root and codegen builds
 (`nix develop "path:$PWD" -c lake build` and
 `nix develop "path:$PWD" -c lake -d codegen build`):
 
-- Compile the tracked generated module into a temporary directory:
-  `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean -o <dir>/GeneratedDirectives.olean fixtures/codegen/GeneratedDirectives.lean`
+- Compile the tracked shared vocabulary module into a temporary directory:
+  `LEAN_PATH="$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" nix develop "path:$PWD" -c lean -o <dir>/GeneratedDirectivesSchema.olean fixtures/codegen/GeneratedDirectivesSchema.lean`
+- Compile the tracked generated module into that directory:
+  `LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" nix develop "path:$PWD" -c lean -o <dir>/GeneratedDirectives.olean fixtures/codegen/GeneratedDirectives.lean`
 - Run the tracked pair check:
-  `LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckDirectives.lean`
+  `LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckDirectives.lean`
 - Tracked-module enumeration and compile check:
-  `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/Check.lean`
+  `LEAN_PATH="$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/Check.lean`
 
 Repository: the worktree root (repository root).
 
@@ -72,12 +75,13 @@ Then (the check's `DR1`-`DR4` cases, exiting nonzero if any assertion fails):
 - `DR3` — `GqlEncodeVariables_Directives` with all three Boolean variables set to
   `true`/`false`/`true` encodes exactly `showName = true`, `hideId = false`,
   `withNickname = true` in declaration order, and a flipped set encodes the flipped values.
-- `DR4` — invoking the built codegen executable over the tracked
-  `directives_schema.graphql` and `directives.graphql` with requested name `Directives` exits 0,
-  writes the output module, and its bytes equal the tracked
-  `fixtures/codegen/GeneratedDirectives.lean` byte for byte.
+- `DR4` — invoking the built codegen executable through the `operation` subcommand with
+  vocabulary module `GeneratedDirectivesSchema` over the tracked `directives_schema.graphql` and
+  `directives.graphql` with requested name `Directives` exits 0, writes the output module, and
+  its bytes equal the tracked `fixtures/codegen/GeneratedDirectives.lean` byte for byte.
 - Additionally `tests/codegen/Check.lean` (`VT22`) enumerates every tracked
-  `fixtures/codegen/Generated*.lean` module and compiles each with `lean -o`, including
+  `fixtures/codegen/Generated*.lean` module, compiles the vocabulary modules first with the
+  temporary directory on `LEAN_PATH` and then each operation module with `lean -o`, including
   `GeneratedDirectives.lean`, and its tracked list contains `GeneratedDirectives.lean`.
 
 Classification: **`new surface`**. Base observation — absence evidence: at

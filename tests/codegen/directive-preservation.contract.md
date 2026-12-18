@@ -4,9 +4,12 @@ Boundary: the built `codegen/.lake/build/bin/codegen` executable invoked through
 `IO.Process.output` from the repository root over a schema derived from the tracked
 `fixtures/codegen/schema.graphql` by inserting custom directive definitions, and a scratch
 operation document written into a temporary directory, writing a generated module to a fresh
-temporary output path; the emitted module's `gqlDocument` constant parsed with
-`GraphQL.Language.parseLocated`; and the generated module compiled with `lean -o` and exercised
-by an embedded assertion program run through `lean --run`. The actor for generation and document
+temporary output path; a companion `GeneratedVocabulary` vocabulary module generated from the
+derived schema with `fixtures/codegen/scalar-mapping.json` and compiled before the operation
+module; the emitted module's `gqlDocument` constant parsed with `GraphQL.Language.parseLocated`;
+and the generated module compiled with `lean -o` and exercised by an embedded assertion program
+importing and opening `GeneratedVocabulary` and run through `lean --run`. The actor for
+generation and document
 assertions is a package consumer invoking the built codegen executable; the actor for decoder
 assertions is a package consumer of the generated module. No scenario reaches a network, clock,
 or external system; mocks and fakes are not needed because the boundary is the built executable,
@@ -25,11 +28,13 @@ From the repository root of the worktree, after the root and codegen builds
 (`nix develop "path:$PWD" -c lake build` and
 `nix develop "path:$PWD" -c lake -d codegen build`):
 
-- Scenario check: `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckDirectivePreservation.lean`
+- Scenario check: `LEAN_PATH="$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckDirectivePreservation.lean`
 
-The check writes derived schemas, scratch operations, generated modules, oleans, and assertion
-programs only into temporary directories. Repository: the worktree root (repository root).
-Scenario and fixture paths:
+The check writes derived schemas, scratch operations, the companion `GeneratedVocabulary` module,
+generated modules, oleans, and assertion programs only into temporary directories; the
+vocabulary module is generated with `fixtures/codegen/scalar-mapping.json` and compiled before
+each generated operation module. Repository: the worktree root (repository root). Scenario and
+fixture paths:
 
 - Check file (drafted from this record): `tests/codegen/CheckDirectivePreservation.lean`
 - Tracked schema input: `fixtures/codegen/schema.graphql` (read, never written; each scratch
@@ -38,7 +43,8 @@ Scenario and fixture paths:
   each case's temporary directory, compiled to matching `.olean` files there
 - Assertion programs: `<tempdir>/assertion.lean` written per case and run with `lean --run` from
   that directory with `LEAN_PATH` containing the temporary directory, the repository root build,
-  and inherited entries (the `CheckSubscriptionOperation.lean` compile-and-run mechanics)
+  the http dependency build, and inherited entries (the `CheckSubscriptionOperation.lean`
+  compile-and-run mechanics)
 
 ## Scenarios
 

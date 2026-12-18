@@ -16,19 +16,25 @@ are pinned green on the final worktree bytes.
 ## Focused commands
 
 The codegen check recipe from `AGENTS.md`: build the root library and the codegen package, then
-compile the pair's tracked generated module into a directory `<dir>` on `LEAN_PATH`, and run the
-check with `<dir>` and the root build on `LEAN_PATH`. For the refusal pair only the built
+compile the pair's tracked shared vocabulary module into a directory `<dir>` on `LEAN_PATH`,
+compile the pair's tracked operation module into that directory with `<dir>` on `LEAN_PATH`, and
+run the check with `<dir>`, the root build, and the http dependency build on `LEAN_PATH`. For the
+refusal pair only the built
 executable is needed, so no generated module is compiled.
 
 - Prerequisites: `nix develop "path:$PWD" -c lake build` and
   `nix develop "path:$PWD" -c lake -d codegen build`
-- Compile a tracked module into `<dir>`:
-  `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean -o <dir>/GeneratedAnonymousEvent.olean fixtures/codegen/GeneratedAnonymousEvent.lean`
+- Compile a tracked vocabulary module into `<dir>`:
+  `LEAN_PATH="$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" nix develop "path:$PWD" -c lean -o <dir>/GeneratedSchema.olean fixtures/codegen/GeneratedSchema.lean`
+  (likewise `GeneratedSubscriptionSchema` for EventAdded and `GeneratedGitHubSchema` for the
+  GitHub pairs; the event-schema pairs use `GeneratedSchema`)
+- Compile a tracked operation module into `<dir>`:
+  `LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" nix develop "path:$PWD" -c lean -o <dir>/GeneratedAnonymousEvent.olean fixtures/codegen/GeneratedAnonymousEvent.lean`
   (likewise `GeneratedSelectedOperation` and `GeneratedEventAdded` for their pairs)
 - Run each check:
-  `LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckAnonymousEvent.lean`
+  `LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckAnonymousEvent.lean`
 - Run the tracked refusal check:
-  `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckRefusalObservation.lean`
+  `LEAN_PATH="$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckRefusalObservation.lean`
 
 ### ANONPAIR1 — anonymous single-operation fixture/check pair
 

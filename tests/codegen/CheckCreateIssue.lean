@@ -1,23 +1,27 @@
 import GeneratedCreateIssue
+import GeneratedGitHubSchema
 
 /-!
 # Generated CreateIssue module behavior checks
 
 Actor: a package consumer of the generated `CreateIssue` module.
 
-Boundary: the generated public decoder `Generated_CreateIssue.GqlDecode_CreateIssue`,
-variable encoder `Generated_CreateIssue.GqlEncodeVariables_CreateIssue` routing its input-object
-variable through `Generated_CreateIssue.GqlEncodeInput_CreateIssueInput`, and document
-constant `Generated_CreateIssue.gqlDocument`, compiled from the tracked
-`fixtures/codegen/GeneratedCreateIssue.lean`.
+Boundary: the generated public decoder `Generated_CreateIssue.GqlDecode_CreateIssue`, variable
+encoder `Generated_CreateIssue.GqlEncodeVariables_CreateIssue` routing its input-object
+variable through the shared `GeneratedGitHubSchema.GqlEncodeInput_CreateIssueInput`, and
+document constant `Generated_CreateIssue.gqlDocument`, compiled from the tracked
+`fixtures/codegen/GeneratedCreateIssue.lean` against the shared vocabulary
+`GeneratedGitHubSchema`.
 
 Every case prints one result and the run exits nonzero when a case does not hold. Compile
+`fixtures/codegen/GeneratedGitHubSchema.lean` and then
 `fixtures/codegen/GeneratedCreateIssue.lean` into a directory on `LEAN_PATH` before running
 the check; no case reaches a network, clock, or external service.
 -/
 
 open Lean (Json)
 open GraphQL.Response
+open GeneratedGitHubSchema
 open Generated_CreateIssue
 
 /-- Fail unless `condition` holds, reporting `message`. -/

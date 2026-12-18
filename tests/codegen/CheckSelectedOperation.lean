@@ -1,4 +1,5 @@
 import GeneratedSelectedOperation
+import GeneratedSchema
 import GraphQL.Language
 import GraphQL.Response
 
@@ -10,10 +11,11 @@ Actor: a package consumer of the generated `SelectedOperation` module.
 Boundary: the generated public document constant `Generated_SelectedOperation.gqlDocument`,
 decoder `Generated_SelectedOperation.GqlDecode_SelectedOperation`, and the tracked
 `fixtures/codegen/GeneratedSelectedOperation.lean` module compiled from the tracked
-multi-operation fixture `fixtures/codegen/multi_operation.graphql`; the document constant is
-parsed with `GraphQL.Language.parseLocated`.
+multi-operation fixture `fixtures/codegen/multi_operation.graphql` against the shared vocabulary
+`GeneratedSchema`; the document constant is parsed with `GraphQL.Language.parseLocated`.
 
 Every case prints one result and the run exits nonzero when a case does not hold. Compile
+`fixtures/codegen/GeneratedSchema.lean` and then
 `fixtures/codegen/GeneratedSelectedOperation.lean` into a directory on `LEAN_PATH` before
 running the check; no case reaches a network, clock, or external service.
 -/
@@ -21,6 +23,7 @@ running the check; no case reaches a network, clock, or external service.
 open Lean (Json)
 open GraphQL.Language
 open GraphQL.Response
+open GeneratedSchema
 open Generated_SelectedOperation
 
 private def generatedFixture : String := "fixtures/codegen/GeneratedSelectedOperation.lean"

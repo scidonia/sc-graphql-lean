@@ -9,10 +9,12 @@ generated `GeneratedTracedQuery` and `GeneratedTaggedSelection` modules.
 Boundary: the built `codegen/.lake/build/bin/codegen` executable, invoked through
 `IO.Process.output` from the repository root over a schema derived from the tracked
 `fixtures/codegen/schema.graphql` by inserting custom directive definitions and a scratch
-operation written into a temporary directory, writing a generated module to a fresh temporary
-output path; the emitted module's `gqlDocument` constant parsed with
-`GraphQL.Language.parseLocated`; and the generated module compiled with `lean -o` and exercised by
-an embedded assertion program run through `lean --run`.
+operation written into a temporary directory, writing a companion `GeneratedVocabulary`
+vocabulary module (generated with `fixtures/codegen/scalar-mapping.json` and compiled before the
+operation module) and a generated module to fresh temporary output paths; the emitted module's
+`gqlDocument` constant parsed with `GraphQL.Language.parseLocated`; and the generated module
+compiled with `lean -o` and exercised by an embedded assertion program importing and opening
+`GeneratedVocabulary` and run through `lean --run`.
 
 Every case prints one result and the run exits nonzero when a case does not hold. Build the
 executable before running the check. The check writes only into temporary directories and reaches
@@ -22,6 +24,8 @@ no network, clock, or external service.
 open GraphQL.Language
 
 private def schemaFixture : String := "fixtures/codegen/schema.graphql"
+private def scalarMappingFixture : String := "fixtures/codegen/scalar-mapping.json"
+private def vocabularyModule : String := "GeneratedVocabulary"
 private def codegenExecutable : String := "./codegen/.lake/build/bin/codegen"
 
 private def skipDeclarationLine : String :=
@@ -69,11 +73,20 @@ private def expect (condition : Bool) (message : String) : Except String Unit :=
   if condition then .ok () else .error message
 
 /-- Run the built executable with the repository root as its working directory. -/
-private def runCodegen (schema operation operationName output : String) :
+private def runCodegen (schema operation operationName output vocabularyModule : String) :
     IO IO.Process.Output :=
   IO.Process.output {
     cmd := codegenExecutable
-    args := #[schema, operation, operationName, output]
+    args := #["operation", schema, operation, operationName, output, vocabularyModule]
+    cwd := some "."
+  }
+
+/-- Run the built executable's vocabulary subcommand with a scalar-mapping spec. -/
+private def runVocabulary (schema output vocabularyModule mapping : String) :
+    IO IO.Process.Output :=
+  IO.Process.output {
+    cmd := codegenExecutable
+    args := #["vocabulary", schema, output, vocabularyModule, "--mapping", mapping]
     cwd := some "."
   }
 
@@ -213,16 +226,17 @@ private def directiveWithStringArgument (name argument value : String) : Directi
   { name := name, arguments := [{ name := argument, value := .string value }] }
 
 /-- The `LEAN_PATH` for a spawned `lean` child: the temporary directory, the repository root
-build, and the inherited `LEAN_PATH` entries. -/
+build, the http dependency build, and the inherited `LEAN_PATH` entries. -/
 private def leanPathWith (directory : System.FilePath) : IO String := do
   let current ← IO.currentDir
   let rootBuild := (current.join ".lake/build/lib/lean").toString
+  let httpBuild := (current.join ".lake/packages/http/.lake/build/lib/lean").toString
   let inherited ← IO.getEnv "LEAN_PATH"
   let inheritedParts :=
     match inherited with
     | some value => value.splitOn ":"
     | none => []
-  let parts := [directory.toString, rootBuild] ++ inheritedParts
+  let parts := [directory.toString, rootBuild, httpBuild] ++ inheritedParts
   pure (String.intercalate ":" (parts.filter fun part => !part.isEmpty))
 
 /-- Compile a generated module into an olean with a spawned `lean -o`. -/
@@ -252,9 +266,11 @@ private def runAssertionProgram (directory program : System.FilePath) :
 /-- Common lines of an embedded assertion program: module import, namespaces, and helpers. -/
 private def assertionPrelude (moduleName namespaceName : String) : List String :=
   [ s!"import {moduleName}"
+  , s!"import {vocabularyModule}"
   , "open Lean (Json)"
   , "open GraphQL.Response"
   , s!"open {namespaceName}"
+  , s!"open {vocabularyModule}"
   , ""
   , "private def expect (condition : Bool) (message : String) : Except String Unit :="
   , "  if condition then .ok () else .error message"
@@ -406,7 +422,15 @@ private def runCase (schemaText operationText operationName outputFileName : Str
     let output := directory / outputFileName
     IO.FS.writeFile schema schemaText
     IO.FS.writeFile operation operationText
-    let run ← runCodegen schema.toString operation.toString operationName output.toString
+    let vocabularyOutput := directory / "GeneratedVocabulary.lean"
+    let vocabularyRun ← runVocabulary schema.toString vocabularyOutput.toString vocabularyModule
+      scalarMappingFixture
+    if vocabularyRun.exitCode != 0 then
+      return .error s!"the vocabulary generation exited {vocabularyRun.exitCode}, expected 0: {vocabularyRun.stderr}"
+    let wroteVocabulary ← vocabularyOutput.pathExists
+    if !wroteVocabulary then
+      return .error s!"the vocabulary CLI exited 0 but wrote no {vocabularyOutput}"
+    let run ← runCodegen schema.toString operation.toString operationName output.toString vocabularyModule
     if run.exitCode != 0 then
       return .error s!"the {operationName} operation exited {run.exitCode}, expected 0: {run.stderr}"
     let wroteOutput ← output.pathExists
@@ -416,6 +440,13 @@ private def runCase (schemaText operationText operationName outputFileName : Str
     match assertions moduleText with
     | .error message => return .error message
     | .ok () => pure ()
+    let vocabularyOlean := directory / "GeneratedVocabulary.olean"
+    let vocabularyCompile ← compileModule directory vocabularyOutput vocabularyOlean
+    if vocabularyCompile.exitCode != 0 then
+      return .error s!"the vocabulary module did not compile (exit {vocabularyCompile.exitCode}): {vocabularyCompile.stderr}"
+    let vocabularyOleanExists ← vocabularyOlean.pathExists
+    if !vocabularyOleanExists then
+      return .error s!"the vocabulary module compiled with exit 0 but produced no {vocabularyOlean}"
     let olean := directory / (outputFileName.replace ".lean" ".olean")
     let compileRun ← compileModule directory output olean
     if compileRun.exitCode != 0 then

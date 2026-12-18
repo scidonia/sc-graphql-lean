@@ -21,7 +21,7 @@ close.
 -/
 
 package «transport-sse» where
-  version := v!"0.3.0"
+  version := v!"0.4.0"
   description := "The GraphQL SSE and incremental-delivery adapter over the Http.Sse " ++
     "event-stream parser and pooled stream route."
   license := "Apache-2.0"

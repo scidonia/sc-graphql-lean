@@ -26,44 +26,74 @@ As observed by parsing the snapshot with `GraphQL.Schema.SDL.parse`:
   only two mapped in `github-scalars.json` (both to `String`, decoder `asString`, encoder
   `fun gqlValue => .ok (Json.str gqlValue)` — the same mapping the tracked
   `scalar-mapping.json` uses for `DateTime`). The other 11 custom scalars are declared in
-  the schema but used by no tracked operation, so they stay unmapped: they reach the
-  generated Lean only if a future operation selects a field of that scalar, at which
-  point the mapping spec must be extended.
+  the schema but used by no tracked operation, so they stay unmapped. The
+  reachability-limited vocabulary for the two tracked operations emits only the mapped
+  scalars those operations reach; a future operation that reaches one of these scalars
+  requires extending the mapping spec. Schema-wide generation over this snapshot is
+  refused on the first unmapped scalar reached through a schema input object
+  (`error: custom scalar type GitObjectID is not mapped; supply a mapping for it`).
 
 The operations this snapshot serves are the `RepositoryIssues` query and the `CreateIssue`
 mutation, tracked in this directory as `github_repository_issues.graphql` and
-`github_create_issue.graphql`; the generated modules
-`GeneratedRepositoryIssues.lean` and `GeneratedCreateIssue.lean` come from running the
-codegen commands below against these fixtures.
+`github_create_issue.graphql`. The shared schema vocabulary `GeneratedGitHubSchema.lean` is
+generated once for the schema limited to the types reachable from these two operations and
+holds the public presence, array, and Float helpers, the mapped `DateTime` and `URI` scalar
+aliases and codecs, the four reachable enums, and the four reachable input objects with their
+shared encoders. `GeneratedRepositoryIssues.lean` and `GeneratedCreateIssue.lean` import and
+open `GeneratedGitHubSchema` and declare only operation-specific response shapes, variables,
+builders, bindings, request helpers, decoders, and documents.
 
 ## Codegen commands and wall-clock times
 
-Measured on 2026-12-16 against the full tracked schema with the Lean 4.35.0 toolchain
-(`nix develop "path:$PWD" -c`), timing only the codegen process:
+Measured on 2026-12-18 against the full tracked schema with the Lean 4.35.0 toolchain
+(`nix develop "path:$PWD" -c`). Run from the repository root:
 
 ```
-$ time codegen/.lake/build/bin/codegen \
+$ codegen/.lake/build/bin/codegen vocabulary \
     fixtures/codegen/github-schema.graphql \
-    <repository-issues-operation> RepositoryIssues \
-    <output>.lean fixtures/codegen/github-scalars.json
-real	0m13.376s
-user	0m13.218s
-sys	0m0.051s
+    fixtures/codegen/GeneratedGitHubSchema.lean GeneratedGitHubSchema \
+    --mapping fixtures/codegen/github-scalars.json \
+    --operation fixtures/codegen/github_repository_issues.graphql:RepositoryIssues \
+    --operation fixtures/codegen/github_create_issue.graphql:CreateIssue
 
-$ time codegen/.lake/build/bin/codegen \
+$ codegen/.lake/build/bin/codegen operation \
     fixtures/codegen/github-schema.graphql \
-    <create-issue-operation> CreateIssue \
-    <output>.lean fixtures/codegen/github-scalars.json
-real	0m13.541s
-user	0m13.381s
-sys	0m0.036s
+    fixtures/codegen/github_repository_issues.graphql RepositoryIssues \
+    fixtures/codegen/GeneratedRepositoryIssues.lean GeneratedGitHubSchema \
+    fixtures/codegen/github-scalars.json
+
+$ codegen/.lake/build/bin/codegen operation \
+    fixtures/codegen/github-schema.graphql \
+    fixtures/codegen/github_create_issue.graphql CreateIssue \
+    fixtures/codegen/GeneratedCreateIssue.lean GeneratedGitHubSchema \
+    fixtures/codegen/github-scalars.json
 ```
 
-The `<repository-issues-operation>` and `<create-issue-operation>` inputs are the
-`RepositoryIssues` and `CreateIssue` operation documents in
-`github_repository_issues.graphql` and `github_create_issue.graphql`; the measured runs
-used run-state copies of those two documents, and re-running the commands with the tracked
-operation fixtures is the supported re-measurement path.
+In a single local measurement, the reachability-limited vocabulary generation for
+`GeneratedGitHubSchema` took about 11.5 s including parsing the full schema and produced
+17,562 bytes in 353 lines; compiling that module with `lean` took about 0.78 s. These are a
+single local measurement, not a threshold; `tests/codegen/CheckSharedVocabulary.lean` records
+its own vocabulary cost line (source bytes, enum/input/scalar counts, generation
+milliseconds, and compile milliseconds) on each run.
+
+Compiling the generated modules requires the root library built and the `http` dependency
+build lib on `LEAN_PATH` (`GraphQL.Protocol.Operation` and `GraphQL.Protocol.Http` reference
+the `http` dependency package). Compile the shared vocabulary module first, then the operation
+modules with the vocabulary olean directory, the root build, and the `http` dependency build
+lib on `LEAN_PATH`:
+
+```sh
+mkdir -p <dir>
+LEAN_PATH="$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" \
+  nix develop "path:$PWD" -c lean -o <dir>/GeneratedGitHubSchema.olean \
+  fixtures/codegen/GeneratedGitHubSchema.lean
+LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" \
+  nix develop "path:$PWD" -c lean -o <dir>/GeneratedRepositoryIssues.olean \
+  fixtures/codegen/GeneratedRepositoryIssues.lean
+LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" \
+  nix develop "path:$PWD" -c lean -o <dir>/GeneratedCreateIssue.olean \
+  fixtures/codegen/GeneratedCreateIssue.lean
+```
 
 ## Well-formedness diagnostics
 
@@ -81,6 +111,7 @@ operation fixtures is the supported re-measurement path.
 
 `Schema.wellFormed` returns `false` on this snapshot because of these 8 diagnostics. This
 is **not a codegen gate**: neither `GraphQL.Validation` nor the codegen executable calls
-`Schema.wellFormed`, and `Schema.wellFormed` itself is unchanged — an object type
-implementing an interface whose deprecation the object does not reproduce is recorded as a
-diagnostic, and codegen proceeds on the schema regardless.
+`Schema.wellFormed`, and `Schema.wellFormed` itself is unchanged — an object type field that
+is deprecated while the same-named interface field is not deprecated is recorded as a
+`missingDeprecation` diagnostic; interface-only deprecation is permitted. Codegen proceeds on
+the schema regardless.

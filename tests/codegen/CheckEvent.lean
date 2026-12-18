@@ -1,4 +1,5 @@
 import GeneratedEvent
+import GeneratedSchema
 
 /-!
 # Generated Event module behavior checks
@@ -8,15 +9,17 @@ Actor: a package consumer of the generated `GetEvent` module.
 Boundary: the generated public decoder `Generated_GetEvent.GqlDecode_GetEvent`, variable
 encoder `Generated_GetEvent.GqlEncodeVariables_GetEvent`, and document constant
 `Generated_GetEvent.gqlDocument`, compiled from the tracked
-`fixtures/codegen/GeneratedEvent.lean`.
+`fixtures/codegen/GeneratedEvent.lean` against the shared vocabulary `GeneratedSchema`.
 
 Every case prints one result and the run exits nonzero when a case does not hold. Compile
-`fixtures/codegen/GeneratedEvent.lean` into a directory on `LEAN_PATH` before running the check;
-no case reaches a network, clock, or external service.
+`fixtures/codegen/GeneratedSchema.lean` and then `fixtures/codegen/GeneratedEvent.lean` into a
+directory on `LEAN_PATH` before running the check; no case reaches a network, clock, or external
+service.
 -/
 
 open Lean (Json)
 open GraphQL.Response
+open GeneratedSchema
 open Generated_GetEvent
 
 /-- Fail unless `condition` holds, reporting `message`. -/

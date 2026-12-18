@@ -11,7 +11,7 @@ default target and is run from the repository root with the root and `codegen` l
 -/
 
 package «codegen-corpus» where
-  version := v!"0.3.0"
+  version := v!"0.4.0"
   description := "Classification and representative-sample compilation of the tracked codegen corpus."
   license := "Apache-2.0"
   fixedToolchain := true

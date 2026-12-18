@@ -1,20 +1,23 @@
 import GeneratedListOps
+import GeneratedSchema
 
 /-!
 # Generated ListOps module behavior checks
 
 Actor: a package consumer of the generated `GetEventsByList` module.
 
-Boundary: the variable encoder `Generated_GetEventsByList.GqlEncodeVariables_GetEventsByList`
-and the enum encoder `Generated_GetEventsByList.GqlEncodeEnum_EventStatus`, compiled from the
-tracked `fixtures/codegen/GeneratedListOps.lean`.
+Boundary: the variable encoder `Generated_GetEventsByList.GqlEncodeVariables_GetEventsByList`,
+compiled from the tracked `fixtures/codegen/GeneratedListOps.lean` against the shared enum
+encoder `GqlEncodeEnum_EventStatus` from `GeneratedSchema`.
 
 Every case prints one result and the run exits nonzero when a case does not hold. Compile
-`fixtures/codegen/GeneratedListOps.lean` into a directory on `LEAN_PATH` before running the
-check; no case reaches a network, clock, or external service.
+`fixtures/codegen/GeneratedSchema.lean` and then `fixtures/codegen/GeneratedListOps.lean` into a
+directory on `LEAN_PATH` before running the check; no case reaches a network, clock, or external
+service.
 -/
 
 open Lean (Json)
+open GeneratedSchema
 open Generated_GetEventsByList
 
 /-- Fail unless `condition` holds, reporting `message`. -/

@@ -18,32 +18,43 @@
   `Http.Session`, `Http.Engine`, or transport adapter; naming the pure HTTP core does not imply
   a transport.
 - A transport adapter or a code generator is its own package. The core does not depend on either.
+- The schema-module package (`meta/`, package `schema-module`) is its own package: the
+  validation-facts schema codec library (`SchemaModule.Facts`, with no Lean meta dependency),
+  the `schema-module-gen` executable, and the `GqlMacro` library (the elaboration-time `gql%`
+  quotation macro and `gqlSchema` registration), which depends on the `codegen` package. Its
+  generated fixture modules live under `fixtures/schema-module/`, and its check packages are
+  `tests/schema-module/` and `tests/macro/`.
 - `ROADMAP.md` records the layer order and the work items.
 
 ## Checks
 
 - A check lives under `tests/<area>/` and is run with
   `nix develop "path:$PWD" -c lake env lean --run tests/<area>/Check.lean`.
-- The codegen check is the exception: build `codegen` (`lake -d codegen build`), compile the
-  tracked generated modules `fixtures/codegen/Generated*.lean` into a directory `<dir>` on
-  `LEAN_PATH` (for example `LEAN_PATH="$PWD/.lake/build/lib/lean" lean -o <dir>/Generated.olean
-  fixtures/codegen/Generated.lean`), then run each matching check file with `<dir>` and the root
-  build on `LEAN_PATH` (`LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean" lean --run
-  tests/codegen/CheckEvent.lean`). The fourteen pairs are `Generated`/`Check`,
+- The codegen check is the exception: build the root library and `codegen`
+  (`nix develop "path:$PWD" -c lake build`, then `lake -d codegen build`). Compile the five
+  tracked vocabulary modules (`GeneratedSchema`, `GeneratedGitHubSchema`,
+  `GeneratedDirectivesSchema`, `GeneratedSubscriptionSchema`, `GeneratedAbstractSchema` under
+  `fixtures/codegen/`) into a directory `<dir>` with the root build and the `http` dependency
+  build on `LEAN_PATH` (`"$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean"`),
+  then compile the fourteen tracked operation modules `fixtures/codegen/Generated*.lean` (the
+  remaining files) with `<dir>` and the same builds on `LEAN_PATH`; run each check the same way
+  (`LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean"
+  lean --run tests/codegen/CheckEvent.lean`). The fourteen pairs are `Generated`/`Check`,
   `Event`/`CheckEvent`, `Tournament`/`CheckTournament`, `ListOps`/`CheckListOps`,
   `FilteredEvents`/`CheckFilteredEvents`, `AddEvent`/`CheckAddEvent`,
   `AbstractTypes`/`CheckAbstractTypes`, `RepositoryIssues`/`CheckRepositoryIssues`,
   `CreateIssue`/`CheckCreateIssue`, `UserCard`/`CheckUserCard`,
   `AnonymousEvent`/`CheckAnonymousEvent`, `SelectedOperation`/`CheckSelectedOperation`,
-  `EventAdded`/`CheckEventAdded`, and `Directives`/`CheckDirectives`; seven standalone CLI
+  `EventAdded`/`CheckEventAdded`, and `Directives`/`CheckDirectives`; eight standalone CLI
   checks (`CheckOperationSelection.lean`, `CheckSubscriptionOperation.lean`,
   `CheckRefusalObservation.lean`, `CheckDirectiveConditions.lean`,
   `CheckDirectivePreservation.lean`, `CheckDirectiveRefusal.lean`,
-  `CheckDirectiveAbstract.lean`) run the same way without a generated module - the four
-  directive checks without a pre-compiled tracked module (they compile their own scratch
-  modules). The checks
+  `CheckDirectiveAbstract.lean`, and `CheckSharedVocabulary.lean`) run the same way without a
+  generated module - the four directive checks compile their own scratch modules and
+  `CheckSharedVocabulary.lean` needs only the root and `http` builds on `LEAN_PATH`. The checks
   invoke `codegen/.lake/build/bin/codegen`; `Check.lean` also compile-verifies every tracked
-  generated module itself. The stock command above cannot resolve `Generated`.
+  generated module itself, and `codegen/README.md` documents the CLI and the generated
+  declarations. The stock command above cannot resolve `Generated`.
 - The integration check is a second exception: `tests/integration` is its own Lake package whose
   default target is the `integration-check` executable. Build it with
   `nix develop "path:$PWD" -c lake -d tests/integration build`, then run
@@ -92,6 +103,21 @@
   `tests/transport/incremental/.lake/build/bin/transport-incremental-check` from the repository
   root or from the package directory; each case compiles the tracked
   `fixtures/transport/incremental/peer.c` with `cc` and starts it on `127.0.0.1`.
+- The schema-module check is a tenth exception: `tests/schema-module` is its own Lake package
+  whose default target is the `schema-module-check` executable. Build the root library and the
+  `meta` package first (`nix develop "path:$PWD" -c lake build` and `lake -d meta build`), build
+  the check package with `nix develop "path:$PWD" -c lake -d tests/schema-module build`, then run
+  `nix develop "path:$PWD" -c ./tests/schema-module/.lake/build/bin/schema-module-check` from the
+  repository root; the check reads tracked fixtures by relative path, invokes
+  `meta/.lake/build/bin/schema-module-gen` and `lean`, and bounds its spawned processes at 120 s.
+- The gql-macro check is an eleventh exception: `tests/macro` is its own Lake package whose
+  default target is the `macro-check` executable. Build the root library, `codegen`, and `meta`
+  first (`nix develop "path:$PWD" -c lake build`, `lake -d codegen build`, `lake -d meta build`),
+  build the check package with `nix develop "path:$PWD" -c lake -d tests/macro build`, then run
+  `nix develop "path:$PWD" -c ./tests/macro/.lake/build/bin/macro-check` from the repository
+  root; it compiles consumer and compile-failure probes with `LEAN_PATH` over the root,
+  `codegen`, `meta`, and `http` builds plus temp dirs, reads fixtures by relative path, and
+  bounds spawned processes at 120 s. `fixtures/macro/` holds no tracked files.
 - A check names the actor, the boundary, and the observable outcome. It exits nonzero on a
   mismatch and prints one result per case.
 - A public route is proved by an executed check over its public entry point. A build or a type

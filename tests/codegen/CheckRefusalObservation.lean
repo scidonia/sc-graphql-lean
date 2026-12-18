@@ -4,9 +4,10 @@
 Actor: a package consumer invoking the built codegen executable.
 
 Boundary: the built `codegen/.lake/build/bin/codegen` executable, invoked through
-`IO.Process.output` from the repository root over the tracked schema
-`fixtures/codegen/schema.graphql` and the tracked multi-operation fixture
-`fixtures/codegen/multi_operation.graphql`, writing to fresh temporary output paths. An
+`IO.Process.output` from the repository root with its `operation` subcommand and a vocabulary
+module argument over the tracked schema `fixtures/codegen/schema.graphql` and the tracked
+multi-operation fixture `fixtures/codegen/multi_operation.graphql`, writing to fresh temporary
+output paths. An
 affirmative control invokes the same executable over the same fixtures with the valid requested
 name `SelectedOperation` in the same run.
 
@@ -26,11 +27,11 @@ private def expect (condition : Bool) (message : String) : Except String Unit :=
   if condition then .ok () else .error message
 
 /-- Run the built executable with the repository root as its working directory. -/
-private def runCodegen (schema operation operationName output : String) :
+private def runCodegen (schema operation operationName output vocabularyModule : String) :
     IO IO.Process.Output :=
   IO.Process.output {
     cmd := codegenExecutable
-    args := #[schema, operation, operationName, output]
+    args := #["operation", schema, operation, operationName, output, vocabularyModule]
     cwd := some "."
   }
 
@@ -49,11 +50,11 @@ private def checkTrackedRefusal : IO (Except String Unit) := do
     let controlOutput := directory / "GeneratedSelectedOperation.lean"
     let refusedOutput := directory / "GeneratedNoSuchOperation.lean"
     let controlRun ← runCodegen schemaFixture operationFixture validRequestedName
-      controlOutput.toString
+      controlOutput.toString "GeneratedSchema"
     let controlWrote ← controlOutput.pathExists
     let controlModuleText ← if controlWrote then IO.FS.readFile controlOutput else pure ""
     let refusedRun ← runCodegen schemaFixture operationFixture missingRequestedName
-      refusedOutput.toString
+      refusedOutput.toString "GeneratedSchema"
     let refusedWrote ← refusedOutput.pathExists
     pure do
       let _ ← expect (refusedRun.exitCode != 0)

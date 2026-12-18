@@ -1,21 +1,24 @@
 import GeneratedFilteredEvents
+import GeneratedSchema
 
 /-!
 # Generated FilteredEvents module behavior checks
 
 Actor: a package consumer of the generated `GetFilteredEvents` module.
 
-Boundary: the generated public variable encoder `GqlEncodeVariables_GetFilteredEvents`, input
-object encoders `GqlEncodeInput_EventFilter` and `GqlEncodeInput_EventWindow`, and enum encoder
-`GqlEncodeEnum_EventStatus`, compiled from the tracked
-`fixtures/codegen/GeneratedFilteredEvents.lean`.
+Boundary: the generated public variable encoder `GqlEncodeVariables_GetFilteredEvents`, compiled
+from the tracked `fixtures/codegen/GeneratedFilteredEvents.lean` against the shared input-object
+encoders `GqlEncodeInput_EventFilter` and `GqlEncodeInput_EventWindow` and enum encoder
+`GqlEncodeEnum_EventStatus` from `GeneratedSchema`.
 
 Every case prints one result and the run exits nonzero when a case does not hold. Compile
-`fixtures/codegen/GeneratedFilteredEvents.lean` into a directory on `LEAN_PATH` before running
-the check; no case reaches a network, clock, or external service.
+`fixtures/codegen/GeneratedSchema.lean` and then `fixtures/codegen/GeneratedFilteredEvents.lean`
+into a directory on `LEAN_PATH` before running the check; no case reaches a network, clock, or
+external service.
 -/
 
 open Lean (Json)
+open GeneratedSchema
 open Generated_GetFilteredEvents
 
 /-- Fail unless `condition` holds, reporting `message`. -/

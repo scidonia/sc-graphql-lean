@@ -2,6 +2,7 @@ import GraphQL.Language.Parser
 import GraphQL.Protocol.Http
 import GraphQL.Response
 import Generated
+import GeneratedSchema
 import Http.Session
 import Http.Session.Pool
 import Http.Wire
@@ -28,6 +29,7 @@ Each case prints one line and the run exits nonzero when any case does not hold.
 
 open Lean (Json)
 open GraphQL.Response
+open GeneratedSchema
 open Generated_GetUser
 
 namespace IntegrationCheck

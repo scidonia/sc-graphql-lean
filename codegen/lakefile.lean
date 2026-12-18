@@ -2,7 +2,7 @@ import Lake
 open Lake DSL
 
 package codegen where
-  version := v!"0.3.0"
+  version := v!"0.4.0"
   description := "GraphQL code generation for a pinned schema and operation."
   license := "Apache-2.0"
   fixedToolchain := true

@@ -12,7 +12,7 @@ compiled from the tracked `fixtures/codegen/Generated.lean` source, which stays 
 -/
 
 package integration where
-  version := v!"0.3.0"
+  version := v!"0.4.0"
   description := "End-to-end GraphQL-over-HTTP evidence for a generated operation."
   license := "Apache-2.0"
   fixedToolchain := true
@@ -34,7 +34,7 @@ require «transport-std» from
 /-- The tracked generated module. It is compiled from its source location without being edited. -/
 lean_lib Generated where
   srcDir := "../../fixtures/codegen"
-  globs := #[.one `Generated]
+  globs := #[.one `Generated, .one `GeneratedSchema]
 
 /-- The check executable. It binds one loopback peer and performs bounded exchanges through the
 pooled transport; compiling does not run it. -/
