@@ -26,18 +26,21 @@ As observed by parsing the snapshot with `GraphQL.Schema.SDL.parse`:
   only two mapped in `github-scalars.json` (both to `String`, decoder `asString`, encoder
   `fun gqlValue => .ok (Json.str gqlValue)` — the same mapping the tracked
   `scalar-mapping.json` uses for `DateTime`). The other 11 custom scalars are declared in
-  the schema but used by no tracked operation, so they stay unmapped: they reach the
-  generated Lean only if a future operation selects a field of that scalar, at which
-  point the mapping spec must be extended.
+  the schema but used by no tracked operation, so they stay unmapped. The
+  reachability-limited vocabulary for the two tracked operations emits only the mapped
+  scalars those operations reach; a future operation that reaches one of these scalars
+  requires extending the mapping spec. Schema-wide generation over this snapshot is
+  refused on the first unmapped scalar reached through a schema input object
+  (`error: custom scalar type GitObjectID is not mapped; supply a mapping for it`).
 
 The operations this snapshot serves are the `RepositoryIssues` query and the `CreateIssue`
 mutation, tracked in this directory as `github_repository_issues.graphql` and
 `github_create_issue.graphql`. The shared schema vocabulary `GeneratedGitHubSchema.lean` is
 generated once for the schema limited to the types reachable from these two operations and
-holds the public presence and array helpers, the mapped `DateTime` and `URI` scalar aliases and
-codecs, the four reachable enums, and the four reachable input objects with their shared
-encoders. `GeneratedRepositoryIssues.lean` and `GeneratedCreateIssue.lean` import and open
-`GeneratedGitHubSchema` and declare only operation-specific response shapes, variables,
+holds the public presence, array, and Float helpers, the mapped `DateTime` and `URI` scalar
+aliases and codecs, the four reachable enums, and the four reachable input objects with their
+shared encoders. `GeneratedRepositoryIssues.lean` and `GeneratedCreateIssue.lean` import and
+open `GeneratedGitHubSchema` and declare only operation-specific response shapes, variables,
 builders, bindings, request helpers, decoders, and documents.
 
 ## Codegen commands and wall-clock times
@@ -75,7 +78,7 @@ milliseconds, and compile milliseconds) on each run.
 
 Compiling the generated modules requires the root library built and the `http` dependency
 build lib on `LEAN_PATH` (`GraphQL.Protocol.Operation` and `GraphQL.Protocol.Http` reference
-the root `http` package). Compile the shared vocabulary module first, then the operation
+the `http` dependency package). Compile the shared vocabulary module first, then the operation
 modules with the vocabulary olean directory, the root build, and the `http` dependency build
 lib on `LEAN_PATH`:
 

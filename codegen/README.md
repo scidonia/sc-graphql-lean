@@ -28,6 +28,8 @@ usage:
 
 The output path is the caller's choice and is never written into the generated module. Each
 invocation computes the complete module text in memory and writes the output only on success.
+Create the output directory first (`mkdir -p <dir>`) and use its path wherever an example
+writes `<dir>/...`.
 
 ### `vocabulary`
 
@@ -368,8 +370,8 @@ directory (`<dir>`), compile the fourteen tracked operation modules against thos
 oleans, and run each paired check and each standalone check other than
 `CheckSharedVocabulary.lean` with the olean directory, the root build, and the `http` dependency
 build on `LEAN_PATH` (`GraphQL.Protocol.Operation` and `GraphQL.Protocol.Http` reference the
-root `http` package). `CheckSharedVocabulary.lean` needs no pre-compiled tracked module and runs
-with only the root build and the `http` dependency build on `LEAN_PATH`.
+`http` dependency package). `CheckSharedVocabulary.lean` needs no pre-compiled tracked module
+and runs with only the root build and the `http` dependency build on `LEAN_PATH`.
 
 ```sh
 nix develop "path:$PWD" -c lake build
