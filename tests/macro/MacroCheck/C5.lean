@@ -19,6 +19,18 @@ namespace MacroCheck.C5
 private def rawStringLiteral (content : String) : String :=
   "r#\"" ++ content ++ "\"#"
 
+private def escapeChar (acc : String) (ch : Char) : String :=
+  match ch with
+  | '\\' => acc ++ "\\\\"
+  | '"' => acc ++ "\\\""
+  | '\n' => acc ++ "\\n"
+  | '\r' => acc ++ "\\r"
+  | '\t' => acc ++ "\\t"
+  | _ => acc.push ch
+
+private def leanStringLiteral (text : String) : String :=
+  "\"" ++ text.toList.foldl escapeChar "" ++ "\""
+
 private def timingProgram (schemaModule document : String) : String :=
   "import GqlMacro\n" ++
   "import " ++ schemaModule ++ "\n" ++
@@ -28,6 +40,30 @@ private def timingProgram (schemaModule document : String) : String :=
   "\n" ++
   "def secondDocument : GraphQL.Language.Document :=\n" ++
   "  gql% " ++ schemaModule ++ ".schema " ++ rawStringLiteral document ++ "\n" ++
+  "\n" ++
+  "def main : IO Unit := do\n" ++
+  "  let timings ← GqlMacro.expansionTimings\n" ++
+  "  for timing in timings do\n" ++
+  "    IO.println s!\"timing form={timing.form} schemaConstant={timing.schemaConstant} schemaCacheHit={timing.schemaCacheHit} schemaAccessMs={timing.schemaAccessMs} validationMs={timing.validationMs} generationMs={timing.generationMs} elaborationMs={timing.elaborationMs} totalMs={timing.totalMs}\"\n"
+
+private def commandTimingProgram (schemaModule vocabularyModule operationName mappingJson
+    document : String) : String :=
+  "import GqlMacro\n" ++
+  "import " ++ schemaModule ++ "\n" ++
+  "import " ++ vocabularyModule ++ "\n" ++
+  "\n" ++
+  "gqlSchema " ++ schemaModule ++ ".schema " ++ leanStringLiteral vocabularyModule ++ " " ++
+    leanStringLiteral mappingJson ++ "\n" ++
+  "\n" ++
+  "gql% " ++ schemaModule ++ ".schema " ++ operationName ++ " " ++
+    rawStringLiteral document ++ "\n" ++
+  "\n" ++
+  "namespace Demo\n" ++
+  "\n" ++
+  "gql% " ++ schemaModule ++ ".schema " ++ operationName ++ " " ++
+    rawStringLiteral document ++ "\n" ++
+  "\n" ++
+  "end Demo\n" ++
   "\n" ++
   "def main : IO Unit := do\n" ++
   "  let timings ← GqlMacro.expansionTimings\n" ++
@@ -94,6 +130,34 @@ private def checkTimings (what : String) (output : ProcessOutput)
       pure ()
   | _ => throw s!"{what}: expected exactly two parsed timing records, got {parsed.length}"
 
+private def checkCommandTimingRecord (what : String) (pairs : List (String × String))
+    (expectedSchema : String) (expectedCacheHit : Bool) : Except String Unit := do
+  let _ ← expectEq s!"{what}: timing field order and names"
+    (pairs.map (fun pair => pair.1)) expectedTimingKeys
+  let _ ← expectEq s!"{what}: timing form" (← lookupTiming pairs "form") "command"
+  let _ ← expectEq s!"{what}: timing schema constant"
+    (← lookupTiming pairs "schemaConstant") expectedSchema
+  let _ ← expectEq s!"{what}: timing schema cache hit"
+    (← lookupTiming pairs "schemaCacheHit") (if expectedCacheHit then "true" else "false")
+  for key in ["schemaAccessMs", "validationMs", "generationMs", "elaborationMs", "totalMs"] do
+    let value ← lookupTiming pairs key
+    match String.toNat? value with
+    | some _ => pure ()
+    | none => throw s!"{what}: timing field {key}={repr value} is not a Nat"
+  pure ()
+
+private def checkCommandTimings (what : String) (output : ProcessOutput)
+    (expectedSchema : String) : Except String Unit := do
+  let lines := timingLines output
+  let _ ← expectEq s!"{what}: number of expansion timing records" lines.length 2
+  let parsed ← lines.mapM parseTimingLine
+  match parsed with
+  | [first, second] => do
+      let _ ← checkCommandTimingRecord s!"{what} first expansion" first expectedSchema false
+      let _ ← checkCommandTimingRecord s!"{what} second expansion" second expectedSchema true
+      pure ()
+  | _ => throw s!"{what}: expected exactly two parsed timing records, got {parsed.length}"
+
 private def echoTimings (output : ProcessOutput) : IO Unit := do
   for line in timingLines output do
     IO.println line
@@ -116,7 +180,8 @@ private def isSDLImportLine (line : String) : Bool :=
 
 private def closurePaths : List String :=
   ["meta/GqlMacro.lean", "meta/GqlMacro/Timing.lean", "meta/GqlMacro/Schema.lean",
-   "meta/GqlMacro/Diagnostics.lean", "meta/GqlMacro/ToExpr.lean", "meta/GqlMacro/Term.lean"]
+   "meta/GqlMacro/Diagnostics.lean", "meta/GqlMacro/ToExpr.lean", "meta/GqlMacro/Term.lean",
+   "meta/GqlMacro/Registration.lean", "meta/GqlMacro/Command.lean"]
 
 private def checkClosureSource (path source : String) : Except String Unit := do
   let lines := source.splitOn "\n"
@@ -220,6 +285,83 @@ private def checkGm5GitHub : IO (Except String Unit) := do
                                   pure (.ok ())
                 checkInput
 
+private def checkGm5FixtureCommand : IO (Except String Unit) := do
+  match ← readFixture eventOperationPath with
+  | .error message => pure (.error message)
+  | .ok document =>
+      match ← readFixture scalarMappingPath with
+      | .error message => pure (.error message)
+      | .ok mappingJson =>
+          withTempDir fun dir => do
+            match ← compileFixtureSchemaModule dir with
+            | .error message => pure (.error s!"GM5.4: {message}")
+            | .ok _ =>
+                match ← compileVocabularyModule dir with
+                | .error message => pure (.error s!"GM5.4: {message}")
+                | .ok _ =>
+                    let sourceName := "Gm5FixtureCommandConsumer.lean"
+                    let source := commandTimingProgram "FixtureSchema" "GeneratedSchema"
+                      "GetEvent" mappingJson document
+                    match ← writeSource dir sourceName source with
+                    | .error message => pure (.error message)
+                    | .ok () =>
+                        match ← runLeanProgram dir sourceName with
+                        | .error message => pure (.error s!"GM5.4: consumer failed: {message}")
+                        | .ok output =>
+                            match checkCommandTimings "GM5.4" output "FixtureSchema.schema" with
+                            | .error message => pure (.error message)
+                            | .ok () =>
+                                echoTimings output
+                                pure (.ok ())
+
+private def checkGm5GitHubCommand : IO (Except String Unit) := do
+  match ← readFixture githubRepositoryIssuesPath with
+  | .error message => pure (.error message)
+  | .ok document =>
+      match ← readFixture githubScalarsPath with
+      | .error message => pure (.error message)
+      | .ok mappingJson =>
+          withTempDir fun dir => do
+            match ← generateGitHubSchemaModule dir with
+            | .error message => pure (.error s!"GM5.5: {message}")
+            | .ok () =>
+                match ← compileGitHubVocabularyModule dir with
+                | .error message => pure (.error s!"GM5.5: {message}")
+                | .ok _ =>
+                    let sourceName := "Gm5GithubCommandConsumer.lean"
+                    let source := commandTimingProgram "GithubSchema" "GeneratedGitHubSchema"
+                      "RepositoryIssues" mappingJson document
+                    match ← writeSource dir sourceName source with
+                    | .error message => pure (.error message)
+                    | .ok () =>
+                        let checkInput : IO (Except String Unit) := do
+                          let entries ← System.FilePath.readDir dir
+                          let graphqlNames :=
+                            (entries.map fun entry => entry.fileName).filter fun name =>
+                              name.endsWith ".graphql"
+                          match expectTrue
+                              s!"GM5.5: consumer directory contains .graphql input(s): {repr graphqlNames}"
+                              graphqlNames.isEmpty with
+                          | .error message => pure (.error message)
+                          | .ok () =>
+                              let sdlImports :=
+                                (source.splitOn "\n").filter isSDLImportLine
+                              match expectTrue
+                                  s!"GM5.5: consumer source imports an SDL module (matches: {repr sdlImports})"
+                                  (sdlImports.isEmpty && !containsSubstring source "GraphQL.Schema.SDL") with
+                              | .error message => pure (.error message)
+                              | .ok () =>
+                                  match ← runLeanProgram dir sourceName with
+                                  | .error message =>
+                                      pure (.error s!"GM5.5: consumer failed: {message}")
+                                  | .ok output =>
+                                      match checkCommandTimings "GM5.5" output "GithubSchema.schema" with
+                                      | .error message => pure (.error message)
+                                      | .ok () =>
+                                          echoTimings output
+                                          pure (.ok ())
+                        checkInput
+
 private def checkGm5Census : IO (Except String Unit) := do
   match ← checkClosureFiles closurePaths with
   | .error message => pure (.error message)
@@ -236,6 +378,12 @@ def cases : IO (Array CaseResult) := do
     checkGm5GitHub
   let gm53 ← runCase
     "GM5.3 macro closure imports no SDL parser with affirmative control" checkGm5Census
-  pure #[gm51, gm52, gm53]
+  let gm54 ← runCase
+    "GM5.4 fixture schema command expansions report decode miss then cache hit"
+    checkGm5FixtureCommand
+  let gm55 ← runCase
+    "GM5.5 GitHub codec schema command expansions report cache hit without SDL input"
+    checkGm5GitHubCommand
+  pure #[gm51, gm52, gm53, gm54, gm55]
 
 end MacroCheck.C5

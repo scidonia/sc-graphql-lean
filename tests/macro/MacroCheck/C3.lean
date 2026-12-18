@@ -280,6 +280,74 @@ private def checkGm3e : IO (Except String Unit) := do
                                                     IO.println incompleteLineText
                                                     pure (.ok ())
 
+/-! ## GM3f — command-form validation diagnostic -/
+
+private def escapeChar (acc : String) (ch : Char) : String :=
+  match ch with
+  | '\\' => acc ++ "\\\\"
+  | '"' => acc ++ "\\\""
+  | '\n' => acc ++ "\\n"
+  | '\r' => acc ++ "\\r"
+  | '\t' => acc ++ "\\t"
+  | _ => acc.push ch
+
+private def leanStringLiteral (text : String) : String :=
+  "\"" ++ text.toList.foldl escapeChar "" ++ "\""
+
+private def commandFixtureProbeSource (mappingJson document : String) : String :=
+  "import GqlMacro\n" ++
+  "import FixtureSchema\n" ++
+  "import GeneratedSchema\n" ++
+  "\n" ++
+  "gqlSchema FixtureSchema.schema \"GeneratedSchema\" " ++
+    leanStringLiteral mappingJson ++ "\n" ++
+  "\n" ++
+  "gql% FixtureSchema.schema GetEvent r#\"" ++ document ++ "\"#\n"
+
+private def checkGm3f : IO (Except String Unit) := do
+  match ← readFixture scalarMappingPath with
+  | .error message => pure (.error message)
+  | .ok mappingJson =>
+      withTempDir fun dir => do
+        match ← compileFixtureSchemaModule dir with
+        | .error message => pure (.error s!"GM3f: {message}")
+        | .ok _ =>
+            match ← compileVocabularyModule dir with
+            | .error message => pure (.error s!"GM3f: {message}")
+            | .ok _ =>
+                let probeName := "Gm3fProbe.lean"
+                let document :=
+                  "query GetEvent($id: ID!, $since: DateTime, $until: DateTime!) { event(id: $id, since: $since, until: $until) { id noSuchField } }"
+                let probe := commandFixtureProbeSource mappingJson document
+                match ← writeSource dir probeName probe with
+                | .error message => pure (.error message)
+                | .ok () =>
+                    match expectedValidationPositions probe document "noSuchField" with
+                    | .error message => pure (.error s!"GM3f: {message}")
+                    | .ok (gqlColumn, expectedLine, expectedColumn) =>
+                        match ← runLeanFile dir probeName with
+                        | .error message => pure (.error s!"GM3f: probe run failed: {message}")
+                        | .ok output =>
+                            match checkProbeOutput "GM3f" probeName output
+                                "GraphQL validation failed in the field rules (fieldExists)"
+                                ["GraphQL validation failed in the field rules (fieldExists)",
+                                 "noSuchField",
+                                 s!"(GraphQL 1:{gqlColumn})"]
+                                expectedLine expectedColumn with
+                            | .error message => pure (.error message)
+                            | .ok line =>
+                                let text := outputText output
+                                let notGenerated :=
+                                  !containsSubstring text "code generation failed" &&
+                                  !containsSubstring text "generated command failed"
+                                match expectTrue
+                                    s!"GM3f: validation must fail before generation; diagnostic was {repr line}"
+                                    notGenerated with
+                                | .error message => pure (.error message)
+                                | .ok () =>
+                                    IO.println line
+                                    pure (.ok ())
+
 /-! ## Case list -/
 
 def cases : IO (Array CaseResult) := do
@@ -288,6 +356,8 @@ def cases : IO (Array CaseResult) := do
   let gm3c ← runCase "GM3c bad enum value diagnostic" checkGm3c
   let gm3d ← runCase "GM3d parse error diagnostic" checkGm3d
   let gm3e ← runCase "GM3e schema error diagnostics at the schema identifier" checkGm3e
-  pure #[gm3a, gm3b, gm3c, gm3d, gm3e]
+  let gm3f ← runCase
+    "GM3f command-form validation diagnostic maps to Lean source before generation" checkGm3f
+  pure #[gm3a, gm3b, gm3c, gm3d, gm3e, gm3f]
 
 end MacroCheck.C3

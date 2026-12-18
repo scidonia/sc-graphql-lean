@@ -1,19 +1,25 @@
 # Elaboration-time GraphQL quotation macro contract
 
-Boundary: the `GqlMacro` library's term quotation surface — a package consumer writing a temp Lean
-program importing `GqlMacro` and a compiled schema module, elaborating
-`gql% <schemaConstant> r#"..."#` in a term definition, and running the program with `lean --run`
-through the check harness. The same boundary covers compile-failure probes run with `lean`, the
-`GqlMacro.expansionTimings` observation accessor read at program run time, and the macro library
-closure's import and call surface as read from source. Each case writes only into temporary
-directories, reads tracked local fixtures relative to the repository root, and reaches no
-network, model, clock-based assertion, or external service. Scenario cases live in
-`tests/macro/MacroCheck/C1.lean`, `tests/macro/MacroCheck/C3.lean`, and
-`tests/macro/MacroCheck/C5.lean` and are run by the `tests/macro/.lake/build/bin/macro-check`
-executable from the repository root. No mock or fake is used: tracked fixtures
-(`fixtures/codegen/get_event.graphql`, `fixtures/codegen/github_repository_issues.graphql`,
-`fixtures/codegen/github-schema.graphql`, `fixtures/schema-module/FixtureSchema.lean`) and
-generated temp consumer and probe sources supply every input.
+Boundary: the `GqlMacro` library's quotation surface — a package consumer writing a temp Lean
+program importing `GqlMacro`, a compiled schema module, and a generated vocabulary module,
+elaborating `gql% <schemaConstant> r#"..."#` in a term definition, registering a schema constant
+with `gqlSchema <schemaConstant> "<vocabularyModule>" "<scalarMappingJson>"`, and elaborating
+`gql% <schemaConstant> <operationName> r#"..."#` as a command at file root or inside a namespace,
+observed by running the program with `lean --run` through the check harness. The same boundary
+covers compile-failure probes run with `lean`, the `GqlMacro.expansionTimings` observation
+accessor read at program run time, and the macro library closure's import and call surface as
+read from source. Each case writes only into temporary directories, reads tracked local fixtures
+relative to the repository root, and reaches no network, model, clock-based assertion, or
+external service. Scenario cases live in `tests/macro/MacroCheck/C1.lean`,
+`tests/macro/MacroCheck/C2.lean`, `tests/macro/MacroCheck/C3.lean`,
+`tests/macro/MacroCheck/C5.lean`, and `tests/macro/MacroCheck/C6.lean` and are run by the
+`tests/macro/.lake/build/bin/macro-check` executable from the repository root. No mock or fake is
+used: tracked fixtures (`fixtures/codegen/get_event.graphql`,
+`fixtures/codegen/github_repository_issues.graphql`, `fixtures/codegen/github-schema.graphql`,
+`fixtures/schema-module/FixtureSchema.lean`, `fixtures/codegen/GeneratedSchema.lean`,
+`fixtures/codegen/GeneratedGitHubSchema.lean`,
+`fixtures/codegen/scalar-mapping.json`, `fixtures/codegen/github-scalars.json`) and generated temp
+consumer and probe sources supply every input.
 
 ## Focused commands
 
@@ -109,8 +115,13 @@ Equivalent-exposure search under other names at the same base:
   prose about the access shape.
 
 No GraphQL quotation macro, `GqlMacro` library, `gqlSchema` registration, or schema decode cache
-exists at the base under those names or an equivalent name. The intended external boundary is
-absent, so the approved scenarios are checked green on the implemented worktree bytes.
+exists at the base under those names or an equivalent name. The same base observation covers the
+command quotation `gql% <schemaConstant> <operationName> r#"..."#` and registration scenarios
+below: `gqlSchema` and the command form of `gql%` are absent at the nominated base under those
+names and under the equivalent-exposure search above, while the same detector finds the existing
+parser, validator, printer, code generator, and schema/codec modules. The intended external
+boundary is absent, so the approved scenarios are checked green on the implemented worktree
+bytes.
 
 ## Scenarios
 
@@ -148,6 +159,102 @@ Classification: `new surface`. Base observation at
 `cb094e6e896518d04f7d33d662c5087c4f4cda80`: the `GqlMacro` library and `gql%` term syntax are
 absent (`git ls-tree` and `git grep` above), while the same detector finds the existing parser,
 printer, validator, and schema-module fixture.
+
+### GM2a — top-level command quotation elaborates usable generated declarations
+
+Actor: a package consumer running a temp Lean program via `Harness.runLeanProgram` after
+compiling tracked `FixtureSchema` and `GeneratedSchema`.
+
+Boundary: elaboration of the top-level `gqlSchema FixtureSchema.schema "GeneratedSchema"
+"<scalar-mapping JSON as a Lean string literal>"` registration and the command quotation
+`gql% FixtureSchema.schema GetEvent r#"<content of fixtures/codegen/get_event.graphql>"#`,
+observed by `lean --run` exit status and stdout and by use of the generated declarations under
+`Generated_GetEvent`.
+
+Then: the program exits 0 within the 120-second bound and observes usable generated declarations:
+
+1. `Generated_GetEvent.gqlDocument` equals the canonical `get_event.graphql` text:
+
+   ```
+   query GetEvent($id: ID!, $since: DateTime, $until: DateTime!) {
+     event(id: $id, since: $since, until: $until) {
+       id
+       startsAt
+       recordedAt
+       milestones
+     }
+   }
+   ```
+2. A `Generated_GetEvent.GqlVariables_GetEvent` value built with `gql_id := "event-1"`,
+   `gql_since := .omitted`, and `gql_until := "2026-01-01T00:00:00Z"` (the field type is the
+   registered mapped scalar `String`, matching `GeneratedSchema.GqlScalar_DateTime`) encoded
+   through `GqlEncodeVariables_GetEvent` yields `.ok json` whose object member `id` equals
+   `Json.str "event-1"`, member `until` equals `Json.str "2026-01-01T00:00:00Z"`, and member
+   `since` is absent.
+3. `GqlDecode_GetEvent` decodes the envelope
+   `{"data":{"event":{"id":"event-1","startsAt":"2026-01-01T08:00:00Z","recordedAt":"2026-01-05T10:00:00Z","milestones":["2026-02-02T09:00:00Z","2026-03-03T09:00:00Z"]}}}`;
+   response data is present, `event` is present, and the bound fields hold:
+   `gql_id == "event-1"`, `gql_startsAt == "2026-01-01T08:00:00Z"`,
+   `gql_recordedAt == some "2026-01-05T10:00:00Z"`, and
+   `gql_milestones == some #["2026-02-02T09:00:00Z","2026-03-03T09:00:00Z"]`.
+4. `Generated_GetEvent.GqlOperation_GetEvent` returns `.ok`, and
+   `Generated_GetEvent.GqlRequest_GetEvent "event-1" "2026-01-01T00:00:00Z"` returns `.ok` with
+   the default omitted `since`.
+
+The program prints one structured line
+`GM2a documentEq=<bool> encodeEq=<bool> decodeEq=<bool> operationOk=<bool> requestOk=<bool>`;
+the check asserts exit 0 and the exact line with every boolean true. Compiler warnings from
+generated declarations are tolerated and not asserted.
+
+Classification: `new surface`. Base observation: same base as GM1; `gqlSchema`, the command form of
+`gql%`, and the `GqlMacro` library are absent at `cb094e6e896518d04f7d33d662c5087c4f4cda80`, while
+the same detector finds the existing code generator, schema module, and vocabulary fixture.
+
+### GM2b — nested-namespace command quotation, scope restoration, and no leak
+
+Actor: a package consumer running a temp Lean program via `Harness.runLeanProgram` plus
+compile probes run with `lean` via `Harness.runLeanFile` in one temp directory holding compiled
+tracked `FixtureSchema` and `GeneratedSchema`.
+
+Boundary: the same registration followed by
+`gql% FixtureSchema.schema GetEvent r#"<get_event.graphql>"#` elaborated inside `namespace Demo`,
+observed through the positive consumer and the negative and control sources below.
+
+Then:
+
+1. Positive nested consumer: the temp source imports `GqlMacro`, `FixtureSchema`, and
+   `GeneratedSchema`, registers `gqlSchema FixtureSchema.schema "GeneratedSchema"
+   "<scalar-mapping JSON as a Lean string literal>"`, opens `namespace Demo`, expands the
+   `GetEvent` command quotation, declares `def afterNested : Nat := 1` still inside `namespace
+   Demo`, closes `end Demo`, and declares `def afterRoot : Nat := 2` at root. The program asserts
+   `Demo.Generated_GetEvent.gqlDocument` equals the canonical `get_event.graphql` text;
+   constructs and encodes `Demo.Generated_GetEvent.GqlVariables_GetEvent` with the GM2a values and
+   asserts the same bound JSON members; decodes the GM2a envelope via
+   `Demo.Generated_GetEvent.GqlDecode_GetEvent` and asserts the same bound event fields; asserts
+   `Demo.Generated_GetEvent.GqlOperation_GetEvent` returns `.ok`; and asserts
+   `Demo.afterNested == 1` and `afterRoot == 2`, so declarations after the quotation stay in the
+   enclosing `Demo` namespace and the root scope is restored after `end Demo`. It prints
+   `GM2b documentEq=<bool> encodeEq=<bool> decodeEq=<bool> operationOk=<bool> scopeRestored=<bool>`;
+   the check asserts exit 0 and the exact line with every boolean true.
+2. Negative root-leak probe: a temp source imports the same modules, registers at root, expands
+   inside `namespace Demo`, closes `end Demo`, and declares
+   `def leak : String := Generated_GetEvent.gqlDocument`. Compilation exits nonzero with an
+   unknown-identifier diagnostic (`unknownIdentifier`, `Unknown identifier`) naming
+   `Generated_GetEvent`. Affirmative control in the same case: the same source shape with the
+   quotation at root (no `namespace Demo`) and `def sink : String := Generated_GetEvent.gqlDocument`
+   compiles with exit 0.
+3. Negative open-leak probe: a temp source imports the same modules, registers at root, opens
+   `namespace Demo`, expands `GetEvent` inside it, and declares
+   `def openLeak : Type := GqlScalar_DateTime` still inside `namespace Demo` before `end Demo`.
+   Compilation exits nonzero with an unknown-identifier diagnostic (`unknownIdentifier`,
+   `Unknown identifier`) naming `GqlScalar_DateTime`, showing that the generated
+   `open GeneratedSchema` inside `Generated_GetEvent` does not leak into the invoking
+   namespace. Affirmative control in the same case: a temp source importing `GeneratedSchema`,
+   executing `open GeneratedSchema`, and declaring `def sink : Type := GqlScalar_DateTime`
+   compiles with exit 0.
+
+Classification: `new surface`. Base observation: same base as GM1; command quotation and
+`gqlSchema` are absent at `cb094e6e896518d04f7d33d662c5087c4f4cda80`.
 
 ### GM3a — unknown field diagnostic
 
@@ -252,18 +359,46 @@ Classification: `new surface`. Base observation: same base as GM1; the macro sch
 diagnostic surface is absent at `cb094e6e896518d04f7d33d662c5087c4f4cda80`, while the tracked
 `SchemaModule.Facts` and `FixtureSchema` codec modules exist there.
 
+### GM3f — command-form validation failure maps to Lean source before generation
+
+Actor: a package consumer compiling a temp probe source importing `GqlMacro`, compiled
+`FixtureSchema`, and compiled `GeneratedSchema` with `lean`.
+
+Boundary: command elaboration of `gqlSchema FixtureSchema.schema "GeneratedSchema"
+"<scalar-mapping JSON as a Lean string literal>"` followed by a top-level
+`gql% FixtureSchema.schema GetEvent r#"<DOC>"#` with
+`<DOC>` = `query GetEvent($id: ID!, $since: DateTime, $until: DateTime!) { event(id: $id, since: $since, until: $until) { id noSuchField } }`
+on one line. The expected GraphQL column of `noSuchField` in `<DOC>` and the mapped Lean line and
+column of the first byte of `noSuchField` inside the raw-string content are computed
+independently from the probe source bytes (one-based line, zero-based character column as Lean
+reports positions).
+
+Then: compilation exits nonzero; the captured `: error:` diagnostic contains
+`GraphQL validation failed in the field rules (fieldExists)`, `noSuchField`, and
+`(GraphQL 1:<column of noSuchField in DOC>)`; the compiler's `: error:` location for the probe
+file equals the independently computed mapped Lean line and column of the `noSuchField` content
+byte; and the output is the validation diagnostic rather than a code-generation or
+generated-command diagnostic, so validation fails before generation.
+
+Classification: `new surface`. Base observation: same base as GM1; the command form of `gql%` and
+`gqlSchema` registration are absent at `cb094e6e896518d04f7d33d662c5087c4f4cda80`.
+
 ### GM5 — codec schema cache and no SDL parse per expansion
 
-Actor: package consumers running temp Lean programs via `Harness.runLeanProgram` — one over
-compiled tracked `FixtureSchema`, one over a codec `GithubSchema` module generated and compiled
-by `schema-module-gen sdl fixtures/codegen/github-schema.graphql <tmp>/GithubSchema.lean GithubSchema`
-— and a source census of the macro library closure.
+Actor: package consumers running temp Lean programs via `Harness.runLeanProgram` — over compiled
+tracked `FixtureSchema` and compiled `GeneratedSchema` for term and command quotations, and over
+a codec `GithubSchema` module generated and compiled by
+`schema-module-gen sdl fixtures/codegen/github-schema.graphql <tmp>/GithubSchema.lean GithubSchema`
+with compiled `GeneratedGitHubSchema` for term and command quotations — and a source census of
+the macro library closure read with the harness fixture reader.
 
-Boundary: two term quotations of the same schema constant in one elaboration process, with
-`GqlMacro.expansionTimings` printed by the consumer program after elaboration; the generated
-GitHub codec consumer temp directory and source; and the macro closure source files
-`meta/GqlMacro.lean`, `meta/GqlMacro/Timing.lean`, `meta/GqlMacro/Schema.lean`,
-`meta/GqlMacro/Diagnostics.lean`, `meta/GqlMacro/ToExpr.lean`, and `meta/GqlMacro/Term.lean`.
+Boundary: two term quotations and two command quotations of the same schema constant in one
+elaboration process, with `GqlMacro.expansionTimings` printed by the consumer program after
+elaboration; the generated GitHub codec consumer temp directory and source; and the macro
+closure source files `meta/GqlMacro.lean`, `meta/GqlMacro/Timing.lean`,
+`meta/GqlMacro/Schema.lean`, `meta/GqlMacro/Diagnostics.lean`, `meta/GqlMacro/ToExpr.lean`,
+`meta/GqlMacro/Term.lean`, `meta/GqlMacro/Registration.lean`, and
+`meta/GqlMacro/Command.lean`.
 
 Then:
 
@@ -284,12 +419,99 @@ Then:
    `form=term` and `schemaConstant=GithubSchema.schema`, first `schemaCacheHit=false` and second
    `schemaCacheHit=true`, `generationMs=0`, and recorded numeric costs. The tracked SDL is read
    only by the setup generator before the consumer runs.
-3. SDL source census with affirmative control: the six closure files contain no import line for
-   `GraphQL.Schema.SDL` and no `SDL.parse` token; the same detector applied to `meta/Main.lean`
-   finds both `import GraphQL.Schema.SDL` and `GraphQL.Schema.SDL.parse` (line 157), proving the
-   detector catches an existing SDL consumer. No SDL parse is reachable from the macro closure.
+3. SDL source census with affirmative control: the eight closure files listed above contain no
+   import line for `GraphQL.Schema.SDL` and no `SDL.parse` token (including
+   `GraphQL.Schema.SDL.parse`); the same detector applied to `meta/Main.lean` finds both
+   `import GraphQL.Schema.SDL` and `GraphQL.Schema.SDL.parse` (line 157), proving the detector
+   catches an existing SDL consumer. No SDL parse is reachable from the macro closure.
+4. Fixture command cache and costs: a temp program imports `GqlMacro`, `FixtureSchema`, and
+   `GeneratedSchema`, registers `gqlSchema FixtureSchema.schema "GeneratedSchema"
+   "<scalar-mapping JSON as a Lean string literal>"`, expands
+   `gql% FixtureSchema.schema GetEvent r#"<content of fixtures/codegen/get_event.graphql>"#` at
+   top level and again inside `namespace Demo` (two successful command expansions in one
+   process), and prints every timing record in the same ordered format. The check asserts exit 0
+   within 120 seconds, exactly two parsed records in order with both `form=command` and
+   `schemaConstant=FixtureSchema.schema`, first `schemaCacheHit=false` and second
+   `schemaCacheHit=true`, and every cost field (`schemaAccessMs`, `validationMs`, `generationMs`,
+   `elaborationMs`, `totalMs`) parsing as `Nat` and printed without a cost assertion.
+5. GitHub command cache and no SDL input: after `Harness.generateGitHubSchemaModule` and
+   `Harness.compileGitHubVocabularyModule`, a temp program imports `GqlMacro`, `GithubSchema`,
+   and `GeneratedGitHubSchema`, registers `gqlSchema GithubSchema.schema "GeneratedGitHubSchema"
+   "<github-scalars JSON as a Lean string literal>"`, expands
+   `gql% GithubSchema.schema RepositoryIssues r#"<content of fixtures/codegen/github_repository_issues.graphql>"#`
+   at top level and again inside `namespace Demo`, and prints the timing records identically. The
+   check asserts exit 0 within 120 seconds, that the consumer temp directory contains no
+   `.graphql` input and the consumer source imports no SDL module and contains no
+   `GraphQL.Schema.SDL`, exactly two parsed records in order with both `form=command` and
+   `schemaConstant=GithubSchema.schema`, first `schemaCacheHit=false` and second
+   `schemaCacheHit=true`, and every cost field parsing as `Nat` and printed without a cost
+   assertion.
+
+The term observations (1 and 2) and command observations (4 and 5) all hold in the same check;
+no term observation is dropped. Compiler warnings from generated declarations are tolerated on
+exit-0 consumers.
 
 Classification: `new surface`. Base observation at
-`cb094e6e896518d04f7d33d662c5087c4f4cda80`: `GqlMacro.expansionTimings`, `schemaCacheHit`, and
-the `GqlMacro` library are absent (`git grep` above has no match), while the detector finds
-`import GraphQL.Schema.SDL` and `GraphQL.Schema.SDL.parse` in `meta/Main.lean` at the same base.
+`cb094e6e896518d04f7d33d662c5087c4f4cda80`: `GqlMacro.expansionTimings`, `schemaCacheHit`,
+`gqlSchema`, command quotation, and the `GqlMacro` library are absent (`git grep` above has no
+match), while the detector finds `import GraphQL.Schema.SDL` and `GraphQL.Schema.SDL.parse` in
+`meta/Main.lean` at the same base.
+
+### GM6 — GitHub-scale command operation and recorded costs
+
+Actor: a package consumer running a temp Lean program via `Harness.runLeanProgram` after
+generating and compiling the codec `GithubSchema` module with `schema-module-gen` from
+`fixtures/codegen/github-schema.graphql` and compiling tracked `GeneratedGitHubSchema`.
+
+Boundary: the temp program imports `GqlMacro`, `GithubSchema`, and `GeneratedGitHubSchema`,
+registers `gqlSchema GithubSchema.schema "GeneratedGitHubSchema" "<github-scalars JSON as a Lean
+string literal>"`, and expands `gql% GithubSchema.schema RepositoryIssues
+r#"<content of fixtures/codegen/github_repository_issues.graphql>"#` once at file root and once
+inside `namespace Demo`; it uses the generated declarations under `Generated_RepositoryIssues`
+and `Demo.Generated_RepositoryIssues` and reads `GqlMacro.expansionTimings` in `main`.
+
+Then:
+
+1. `lean --run` exits 0 within the 120-second bound; the consumer temp directory contains no
+   `.graphql` input, and the consumer source imports no SDL module and contains no
+   `GraphQL.Schema.SDL` (the tracked SDL is read only by the setup generator).
+2. Output contains exactly two timing records in the ordered format
+   `timing form=<form> schemaConstant=<name> schemaCacheHit=<true|false> schemaAccessMs=<n> validationMs=<n> generationMs=<n> elaborationMs=<n> totalMs=<n>`;
+   both have `form=command` and `schemaConstant=GithubSchema.schema`; the first has
+   `schemaCacheHit=false` and the second `schemaCacheHit=true`; `schemaAccessMs`,
+   `validationMs`, `generationMs`, `elaborationMs`, and `totalMs` all parse as `Nat`, are printed
+   and echoed in the check output, and no cost bound is asserted.
+3. Generated declarations are usable in both namespaces:
+   `Generated_RepositoryIssues.gqlDocument` and `Demo.Generated_RepositoryIssues.gqlDocument` both
+   equal the canonical `github_repository_issues.graphql` operation text (the tracked fixture
+   content without its trailing newline);
+   `Generated_RepositoryIssues.GqlEncodeVariables_RepositoryIssues` encodes variables with
+   `gql_owner := "octo"`, `gql_name := "repo"`, `gql_pageSize := 5`, `gql_after := .omitted`,
+   `gql_orderBy := { gql_direction := .«DESC», gql_field := .«CREATED_AT» }` (using
+   `GeneratedGitHubSchema` constructors), `gql_query := "is:issue"`, and
+   `gql_searchType := .«ISSUE»`; the resulting JSON binds object member `owner` to `Json.str
+   "octo"`, `name` to `Json.str "repo"`, `pageSize` to `Json.num 5`, `orderBy.direction` to
+   `Json.str "DESC"`, `orderBy.field` to `Json.str "CREATED_AT"`, `query` to `Json.str
+   "is:issue"`, `searchType` to `Json.str "ISSUE"`, and has no `after` member. Top-level
+   `Generated_RepositoryIssues.GqlDecode_RepositoryIssues` decodes the envelope
+   `{"data":{"repository":{"id":"R_1","nameWithOwner":"octo/repo","createdAt":"2020-01-01T00:00:00Z","url":"https://github.com/octo/repo","issues":{"pageInfo":{"hasNextPage":true,"endCursor":"cursor-2"},"nodes":[{"__typename":"Issue","id":"I_1","number":7,"title":"First issue","createdAt":"2024-01-02T03:04:05Z","url":"https://github.com/octo/repo/issues/7","author":{"__typename":"User","login":"alice","name":"Alice","createdAt":"2019-05-06T07:08:09Z"}}]}},"search":{"nodes":[]}}}`
+   and binds repository `gql_id == "R_1"`, `gql_nameWithOwner == "octo/repo"`,
+   `gql_createdAt == "2020-01-01T00:00:00Z"`, `gql_url == "https://github.com/octo/repo"`,
+   pageInfo `gql_hasNextPage == true`, `gql_endCursor == some "cursor-2"`, first node Issue
+   `gql_id == "I_1"`, `gql_number == 7`, `gql_title == "First issue"`,
+   `gql_createdAt == "2024-01-02T03:04:05Z"`,
+   `gql_url == "https://github.com/octo/repo/issues/7"`, author user common
+   `gql_login == "alice"`, specific `gql_name == some "Alice"`, and
+   `gql_createdAt == "2019-05-06T07:08:09Z"`;
+   `Demo.Generated_RepositoryIssues.GqlDecode_RepositoryIssues` decodes the same envelope and
+   binds repository `gql_id == "R_1"`; and
+   `Demo.Generated_RepositoryIssues.GqlOperation_RepositoryIssues` returns `.ok`. The program
+   prints one structured line
+   `GM6 documentEq=<bool> encodeEq=<bool> decodeEq=<bool> nestedDecodeEq=<bool> nestedOperationOk=<bool>`;
+   the check asserts exit 0 and the exact line with every boolean true. Compiler warnings from
+   generated declarations are tolerated and not asserted.
+
+Classification: `new surface`. Base observation: same base as GM1; command quotation, `gqlSchema`
+registration, `GqlMacro`, and `GqlMacro.expansionTimings` are absent at
+`cb094e6e896518d04f7d33d662c5087c4f4cda80`, while the same detector finds the existing code
+generator and tracked GitHub fixtures.

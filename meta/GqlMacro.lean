@@ -13,6 +13,8 @@ import GqlMacro.Schema
 import GqlMacro.Diagnostics
 import GqlMacro.ToExpr
 import GqlMacro.Term
+import GqlMacro.Registration
+import GqlMacro.Command
 
 /-!
 # `GqlMacro`
