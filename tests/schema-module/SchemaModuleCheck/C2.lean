@@ -529,15 +529,27 @@ private def checkSm11 : IO (Except String Unit) := do
                               "default-value presence is preserved"
                             let _ ← checkDocstringFragment "SM11 boundary statement" doc
                               "`some .null`"
-                            let _ ← checkDocstringFragment "SM11 access shape" doc "`evalConst`"
+                            let _ ← checkDocstringFragment "SM11 access shape" doc "`gql%`"
                             let _ ← checkDocstringFragment "SM11 access shape" doc
-                              "`FixtureSchema.schema`"
+                              "read the payload string literal"
                             let _ ← checkDocstringFragment "SM11 access shape" doc
                               "`FixtureSchema.encoded`"
+                            let _ ← checkDocstringFragment "SM11 access shape" doc
+                              "decode that payload with `SchemaModule.Facts.decodeFacts`"
+                            let _ ← checkDocstringFragment "SM11 access shape" doc
+                              "key the decode cache on the resolved `FixtureSchema.schema` constant name"
+                            let _ ← checkDocstringFragment "SM11 access shape" doc
+                              "The `schema` definition remains `SchemaModule.Facts.decodeOrEmpty encoded`"
                             let _ ← expectTrue
                               "SM11 positive control: docstring names the access-shape section"
                               (containsSubstring (normalizeWhitespace doc)
                                 "Elaboration-time access shape")
+                            let _ ← expectTrue
+                              "SM11 positive control: same substring detector finds an access-shape fragment"
+                              (containsSubstring (normalizeWhitespace doc) "`gql%`")
+                            let _ ← expectTrue
+                              "SM11 access shape: docstring makes no evalConst claim"
+                              (!(containsSubstring (normalizeWhitespace doc) "evalConst"))
                             pure ()
                           match expectTrue "SM11 positive control: module docstring is non-empty"
                               (!(normalizeWhitespace doc).isEmpty) with

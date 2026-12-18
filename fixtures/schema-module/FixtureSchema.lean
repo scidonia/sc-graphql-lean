@@ -19,12 +19,13 @@ names, implemented interfaces, union members, fields, arguments, type references
 values, input fields with default-value presence, directive definitions, and input-object
 `@oneOf`.
 
-Elaboration-time access shape for the M4 `gql%` macro: evaluate the constant `FixtureSchema.schema`
-with `evalConst` (a `def` of type `GraphQL.Schema.Schema`, so the decode runs once per
-evaluation), and key any decode cache on the constant name `FixtureSchema.schema`, or read
-the `FixtureSchema.encoded` payload string. This module imports only `SchemaModule.Facts`,
-which carries no `Lean` meta dependency, and requires no `maxRecDepth` or `maxHeartbeats`
-option.
+Elaboration-time access shape for the M4 `gql%` macro: resolve the `FixtureSchema.schema`
+constant, read the payload string literal of its sibling `FixtureSchema.encoded`
+constant, and decode that payload with `SchemaModule.Facts.decodeFacts`; key the decode cache on
+the resolved `FixtureSchema.schema` constant name. The `schema` definition remains
+`SchemaModule.Facts.decodeOrEmpty encoded` for consumers. This module imports only
+`SchemaModule.Facts`, which carries no `Lean` meta dependency, and requires no `maxRecDepth` or
+`maxHeartbeats` option.
 -/
 
 namespace FixtureSchema

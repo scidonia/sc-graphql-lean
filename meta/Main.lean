@@ -120,12 +120,13 @@ private def moduleSource (namespaceName payload : String) : String :=
   "names, implemented interfaces, union members, fields, arguments, type references, enum\n" ++
   "values, input fields with default-value presence, directive definitions, and input-object\n" ++
   "`@oneOf`.\n\n" ++
-  "Elaboration-time access shape for the M4 `gql%` macro: evaluate the constant `" ++ namespaceName ++ ".schema`\n" ++
-  "with `evalConst` (a `def` of type `GraphQL.Schema.Schema`, so the decode runs once per\n" ++
-  "evaluation), and key any decode cache on the constant name `" ++ namespaceName ++ ".schema`, or read\n" ++
-  "the `" ++ namespaceName ++ ".encoded` payload string. This module imports only `SchemaModule.Facts`,\n" ++
-  "which carries no `Lean` meta dependency, and requires no `maxRecDepth` or `maxHeartbeats`\n" ++
-  "option.\n" ++
+  "Elaboration-time access shape for the M4 `gql%` macro: resolve the `" ++ namespaceName ++ ".schema`\n" ++
+  "constant, read the payload string literal of its sibling `" ++ namespaceName ++ ".encoded`\n" ++
+  "constant, and decode that payload with `SchemaModule.Facts.decodeFacts`; key the decode cache on\n" ++
+  "the resolved `" ++ namespaceName ++ ".schema` constant name. The `schema` definition remains\n" ++
+  "`SchemaModule.Facts.decodeOrEmpty encoded` for consumers. This module imports only\n" ++
+  "`SchemaModule.Facts`, which carries no `Lean` meta dependency, and requires no `maxRecDepth` or\n" ++
+  "`maxHeartbeats` option.\n" ++
   "-/\n\n" ++
   "namespace " ++ namespaceName ++ "\n\n" ++
   "/-- The encoded validation-facts payload for this pinned schema. -/\n" ++

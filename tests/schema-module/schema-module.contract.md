@@ -410,9 +410,15 @@ documenting `encoded : String`, `decode : Except String GraphQL.Schema.Schema`,
 `schema : GraphQL.Schema.Schema`, the codec calls `SchemaModule.Facts.decodeFacts` and
 `SchemaModule.Facts.decodeOrEmpty`, the boundary statement that descriptions and default-value
 contents are outside the validation-fact surface while default-value presence is preserved with
-the `some .null` placeholder, and the M4 access shape naming `evalConst`, `FixtureSchema.schema`,
-and `FixtureSchema.encoded` (checked after whitespace normalization with positive controls for
-each docstring section).
+the `some .null` placeholder, and the delivered `gql%` elaboration-time access shape: resolve
+`FixtureSchema.schema`, read the payload string literal of its sibling `FixtureSchema.encoded`,
+decode that payload with `SchemaModule.Facts.decodeFacts`, key the decode cache on the resolved
+`FixtureSchema.schema` constant name, and retain `schema` as
+`SchemaModule.Facts.decodeOrEmpty encoded` for consumers. The docstring makes no `evalConst`
+claim, asserted with the same whitespace-normalized substring detector after a positive control
+on a present access-shape fragment, alongside positive controls for each docstring section. This
+docstring-only wording update describes the delivered access shape; the emitted public
+constants and codec bindings are unchanged.
 
 Reachability: `new surface`.
 
