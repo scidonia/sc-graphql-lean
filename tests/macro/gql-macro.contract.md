@@ -6,18 +6,22 @@ elaborating `gql% <schemaConstant> r#"..."#` in a term definition, registering a
 with `gqlSchema <schemaConstant> "<vocabularyModule>" "<scalarMappingJson>"`, and elaborating
 `gql% <schemaConstant> <operationName> r#"..."#` as a command at file root or inside a namespace,
 observed by running the program with `lean --run` through the check harness. The same boundary
-covers compile-failure probes run with `lean`, the `GqlMacro.expansionTimings` observation
-accessor read at program run time, and the macro library closure's import and call surface as
-read from source. Each case writes only into temporary directories, reads tracked local fixtures
-relative to the repository root, and reaches no network, model, clock-based assertion, or
-external service. Scenario cases live in `tests/macro/MacroCheck/C1.lean`,
-`tests/macro/MacroCheck/C2.lean`, `tests/macro/MacroCheck/C3.lean`,
-`tests/macro/MacroCheck/C5.lean`, and `tests/macro/MacroCheck/C6.lean` and are run by the
+covers compile-failure probes run with `lean`, generated-command diagnostic remapping to the
+invoking command source and generated-declaration linter isolation observed by compiling temp
+probes and controls, the `GqlMacro.expansionTimings` observation accessor read at program run
+time, and the macro library closure's import and call surface as read from source. Each case
+writes only into temporary directories, reads tracked local fixtures relative to the repository
+root, and reaches no network, model, clock-based assertion, or external service. Scenario cases
+live in `tests/macro/MacroCheck/C1.lean`, `tests/macro/MacroCheck/C2.lean`,
+`tests/macro/MacroCheck/C3.lean`, `tests/macro/MacroCheck/C4.lean`,
+`tests/macro/MacroCheck/C5.lean`, `tests/macro/MacroCheck/C6.lean`, and
+`tests/macro/MacroCheck/C7.lean` and are run by the
 `tests/macro/.lake/build/bin/macro-check` executable from the repository root. No mock or fake is
 used: tracked fixtures (`fixtures/codegen/get_event.graphql`,
 `fixtures/codegen/github_repository_issues.graphql`, `fixtures/codegen/github-schema.graphql`,
 `fixtures/schema-module/FixtureSchema.lean`, `fixtures/codegen/GeneratedSchema.lean`,
 `fixtures/codegen/GeneratedGitHubSchema.lean`,
+`fixtures/codegen/GeneratedRepositoryIssues.lean`,
 `fixtures/codegen/scalar-mapping.json`, `fixtures/codegen/github-scalars.json`) and generated temp
 consumer and probe sources supply every input.
 
@@ -119,9 +123,14 @@ exists at the base under those names or an equivalent name. The same base observ
 command quotation `gql% <schemaConstant> <operationName> r#"..."#` and registration scenarios
 below: `gqlSchema` and the command form of `gql%` are absent at the nominated base under those
 names and under the equivalent-exposure search above, while the same detector finds the existing
-parser, validator, printer, code generator, and schema/codec modules. The intended external
-boundary is absent, so the approved scenarios are checked green on the implemented worktree
-bytes.
+parser, validator, printer, code generator, and schema/codec modules. The same base observation
+also covers generated-command diagnostic remapping (GM4) and generated-declaration linter
+suppression (GM7): command-quotation elaboration and any generated-command diagnostic or
+linter-isolation behavior are absent at the nominated base under those names and under the
+equivalent-exposure search above, while the same detector finds the existing parser, validator,
+printer, code generator, generated operation fixture, and schema/codec modules. The intended
+external boundary is absent, so the approved scenarios are checked green on the implemented
+worktree bytes.
 
 ## Scenarios
 
@@ -383,6 +392,41 @@ generated-command diagnostic, so validation fails before generation.
 Classification: `new surface`. Base observation: same base as GM1; the command form of `gql%` and
 `gqlSchema` registration are absent at `cb094e6e896518d04f7d33d662c5087c4f4cda80`.
 
+### GM4 — duplicate expansion diagnostic remapped to invoking source
+
+Actor: a package consumer compiling temp probe sources with `lean` via `Harness.runLeanFile` in a
+temp directory holding compiled tracked `FixtureSchema` and `GeneratedSchema`.
+
+Boundary: command elaboration of a probe that imports `GqlMacro`, `FixtureSchema`, and
+`GeneratedSchema`, registers `gqlSchema FixtureSchema.schema "GeneratedSchema"
+"<scalar-mapping JSON as a Lean string literal>"` once, opens `namespace DuplicateNs`, and
+elaborates the same `gql% FixtureSchema.schema GetEvent r#"<content of
+fixtures/codegen/get_event.graphql>"#` command twice in that namespace before `end DuplicateNs`.
+The check locates the second occurrence of the `gql%` command token in the probe source and
+computes its position independently (one-based line, zero-based character column, matching
+`FileMap.toPosition`).
+
+Then:
+
+1. Duplicate probe (second `gql%` unindented): compilation exits nonzero; the output lines
+   containing `: error:` and `has already been declared` are nonempty, at least one names
+   `DuplicateNs.Generated_GetEvent` and `has already been declared`, and every such diagnostic
+   parses to the probe source file and the independently computed line and zero-based column (0)
+   of the second `gql%` token. The combined stdout and stderr contains no `gql-generated`
+   substring.
+2. Indented variant probe: the same source shape with the second `gql%` indented by two leading
+   spaces exits nonzero; every `: error:` line containing `has already been declared` reports the
+   probe file and the independently computed line and zero-based column (2) of the second `gql%`
+   token, and the combined output contains no `gql-generated` substring.
+3. Single-expansion control: the same source shape with one `gql%` expansion compiles exit 0 with
+   no `has already been declared` diagnostic.
+
+Classification: `new surface`. Base observation at
+`cb094e6e896518d04f7d33d662c5087c4f4cda80`: the shared base observation above records the absent
+`GqlMacro` library, command form of `gql%`, and any generated-command diagnostic remapping under
+those names, with the same-detector controls and equivalent-exposure search; the existing code
+generator and generated operation fixture exist at the base. No pre-fix run or cut is recorded.
+
 ### GM5 — codec schema cache and no SDL parse per expansion
 
 Actor: package consumers running temp Lean programs via `Harness.runLeanProgram` — over compiled
@@ -515,3 +559,47 @@ Classification: `new surface`. Base observation: same base as GM1; command quota
 registration, `GqlMacro`, and `GqlMacro.expansionTimings` are absent at
 `cb094e6e896518d04f7d33d662c5087c4f4cda80`, while the same detector finds the existing code
 generator and tracked GitHub fixtures.
+
+### GM7 — no generated-code linter warnings leak, with same-run warning controls
+
+Actor: package consumers compiling temp Lean sources with `lean` via `Harness.runLeanFile` in one
+temp directory after generating and compiling codec `GithubSchema` with `schema-module-gen` from
+`fixtures/codegen/github-schema.graphql` and compiling tracked `GeneratedGitHubSchema`.
+
+Boundary: command elaboration of the GitHub `RepositoryIssues` operation
+(`gql% GithubSchema.schema RepositoryIssues r#"<content of
+fixtures/codegen/github_repository_issues.graphql>"#`) after `gqlSchema GithubSchema.schema
+"GeneratedGitHubSchema" "<github-scalars JSON as a Lean string literal>"`, observed through a
+shared warning scanner collecting every combined stdout and stderr warning diagnostic line
+carrying the `: warning:` header marker (hint lines that merely mention `warning:` are not
+diagnostics). The generated-declaration surface is the GitHub `RepositoryIssues` operation's
+generated declarations, including its generated abstract declarations (`GqlAbstract_5`,
+`GqlAbstract_11`, and their variant-specific objects). Three sources share the same scanner in
+one run:
+
+1. Clean consumer: a temp source importing `GqlMacro`, `GithubSchema`, and
+   `GeneratedGitHubSchema`, registering `gqlSchema GithubSchema.schema "GeneratedGitHubSchema"
+   "<github-scalars JSON as a Lean string literal>"`, elaborating the `RepositoryIssues` command
+   quotation under `set_option linter.missingDocs true in`, and declaring
+   `def gqlGeneratedDoc : String := Generated_RepositoryIssues.gqlDocument`. Compilation exits 0
+   within 120 seconds and the scanner finds zero warning diagnostic lines.
+2. Generated-declaration affirmative control: a temp copy of tracked
+   `fixtures/codegen/GeneratedRepositoryIssues.lean` with `set_option linter.missingDocs true`
+   inserted after its module docstring and immediately before
+   `namespace Generated_RepositoryIssues`, compiled against the compiled `GeneratedGitHubSchema`.
+   Compilation exits 0 and the same scanner finds at least one warning diagnostic line containing
+   `missing doc string` and naming `GqlAbstract_5`.
+3. Combined command-plus-user warning control: a consumer with the same GitHub registration and
+   `RepositoryIssues` command quotation under `set_option linter.missingDocs true in`, followed
+   by `def gqlUnusedControl (gqlUnusedArg : Nat) : Nat := 1` at a source position computed
+   independently from the control bytes, compiles with exit 0 within 120 seconds. The same
+   scanner finds exactly one warning diagnostic line; its `<file>:<line>:<column>: warning:`
+   prefix names the control source file and the independently computed line and zero-based column
+   of the `gqlUnusedArg` binder, and the warning text names `gqlUnusedArg`. No
+   generated-declaration warning is present.
+
+Classification: `new surface`. Base observation at
+`cb094e6e896518d04f7d33d662c5087c4f4cda80`: the shared base observation above records the absent
+`GqlMacro` library, command form of `gql%`, and any generated-declaration linter isolation under
+those names, with the same-detector controls and equivalent-exposure search; the existing code
+generator and tracked GitHub fixtures exist at the base. No pre-fix run or cut is recorded.

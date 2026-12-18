@@ -71,7 +71,9 @@ private def parseGeneratedCommands (source : String) (scope : Scope) :
     let newMessages := nextMessages.toList.drop messages.toList.length
     pstate := nextState
     messages := nextMessages
-    if cmd.hasMissing || !newMessages.isEmpty then
+    let errored := cmd.hasMissing ||
+      newMessages.any fun message => message.severity == MessageSeverity.error
+    if errored then
       let mut details : List String := []
       for message in newMessages do
         details := details ++ [← message.toString]
@@ -82,28 +84,87 @@ private def parseGeneratedCommands (source : String) (scope : Scope) :
     commands := commands.push cmd
   return .error "generated source did not terminate"
 
-/-- Elaborate one generated command, reporting a failure at the invoking command. -/
-private def elabGeneratedCommand (commandStx : Syntax) (cmd : Syntax) : CommandElabM Unit := do
-  try
-    elabCommand cmd
-  catch error =>
-    throwErrorAt commandStx
-      m!"gql%: generated command failed to elaborate: {error.toMessageData}"
+/-- Replace every syntax node's source information with one synthetic source-info value, matching
+Lean's docstring syntax repositioning pattern. -/
+private partial def replaceSourceInfo (sourceInfo : SourceInfo) : Syntax → Syntax
+  | .node _ kind args => .node sourceInfo kind (args.map (replaceSourceInfo sourceInfo))
+  | .ident _ rawVal val preresolved => .ident sourceInfo rawVal val preresolved
+  | .atom _ val => .atom sourceInfo val
+  | .missing => .missing
 
-/-- Elaborate the generated commands into the invoking namespace, restoring the enclosing command
-scope stack even when generated elaboration fails. -/
+/-- Synthetic source information spanning the invoking `gql%` command, in raw byte positions. -/
+private def commandSourceInfo (commandStx : Syntax) : SourceInfo :=
+  match commandStx.getRange? with
+  | some range => .synthetic range.start range.stop true
+  | none => .none
+
+/-- Erase every explicitly set `linter.*` option and disable `linter.all`, so linters evaluating
+their options during generated declaration elaboration see them disabled. -/
+private def disableLinterOptions (opts : Options) : Options := Id.run do
+  let mut disabled := opts
+  let mut linterNames : Array Name := #[]
+  for (name, _) in opts do
+    if (`linter).isPrefixOf name then
+      linterNames := linterNames.push name
+  for name in linterNames do
+    disabled := disabled.erase name
+  return disabled.setBool `linter.all false
+
+/-- New messages in `after` beyond those already in `before`, excluding warnings. -/
+private def newNonWarningMessages (before after : PersistentArray Message) :
+    Array Message :=
+  if after.size < before.size then
+    #[]
+  else
+    ((after.toArray.extract before.size after.size).filter fun message =>
+      message.severity != .warning)
+
+/-- Keep every message already present in `before` and the errors/information newly logged during
+generated command elaboration, dropping new warnings. -/
+private def filterGeneratedWarnings (before after : MessageLog) : MessageLog :=
+  let reportedNew := newNonWarningMessages before.reported after.reported
+  let unreportedNew := newNonWarningMessages before.unreported after.unreported
+  let reported := reportedNew.foldl (fun array message => array.push message) before.reported
+  let unreported :=
+    unreportedNew.foldl (fun array message => array.push message) before.unreported
+  { reported := reported, unreported := unreported, loggedKinds := after.loggedKinds }
+
+/-- Elaborate one generated command, reporting a failure at the invoking command and filtering
+warnings emitted during generated elaboration. -/
+private def elabGeneratedCommand (commandStx : Syntax) (cmd : Syntax) : CommandElabM Unit := do
+  let beforeMessages := (← get).messages
+  let failure? ← try
+      elabCommand cmd
+      pure (none : Option Exception)
+    catch error =>
+      pure (some error)
+  modify fun state =>
+    { state with messages := filterGeneratedWarnings beforeMessages state.messages }
+  match failure? with
+  | none => pure ()
+  | some error =>
+      throwErrorAt commandStx
+        m!"gql%: generated command failed to elaborate: {error.toMessageData}"
+
+/-- Elaborate the generated commands into the invoking namespace with generated source information
+remapped to the invoking command, linters disabled in a temporary command scope, and generated info
+trees disabled. Restore the enclosing scope stack, options, and info-tree state even when
+generated elaboration fails. -/
 private def elabGeneratedCommands (commandStx : Syntax) (commands : Array Syntax) :
     CommandElabM Unit := do
   let savedScopes ← getScopes
-  let restoreScopes : CommandElabM Unit :=
-    modify fun state => { state with scopes := savedScopes }
+  let sourceInfo := commandSourceInfo commandStx
   try
-    for cmd in commands do
-      elabGeneratedCommand commandStx cmd
-  catch error =>
-    restoreScopes
-    throw error
-  restoreScopes
+    match savedScopes with
+    | scope :: rest =>
+        let disabledScope := { scope with opts := disableLinterOptions scope.opts }
+        modify fun state => { state with scopes := disabledScope :: rest }
+    | [] => pure ()
+    withEnableInfoTree false do
+      for cmd in commands do
+        elabGeneratedCommand commandStx (replaceSourceInfo sourceInfo cmd)
+  finally
+    modify fun state => { state with scopes := savedScopes }
 
 syntax (name := gqlCommand) "gql%" ident ident str : command
 
