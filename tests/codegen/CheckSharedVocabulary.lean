@@ -84,16 +84,17 @@ private def runCli (args : Array String) (timeoutMs : Nat := 120000) :
   runBounded codegenExecutable args (some ".") #[] timeoutMs
 
 /-- The `LEAN_PATH` for a spawned `lean` child: the temporary directory, the repository root
-build, and the inherited `LEAN_PATH` entries. -/
+build, the http dependency build, and the inherited `LEAN_PATH` entries. -/
 private def leanPathWith (directory : System.FilePath) : IO String := do
   let current ← IO.currentDir
   let rootBuild := (current.join ".lake/build/lib/lean").toString
+  let httpBuild := (current.join ".lake/packages/http/.lake/build/lib/lean").toString
   let inherited ← IO.getEnv "LEAN_PATH"
   let inheritedParts :=
     match inherited with
     | some value => value.splitOn ":"
     | none => []
-  let parts := [directory.toString, rootBuild] ++ inheritedParts
+  let parts := [directory.toString, rootBuild, httpBuild] ++ inheritedParts
   pure (String.intercalate ":" (parts.filter fun part => !part.isEmpty))
 
 /-- Run the Lean compiler in `directory` with `directory` and the root build on `LEAN_PATH`. -/
@@ -1479,6 +1480,362 @@ private def checkImportedScalarMapping : IO (Except String Unit) := do
     | .error message => return .error message
     | .ok () => pure (.ok ())
 
+/-! ## SV7: builder and Operation binding produce typed requests -/
+
+private def sv7SchemaText : String :=
+  String.intercalate "\n" [
+    "input ProbeInput {",
+    "  value: String!",
+    "}",
+    "enum Choice {",
+    "  A",
+    "  B",
+    "}",
+    "type Result {",
+    "  id: ID!",
+    "  choice: Choice",
+    "  at: Int",
+    "}",
+    "type Query {",
+    "  probe(required: String!, count: Int!, flag: Boolean, input: ProbeInput!, choice: Choice, after: String): Result",
+    "}"
+  ]
+
+private def sv7BuilderOperationText : String :=
+  String.intercalate "\n" [
+    "query BuilderProbe($after: String, $required: String!, $count: Int! = 5, $flag: Boolean, $input: ProbeInput!, $choice: Choice) {",
+    "  probe(required: $required, count: $count, flag: $flag, input: $input, choice: $choice, after: $after) {",
+    "    id",
+    "    choice",
+    "    at",
+    "  }",
+    "}"
+  ]
+
+private def sv7ZeroOperationText : String :=
+  String.intercalate "\n" [
+    "query ZeroProbe {",
+    "  probe(required: \"r\", count: 1, input: { value: \"v\" }) {",
+    "    id",
+    "  }",
+    "}"
+  ]
+
+private def sv7ExpectedBuilderParameters : String :=
+  "(gql_required : String) (gql_input : GqlInput_ProbeInput) (gql_after : GqlPresence (Option String) := .omitted) (gql_count : GqlPresence Int := .omitted) (gql_flag : GqlPresence (Option Bool) := .omitted) (gql_choice : GqlPresence (Option GqlEnum_Choice) := .omitted)"
+
+private def builderProbeConsumerProgram : String :=
+  String.intercalate "\n" [
+    "import GraphQL.Language",
+    "import BuilderVocab",
+    "import GeneratedBuilderProbe",
+    "import GeneratedZeroProbe",
+    "",
+    "open Lean (Json)",
+    "open GraphQL.Response",
+    "open BuilderVocab",
+    "open Generated_BuilderProbe",
+    "",
+    "private def expect (condition : Bool) (message : String) : Except String Unit :=",
+    "  if condition then .ok () else .error message",
+    "",
+    "private def parseJson (label text : String) : Except String Json :=",
+    "  match Json.parse text with",
+    "  | .ok json => .ok json",
+    "  | .error message => .error s!\"{label} is not valid JSON: {message}\"",
+    "",
+    "private def objectMember? (json : Json) (name : String) : Option Json :=",
+    "  (json.getObjVal? name).toOption",
+    "",
+    "private def expectMember (json : Json) (name : String) : Except String Json :=",
+    "  match objectMember? json name with",
+    "  | some value => pure value",
+    "  | none => throw s!\"the encoded variables omit {name}\"",
+    "",
+    "private def expectAbsent (json : Json) (name : String) : Except String Unit :=",
+    "  match objectMember? json name with",
+    "  | none => pure ()",
+    "  | some value => throw s!\"the encoded variables contain {name} = {value.compress}, expected omission\"",
+    "",
+    "private def inputValue : GqlInput_ProbeInput := { gql_value := \"v\" }",
+    "",
+    "private def requiredVariables : GqlVariables_BuilderProbe :=",
+    "  GqlBuildVariables_BuilderProbe \"req\" inputValue",
+    "",
+    "private def explicitVariables : GqlVariables_BuilderProbe :=",
+    "  GqlBuildVariables_BuilderProbe \"req\" inputValue",
+    "    (.present (some \"cursor\")) (.present 7) (.present none) (.present (some .«A»))",
+    "",
+    "private def encodedRequired : Except String Json := do",
+    "  let encoded ← GqlEncodeVariables_BuilderProbe requiredVariables",
+    "  parseJson \"the encoded required-only variables\" encoded.compress",
+    "",
+    "private def encodedExplicit : Except String Json := do",
+    "  let encoded ← GqlEncodeVariables_BuilderProbe explicitVariables",
+    "  parseJson \"the encoded explicit variables\" encoded.compress",
+    "",
+    "private def parsedBuilderDocument : Except String GraphQL.Language.Document :=",
+    "  match GraphQL.Language.parse gqlDocument with",
+    "  | .ok document => .ok document",
+    "  | .error error => .error s!\"gqlDocument did not parse: {error.message}\"",
+    "",
+    "private def expectRequest (label : String)",
+    "    (result : Except GraphQL.Protocol.Operation.OperationError GraphQL.Protocol.Http.Request) :",
+    "    Except String GraphQL.Protocol.Http.Request :=",
+    "  match result with",
+    "  | .error error => .error s!\"{label} failed: {repr error}\"",
+    "  | .ok request => .ok request",
+    "",
+    "private def expectOperation (label : String)",
+    "    (result : Except GraphQL.Protocol.Operation.OperationError",
+    "      (GraphQL.Protocol.Operation.Operation GqlVariables_BuilderProbe)) :",
+    "    Except String (GraphQL.Protocol.Operation.Operation GqlVariables_BuilderProbe) :=",
+    "  match result with",
+    "  | .error error => .error s!\"{label} failed: {repr error}\"",
+    "  | .ok operation => .ok operation",
+    "",
+    "private def checkRequiredOnlyEncoding : Except String Unit := do",
+    "  let json ← encodedRequired",
+    "  let requiredValue ← expectMember json \"required\"",
+    "  let inputJson ← expectMember json \"input\"",
+    "  let inputMember ← expectMember inputJson \"value\"",
+    "  let _ ← expect (requiredValue == Json.str \"req\")",
+    "    s!\"the encoded required was {requiredValue.compress}, expected req\"",
+    "  let _ ← expect (inputMember == Json.str \"v\")",
+    "    s!\"the encoded input.value was {inputMember.compress}, expected v\"",
+    "  let _ ← expectAbsent json \"after\"",
+    "  let _ ← expectAbsent json \"count\"",
+    "  let _ ← expectAbsent json \"flag\"",
+    "  expectAbsent json \"choice\"",
+    "",
+    "private def checkExplicitEncoding : Except String Unit := do",
+    "  let json ← encodedExplicit",
+    "  let afterValue ← expectMember json \"after\"",
+    "  let countValue ← expectMember json \"count\"",
+    "  let flagValue ← expectMember json \"flag\"",
+    "  let choiceValue ← expectMember json \"choice\"",
+    "  let requiredValue ← expectMember json \"required\"",
+    "  let inputJson ← expectMember json \"input\"",
+    "  let inputMember ← expectMember inputJson \"value\"",
+    "  let _ ← expect (afterValue == Json.str \"cursor\")",
+    "    s!\"the encoded after was {afterValue.compress}, expected cursor\"",
+    "  let _ ← expect (countValue == Json.num (7 : Int))",
+    "    s!\"the encoded count was {countValue.compress}, expected 7\"",
+    "  let _ ← expect (flagValue == Json.null)",
+    "    s!\"the encoded flag was {flagValue.compress}, expected null\"",
+    "  let _ ← expect (choiceValue == Json.str \"A\")",
+    "    s!\"the encoded choice was {choiceValue.compress}, expected A\"",
+    "  let _ ← expect (requiredValue == Json.str \"req\")",
+    "    s!\"the encoded required was {requiredValue.compress}, expected req\"",
+    "  expect (inputMember == Json.str \"v\")",
+    "    s!\"the encoded input.value was {inputMember.compress}, expected v\"",
+    "",
+    "private def expectedRequiredJson : Except String Json :=",
+    "  parseJson \"the expected required-only variables\"",
+    "    \"{\\\"required\\\":\\\"req\\\",\\\"input\\\":{\\\"value\\\":\\\"v\\\"}}\"",
+    "",
+    "private def checkRequestDocumentAndName (label : String)",
+    "    (request : GraphQL.Protocol.Http.Request) : Except String Unit := do",
+    "  let expected ← parsedBuilderDocument",
+    "  let _ ← expect (request.document == expected)",
+    "    s!\"{label} carried a document different from the parsed gqlDocument\"",
+    "  expect (request.operationName == some \"BuilderProbe\")",
+    "    s!\"{label} carried operationName {repr request.operationName}, expected some BuilderProbe\"",
+    "",
+    "private def checkRequiredRequest : Except String Unit := do",
+    "  let request ← expectRequest \"the required-only request\"",
+    "    (GqlRequest_BuilderProbe \"req\" inputValue)",
+    "  let _ ← checkRequestDocumentAndName \"the required-only request\" request",
+    "  let variables ← match request.variables with",
+    "    | some variables => pure variables",
+    "    | none => throw \"the required-only request carried no variables\"",
+    "  let expected ← expectedRequiredJson",
+    "  let _ ← expect (variables == expected)",
+    "    s!\"the required-only request variables were {variables.compress}, expected {expected.compress}\"",
+    "  let _ ← expectAbsent variables \"after\"",
+    "  let _ ← expectAbsent variables \"count\"",
+    "  let _ ← expectAbsent variables \"flag\"",
+    "  expectAbsent variables \"choice\"",
+    "",
+    "private def checkPresentNullRequest : Except String Unit := do",
+    "  let request ← expectRequest \"the present-null request\"",
+    "    (GqlRequest_BuilderProbe \"req\" inputValue .omitted .omitted (.present none) .omitted)",
+    "  let _ ← checkRequestDocumentAndName \"the present-null request\" request",
+    "  let variables ← match request.variables with",
+    "    | some variables => pure variables",
+    "    | none => throw \"the present-null request carried no variables\"",
+    "  let flagValue ← expectMember variables \"flag\"",
+    "  let _ ← expect (flagValue == Json.null)",
+    "    s!\"the present-null request flag was {flagValue.compress}, expected null\"",
+    "  let _ ← expectAbsent variables \"after\"",
+    "  let _ ← expectAbsent variables \"count\"",
+    "  expectAbsent variables \"choice\"",
+    "",
+    "private def checkOperationBinding : Except String Unit := do",
+    "  let operation ← expectOperation \"the Operation binding\" GqlOperation_BuilderProbe",
+    "  let expected ← parsedBuilderDocument",
+    "  let _ ← expect (operation.document == expected)",
+    "    \"the Operation binding carried a document different from the parsed gqlDocument\"",
+    "  let _ ← expect (operation.operationName == some \"BuilderProbe\")",
+    "    s!\"the Operation binding carried operationName {repr operation.operationName}, expected some BuilderProbe\"",
+    "  match operation.encodeVariables requiredVariables with",
+    "  | .error message => throw s!\"the Operation binding encoder refused the required variables: {message}\"",
+    "  | .ok encoded => do",
+    "    let json ← parseJson \"the Operation binding encoding\" encoded.compress",
+    "    let expectedJson ← expectedRequiredJson",
+    "    expect (json == expectedJson)",
+    "      s!\"the Operation binding encoded {json.compress}, expected {expectedJson.compress}\"",
+    "",
+    "private def zeroVariables : Generated_ZeroProbe.GqlVariables_ZeroProbe :=",
+    "  Generated_ZeroProbe.GqlBuildVariables_ZeroProbe",
+    "",
+    "private def checkZeroBuilderAndEncoding : Except String Unit := do",
+    "  match Generated_ZeroProbe.GqlEncodeVariables_ZeroProbe zeroVariables with",
+    "  | .error message => throw s!\"the zero-variable encoder refused its variables: {message}\"",
+    "  | .ok encoded => do",
+    "    let json ← parseJson \"the zero-variable encoding\" encoded.compress",
+    "    let expected ← parseJson \"the expected empty variables\" \"{}\"",
+    "    expect (json == expected)",
+    "      s!\"the zero-variable encoding was {json.compress}, expected the empty object\"",
+    "",
+    "private def checkZeroOperationBinding : Except String Unit := do",
+    "  match Generated_ZeroProbe.GqlOperation_ZeroProbe with",
+    "  | .error error => throw s!\"the zero-variable Operation binding failed: {repr error}\"",
+    "  | .ok operation => do",
+    "    let expected ← match GraphQL.Language.parse Generated_ZeroProbe.gqlDocument with",
+    "      | .ok document => pure document",
+    "      | .error error => throw s!\"the zero-variable gqlDocument did not parse: {error.message}\"",
+    "    let _ ← expect (operation.document == expected)",
+    "      \"the zero-variable Operation binding carried a different document\"",
+    "    expect (operation.operationName == some \"ZeroProbe\")",
+    "      s!\"the zero-variable Operation binding carried operationName {repr operation.operationName}, expected some ZeroProbe\"",
+    "",
+    "private def checkZeroRequest : Except String Unit := do",
+    "  match Generated_ZeroProbe.GqlRequest_ZeroProbe with",
+    "  | .error error => throw s!\"the zero-variable request failed: {repr error}\"",
+    "  | .ok request => do",
+    "    let expected ← match GraphQL.Language.parse Generated_ZeroProbe.gqlDocument with",
+    "      | .ok document => pure document",
+    "      | .error error => throw s!\"the zero-variable gqlDocument did not parse: {error.message}\"",
+    "    let _ ← expect (request.document == expected)",
+    "      \"the zero-variable request carried a different document\"",
+    "    let _ ← expect (request.operationName == some \"ZeroProbe\")",
+    "      s!\"the zero-variable request carried operationName {repr request.operationName}, expected some ZeroProbe\"",
+    "    let variables ← match request.variables with",
+    "      | some variables => pure variables",
+    "      | none => throw \"the zero-variable request carried no variables\"",
+    "    let expectedJson ← parseJson \"the expected empty request variables\" \"{}\"",
+    "    expect (variables == expectedJson)",
+    "      s!\"the zero-variable request variables were {variables.compress}, expected the empty object\"",
+    "",
+    "def main : IO Unit := do",
+    "  let checks : List (String × Except String Unit) := [",
+    "    (\"the required-only builder encodes required members and omits optional ones\", checkRequiredOnlyEncoding),",
+    "    (\"the explicit builder encodes optional values and present null\", checkExplicitEncoding),",
+    "    (\"the required-only request carries document, operationName, and variables\", checkRequiredRequest),",
+    "    (\"the request preserves a present null flag and omits omitted members\", checkPresentNullRequest),",
+    "    (\"the Operation binding carries document, operationName, and encoder\", checkOperationBinding),",
+    "    (\"the zero-variable builder encodes the empty variables object\", checkZeroBuilderAndEncoding),",
+    "    (\"the zero-variable Operation binding carries its document and name\", checkZeroOperationBinding),",
+    "    (\"the zero-variable request carries document, operationName, and empty variables\", checkZeroRequest)",
+    "  ]",
+    "  let mut failures := 0",
+    "  for (label, result) in checks do",
+    "    match result with",
+    "    | .ok () => IO.println s!\"ok   {label}\"",
+    "    | .error message =>",
+    "      failures := failures + 1",
+    "      IO.println s!\"FAIL {label}: {message}\"",
+    "  if failures == 0 then",
+    "    IO.println \"all builder-probe assertions passed\"",
+    "  else",
+    "    IO.Process.exit 1"
+  ]
+
+private def checkBuilderProbeRequests : IO (Except String Unit) := do
+  IO.FS.withTempDir fun directory => do
+    let schemaPath := directory / "schema.graphql"
+    let builderOperationPath := directory / "builder_probe.graphql"
+    let zeroOperationPath := directory / "zero_probe.graphql"
+    let vocabularyPath := directory / "BuilderVocab.lean"
+    let builderOperationOutput := directory / "GeneratedBuilderProbe.lean"
+    let zeroOperationOutput := directory / "GeneratedZeroProbe.lean"
+    IO.FS.writeFile schemaPath sv7SchemaText
+    IO.FS.writeFile builderOperationPath sv7BuilderOperationText
+    IO.FS.writeFile zeroOperationPath sv7ZeroOperationText
+    let vocabularyResult ← runCli #[
+      "vocabulary", schemaPath.toString, vocabularyPath.toString, "BuilderVocab"]
+    match expectZero "the builder-probe vocabulary generation" vocabularyResult with
+    | .error message => return .error message
+    | .ok () => pure ()
+    if !(← vocabularyPath.pathExists) then
+      return .error s!"the builder-probe vocabulary CLI exited 0 but wrote no {vocabularyPath}"
+    let builderResult ← runCli #[
+      "operation", schemaPath.toString, builderOperationPath.toString, "BuilderProbe",
+      builderOperationOutput.toString, "BuilderVocab"]
+    match expectZero "the BuilderProbe operation generation" builderResult with
+    | .error message => return .error message
+    | .ok () => pure ()
+    if !(← builderOperationOutput.pathExists) then
+      return .error s!"the BuilderProbe operation CLI exited 0 but wrote no {builderOperationOutput}"
+    let zeroResult ← runCli #[
+      "operation", schemaPath.toString, zeroOperationPath.toString, "ZeroProbe",
+      zeroOperationOutput.toString, "BuilderVocab"]
+    match expectZero "the ZeroProbe operation generation" zeroResult with
+    | .error message => return .error message
+    | .ok () => pure ()
+    if !(← zeroOperationOutput.pathExists) then
+      return .error s!"the ZeroProbe operation CLI exited 0 but wrote no {zeroOperationOutput}"
+    let builderSource ← IO.FS.readFile builderOperationOutput
+    let zeroSource ← IO.FS.readFile zeroOperationOutput
+    let expectedBuilderPrefix : String :=
+      "def GqlBuildVariables_BuilderProbe " ++ sv7ExpectedBuilderParameters ++ " :"
+    let expectedRequestPrefix : String :=
+      "def GqlRequest_BuilderProbe " ++ sv7ExpectedBuilderParameters ++ " :"
+    let sourceChecks : List (Except String Unit) := [
+      expect (hasPrefixLine builderSource expectedBuilderPrefix)
+        "the BuilderProbe builder parameter list does not place gql_required and gql_input first as plain parameters, then gql_after, gql_count, gql_flag, and gql_choice as defaulted GqlPresence parameters",
+      expect (countPrefixLines builderSource "def GqlBuildVariables_BuilderProbe " == 1)
+        s!"the BuilderProbe module declares def GqlBuildVariables_BuilderProbe {countPrefixLines builderSource "def GqlBuildVariables_BuilderProbe "} times, expected once",
+      expect (hasPrefixLine builderSource expectedRequestPrefix)
+        "the BuilderProbe request parameter list does not match the required-first builder parameter order and defaulted presence parameters",
+      expect (countPrefixLines builderSource "def GqlRequest_BuilderProbe " == 1)
+        s!"the BuilderProbe module declares def GqlRequest_BuilderProbe {countPrefixLines builderSource "def GqlRequest_BuilderProbe "} times, expected once",
+      expect (hasLine zeroSource "def GqlBuildVariables_ZeroProbe : GqlVariables_ZeroProbe := {}")
+        "the ZeroProbe module does not declare a no-argument builder returning the empty variables structure",
+      expect (hasLine zeroSource "def GqlOperation_ZeroProbe :")
+        "the ZeroProbe module does not declare a no-argument Operation binding",
+      expect (hasLine zeroSource "def GqlRequest_ZeroProbe :")
+        "the ZeroProbe module does not declare a no-argument request helper"
+    ]
+    match collect sourceChecks with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let vocabularyOlean := directory / "BuilderVocab.olean"
+    match ← compileSource directory vocabularyPath vocabularyOlean with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let builderOlean := directory / "GeneratedBuilderProbe.olean"
+    match ← compileSource directory builderOperationOutput builderOlean with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let zeroOlean := directory / "GeneratedZeroProbe.olean"
+    match ← compileSource directory zeroOperationOutput zeroOlean with
+    | .error message => return .error message
+    | .ok () => pure ()
+    let consumer := directory / "UseBuilderProbe.lean"
+    IO.FS.writeFile consumer builderProbeConsumerProgram
+    match ← runLean directory #["--run", consumer.toString] with
+    | .error message => return .error s!"the builder-probe consumer failed: {message}"
+    | .ok (code, out, err) =>
+      if code != 0 then
+        return .error s!"the builder-probe consumer exited {code}: {out}{err}"
+      let okLines := (out.splitOn "\n").filter fun line => line.startsWith "ok "
+      match expect (okLines.length == 8)
+          s!"the builder-probe consumer printed {okLines.length} ok results, expected 8: {out}{err}" with
+      | .error message => return .error message
+      | .ok () => pure (.ok ())
+
 def main : IO Unit := do
   let checks : List (String × IO (Except String Unit)) := [
     ("SV1 shared vocabulary across two operations", checkSharedVocabulary),
@@ -1491,7 +1848,9 @@ def main : IO Unit := do
     ("SV5 enum above the constructor limit emits a string wrapper",
       checkEnumConstructorWrapper),
     ("SV6 scalar mapping import compiles the generated module",
-      checkImportedScalarMapping)
+      checkImportedScalarMapping),
+    ("SV7 builder and Operation binding produce typed requests",
+      checkBuilderProbeRequests)
   ]
   let mut failures := 0
   for (scenario, check) in checks do

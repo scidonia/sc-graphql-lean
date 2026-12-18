@@ -1,4 +1,6 @@
 import GraphQL.Response
+import GraphQL.Protocol.Operation
+import GraphQL.Protocol.Http
 import GeneratedSchema
 
 /-!
@@ -10,6 +12,7 @@ namespace Generated_GetEventsByList
 
 open Lean (Json)
 open GraphQL.Response
+open GraphQL.Protocol.Operation
 open GeneratedSchema
 
 structure GqlObject_1 where
@@ -68,3 +71,19 @@ def GqlDecode_GetEventsByList (gqlJson : Json) :
   decodeResponse GqlDecodeObject_0 gqlJson
 
 def gqlDocument : String := "query GetEventsByList($ids: [ID!]!, $tags: [String], $matrix: [[Int!]], $statuses: [EventStatus!], $windows: [DateTime!]) {\n  eventsByIds(ids: $ids, tags: $tags, matrix: $matrix, statuses: $statuses, windows: $windows) {\n    id\n  }\n}"
+
+def GqlBuildVariables_GetEventsByList (gql_ids : Array String) (gql_tags : GqlPresence (Option (Array (Option String))) := .omitted) (gql_matrix : GqlPresence (Option (Array (Option (Array Int)))) := .omitted) (gql_statuses : GqlPresence (Option (Array GqlEnum_EventStatus)) := .omitted) (gql_windows : GqlPresence (Option (Array GqlScalar_DateTime)) := .omitted) :
+    GqlVariables_GetEventsByList :=
+  { gql_ids := gql_ids, gql_tags := gql_tags, gql_matrix := gql_matrix, gql_statuses := gql_statuses, gql_windows := gql_windows }
+
+def GqlOperation_GetEventsByList :
+    Except GraphQL.Protocol.Operation.OperationError
+      (GraphQL.Protocol.Operation.Operation GqlVariables_GetEventsByList) :=
+  GraphQL.Protocol.Operation.ofText? (some "GetEventsByList") gqlDocument
+    GqlEncodeVariables_GetEventsByList
+
+def GqlRequest_GetEventsByList (gql_ids : Array String) (gql_tags : GqlPresence (Option (Array (Option String))) := .omitted) (gql_matrix : GqlPresence (Option (Array (Option (Array Int)))) := .omitted) (gql_statuses : GqlPresence (Option (Array GqlEnum_EventStatus)) := .omitted) (gql_windows : GqlPresence (Option (Array GqlScalar_DateTime)) := .omitted) :
+    Except GraphQL.Protocol.Operation.OperationError GraphQL.Protocol.Http.Request := do
+  let operation ← GqlOperation_GetEventsByList
+  GraphQL.Protocol.Operation.request operation
+    (GqlBuildVariables_GetEventsByList gql_ids gql_tags gql_matrix gql_statuses gql_windows)

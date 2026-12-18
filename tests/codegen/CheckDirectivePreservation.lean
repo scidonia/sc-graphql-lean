@@ -226,16 +226,17 @@ private def directiveWithStringArgument (name argument value : String) : Directi
   { name := name, arguments := [{ name := argument, value := .string value }] }
 
 /-- The `LEAN_PATH` for a spawned `lean` child: the temporary directory, the repository root
-build, and the inherited `LEAN_PATH` entries. -/
+build, the http dependency build, and the inherited `LEAN_PATH` entries. -/
 private def leanPathWith (directory : System.FilePath) : IO String := do
   let current ← IO.currentDir
   let rootBuild := (current.join ".lake/build/lib/lean").toString
+  let httpBuild := (current.join ".lake/packages/http/.lake/build/lib/lean").toString
   let inherited ← IO.getEnv "LEAN_PATH"
   let inheritedParts :=
     match inherited with
     | some value => value.splitOn ":"
     | none => []
-  let parts := [directory.toString, rootBuild] ++ inheritedParts
+  let parts := [directory.toString, rootBuild, httpBuild] ++ inheritedParts
   pure (String.intercalate ":" (parts.filter fun part => !part.isEmpty))
 
 /-- Compile a generated module into an olean with a spawned `lean -o`. -/

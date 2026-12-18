@@ -1,4 +1,6 @@
 import GraphQL.Response
+import GraphQL.Protocol.Operation
+import GraphQL.Protocol.Http
 import GeneratedSchema
 
 /-!
@@ -10,6 +12,7 @@ namespace Generated_AnonymousEvent
 
 open Lean (Json)
 open GraphQL.Response
+open GraphQL.Protocol.Operation
 open GeneratedSchema
 
 structure GqlObject_1 where
@@ -45,3 +48,17 @@ def GqlDecode_AnonymousEvent (gqlJson : Json) :
   decodeResponse GqlDecodeObject_0 gqlJson
 
 def gqlDocument : String := "query {\n  event(id: \"e1\", until: \"2024-01-01T00:00:00Z\") {\n    id\n    title\n    status\n  }\n}"
+
+def GqlBuildVariables_AnonymousEvent : GqlVariables_AnonymousEvent := {}
+
+def GqlOperation_AnonymousEvent :
+    Except GraphQL.Protocol.Operation.OperationError
+      (GraphQL.Protocol.Operation.Operation GqlVariables_AnonymousEvent) :=
+  GraphQL.Protocol.Operation.ofText? none gqlDocument
+    GqlEncodeVariables_AnonymousEvent
+
+def GqlRequest_AnonymousEvent :
+    Except GraphQL.Protocol.Operation.OperationError GraphQL.Protocol.Http.Request := do
+  let operation ← GqlOperation_AnonymousEvent
+  GraphQL.Protocol.Operation.request operation
+    GqlBuildVariables_AnonymousEvent

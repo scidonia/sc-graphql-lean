@@ -1,4 +1,6 @@
 import GraphQL.Response
+import GraphQL.Protocol.Operation
+import GraphQL.Protocol.Http
 import GeneratedSubscriptionSchema
 
 /-!
@@ -10,6 +12,7 @@ namespace Generated_EventAdded
 
 open Lean (Json)
 open GraphQL.Response
+open GraphQL.Protocol.Operation
 open GeneratedSubscriptionSchema
 
 structure GqlObject_1 where
@@ -48,3 +51,19 @@ def GqlDecode_EventAdded (gqlJson : Json) :
   decodeResponse GqlDecodeObject_0 gqlJson
 
 def gqlDocument : String := "subscription EventAdded($status: EventStatus!) {\n  eventAdded(status: $status) {\n    id\n    title\n    status\n  }\n}"
+
+def GqlBuildVariables_EventAdded (gql_status : GqlEnum_EventStatus) :
+    GqlVariables_EventAdded :=
+  { gql_status := gql_status }
+
+def GqlOperation_EventAdded :
+    Except GraphQL.Protocol.Operation.OperationError
+      (GraphQL.Protocol.Operation.Operation GqlVariables_EventAdded) :=
+  GraphQL.Protocol.Operation.ofText? (some "EventAdded") gqlDocument
+    GqlEncodeVariables_EventAdded
+
+def GqlRequest_EventAdded (gql_status : GqlEnum_EventStatus) :
+    Except GraphQL.Protocol.Operation.OperationError GraphQL.Protocol.Http.Request := do
+  let operation ← GqlOperation_EventAdded
+  GraphQL.Protocol.Operation.request operation
+    (GqlBuildVariables_EventAdded gql_status)

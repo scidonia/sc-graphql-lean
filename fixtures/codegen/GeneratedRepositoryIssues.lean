@@ -1,4 +1,6 @@
 import GraphQL.Response
+import GraphQL.Protocol.Operation
+import GraphQL.Protocol.Http
 import GeneratedGitHubSchema
 
 /-!
@@ -10,6 +12,7 @@ namespace Generated_RepositoryIssues
 
 open Lean (Json)
 open GraphQL.Response
+open GraphQL.Protocol.Operation
 open GeneratedGitHubSchema
 
 structure GqlObject_3 where
@@ -226,3 +229,19 @@ def GqlDecode_RepositoryIssues (gqlJson : Json) :
   decodeResponse GqlDecodeObject_0 gqlJson
 
 def gqlDocument : String := "query RepositoryIssues($owner: String!, $name: String!, $pageSize: Int!, $after: String, $orderBy: IssueOrder!, $query: String!, $searchType: SearchType!) {\n  repository(owner: $owner, name: $name) {\n    id\n    nameWithOwner\n    createdAt\n    url\n    issues(first: $pageSize, after: $after, orderBy: $orderBy) {\n      pageInfo {\n        hasNextPage\n        endCursor\n      }\n      nodes {\n        __typename\n        id\n        number\n        title\n        createdAt\n        url\n        author {\n          __typename\n          login\n          ... on User {\n            name\n            createdAt\n          }\n          ... on Organization {\n            name\n          }\n          ... on Bot {\n            id\n          }\n        }\n      }\n    }\n  }\n  search(query: $query, type: $searchType, first: 5) {\n    nodes {\n      __typename\n      ... on Issue {\n        id\n        number\n        title\n      }\n      ... on Repository {\n        id\n        nameWithOwner\n      }\n    }\n  }\n}"
+
+def GqlBuildVariables_RepositoryIssues (gql_owner : String) (gql_name : String) (gql_pageSize : Int) (gql_orderBy : GqlInput_IssueOrder) (gql_query : String) (gql_searchType : GqlEnum_SearchType) (gql_after : GqlPresence (Option String) := .omitted) :
+    GqlVariables_RepositoryIssues :=
+  { gql_owner := gql_owner, gql_name := gql_name, gql_pageSize := gql_pageSize, gql_after := gql_after, gql_orderBy := gql_orderBy, gql_query := gql_query, gql_searchType := gql_searchType }
+
+def GqlOperation_RepositoryIssues :
+    Except GraphQL.Protocol.Operation.OperationError
+      (GraphQL.Protocol.Operation.Operation GqlVariables_RepositoryIssues) :=
+  GraphQL.Protocol.Operation.ofText? (some "RepositoryIssues") gqlDocument
+    GqlEncodeVariables_RepositoryIssues
+
+def GqlRequest_RepositoryIssues (gql_owner : String) (gql_name : String) (gql_pageSize : Int) (gql_orderBy : GqlInput_IssueOrder) (gql_query : String) (gql_searchType : GqlEnum_SearchType) (gql_after : GqlPresence (Option String) := .omitted) :
+    Except GraphQL.Protocol.Operation.OperationError GraphQL.Protocol.Http.Request := do
+  let operation ← GqlOperation_RepositoryIssues
+  GraphQL.Protocol.Operation.request operation
+    (GqlBuildVariables_RepositoryIssues gql_owner gql_name gql_pageSize gql_orderBy gql_query gql_searchType gql_after)

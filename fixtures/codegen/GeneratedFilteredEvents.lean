@@ -1,4 +1,6 @@
 import GraphQL.Response
+import GraphQL.Protocol.Operation
+import GraphQL.Protocol.Http
 import GeneratedSchema
 
 /-!
@@ -10,6 +12,7 @@ namespace Generated_GetFilteredEvents
 
 open Lean (Json)
 open GraphQL.Response
+open GraphQL.Protocol.Operation
 open GeneratedSchema
 
 structure GqlObject_1 where
@@ -52,3 +55,19 @@ def GqlDecode_GetFilteredEvents (gqlJson : Json) :
   decodeResponse GqlDecodeObject_0 gqlJson
 
 def gqlDocument : String := "query GetFilteredEvents($filter: EventFilter!, $alt: EventWindow) {\n  filterEvents(filter: $filter, alt: $alt) {\n    id\n    status\n  }\n}"
+
+def GqlBuildVariables_GetFilteredEvents (gql_filter : GqlInput_EventFilter) (gql_alt : GqlPresence (Option GqlInput_EventWindow) := .omitted) :
+    GqlVariables_GetFilteredEvents :=
+  { gql_filter := gql_filter, gql_alt := gql_alt }
+
+def GqlOperation_GetFilteredEvents :
+    Except GraphQL.Protocol.Operation.OperationError
+      (GraphQL.Protocol.Operation.Operation GqlVariables_GetFilteredEvents) :=
+  GraphQL.Protocol.Operation.ofText? (some "GetFilteredEvents") gqlDocument
+    GqlEncodeVariables_GetFilteredEvents
+
+def GqlRequest_GetFilteredEvents (gql_filter : GqlInput_EventFilter) (gql_alt : GqlPresence (Option GqlInput_EventWindow) := .omitted) :
+    Except GraphQL.Protocol.Operation.OperationError GraphQL.Protocol.Http.Request := do
+  let operation ← GqlOperation_GetFilteredEvents
+  GraphQL.Protocol.Operation.request operation
+    (GqlBuildVariables_GetFilteredEvents gql_filter gql_alt)

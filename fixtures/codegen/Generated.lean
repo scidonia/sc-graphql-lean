@@ -1,4 +1,6 @@
 import GraphQL.Response
+import GraphQL.Protocol.Operation
+import GraphQL.Protocol.Http
 import GeneratedSchema
 
 /-!
@@ -10,6 +12,7 @@ namespace Generated_GetUser
 
 open Lean (Json)
 open GraphQL.Response
+open GraphQL.Protocol.Operation
 open GeneratedSchema
 
 structure GqlObject_2 where
@@ -93,3 +96,19 @@ def GqlDecode_GetUser (gqlJson : Json) :
   decodeResponse GqlDecodeObject_0 gqlJson
 
 def gqlDocument : String := "query GetUser($id: ID!, $withNickname: Boolean!, $limit: Int! = 10, $status: String) {\n  user(id: $id) {\n    id\n    displayName: name\n    nickname @include(if: $withNickname)\n    friends {\n      id\n    }\n    ...UserDetail\n  }\n  users(first: $limit, status: $status) {\n    id\n  }\n}\n\nfragment UserDetail on User {\n  displayName: name\n  friends {\n    displayName: name\n  }\n  pal: bestFriend {\n    id\n  }\n}"
+
+def GqlBuildVariables_GetUser (gql_id : String) (gql_withNickname : Bool) (gql_limit : GqlPresence Int := .omitted) (gql_status : GqlPresence (Option String) := .omitted) :
+    GqlVariables_GetUser :=
+  { gql_id := gql_id, gql_withNickname := gql_withNickname, gql_limit := gql_limit, gql_status := gql_status }
+
+def GqlOperation_GetUser :
+    Except GraphQL.Protocol.Operation.OperationError
+      (GraphQL.Protocol.Operation.Operation GqlVariables_GetUser) :=
+  GraphQL.Protocol.Operation.ofText? (some "GetUser") gqlDocument
+    GqlEncodeVariables_GetUser
+
+def GqlRequest_GetUser (gql_id : String) (gql_withNickname : Bool) (gql_limit : GqlPresence Int := .omitted) (gql_status : GqlPresence (Option String) := .omitted) :
+    Except GraphQL.Protocol.Operation.OperationError GraphQL.Protocol.Http.Request := do
+  let operation ← GqlOperation_GetUser
+  GraphQL.Protocol.Operation.request operation
+    (GqlBuildVariables_GetUser gql_id gql_withNickname gql_limit gql_status)

@@ -101,7 +101,8 @@ private partial def awaitPromise {α : Type} (promise : IO.Promise α) (deadline
   awaitPromise promise deadline
 
 private def leanPathEntries : List String :=
-  [".lake/build/lib/lean", "codegen/.lake/build/lib/lean"]
+  [".lake/build/lib/lean", ".lake/packages/http/.lake/build/lib/lean",
+    "codegen/.lake/build/lib/lean"]
 
 private def leanBuildPrerequisite : IO (Except String String) := do
   let root ← IO.currentDir
@@ -116,6 +117,11 @@ private def leanBuildPrerequisite : IO (Except String String) := do
   if !(← responseOlean.pathExists) then
     return .error
       s!"compile prerequisites missing: {responseOlean.toString} does not exist; run `lake build` from the repository root"
+  let httpValueOlean :=
+    pathJoin (pathJoin root ".lake/packages/http/.lake/build/lib/lean") "Http/Value.olean"
+  if !(← httpValueOlean.pathExists) then
+    return .error
+      s!"compile prerequisites missing: {httpValueOlean.toString} does not exist; run `lake build` from the repository root"
   pure (.ok (String.intercalate ":" entries.toList))
 
 private def runLean (workDir : System.FilePath) (sourceName oleanName leanPath : String) :

@@ -22,7 +22,7 @@ response envelope and its variable encoder emits the exact wire JSON for the enu
 
 ## Focused command
 
-- `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckSubscriptionOperation.lean`
+- `LEAN_PATH="$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckSubscriptionOperation.lean`
 
 ### SUB1 — a subscription operation generates like a query through the CLI
 
@@ -42,10 +42,10 @@ companion `GeneratedSubscriptionSchema.lean` vocabulary module from the derived 
 `fixtures/codegen/scalar-mapping.json` and produces `GeneratedOnEventAdded.lean` against
 `GeneratedSubscriptionSchema`; the check compiles `GeneratedSubscriptionSchema.lean` first with
 a spawned `lean -o <tempdir>/GeneratedSubscriptionSchema.olean`, then compiles
-`GeneratedOnEventAdded.lean` with `<tempdir>` on `LEAN_PATH`; and the check writes an embedded
-assertion program importing and opening `GeneratedSubscriptionSchema` into the temporary
-directory and spawns `lean --run` on it with the temporary directory and the repository root
-build on `LEAN_PATH`.
+`GeneratedOnEventAdded.lean` with `<tempdir>`, the root build, and the http dependency build on
+`LEAN_PATH`; and the check writes an embedded assertion program importing and opening
+`GeneratedSubscriptionSchema` into the temporary directory and spawns `lean --run` on it with
+the temporary directory, the repository root build, and the http dependency build on `LEAN_PATH`.
 
 Then: the spawned assertion run exits 0 and prints one `ok` result per assertion; the decoder
 `GqlDecode_OnEventAdded` applied to the response JSON

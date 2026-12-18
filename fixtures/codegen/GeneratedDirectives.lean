@@ -1,4 +1,6 @@
 import GraphQL.Response
+import GraphQL.Protocol.Operation
+import GraphQL.Protocol.Http
 import GeneratedDirectivesSchema
 
 /-!
@@ -10,6 +12,7 @@ namespace Generated_Directives
 
 open Lean (Json)
 open GraphQL.Response
+open GraphQL.Protocol.Operation
 open GeneratedDirectivesSchema
 
 structure GqlObject_2 where
@@ -71,3 +74,19 @@ def GqlDecode_Directives (gqlJson : Json) :
   decodeResponse GqlDecodeObject_0 gqlJson
 
 def gqlDocument : String := "query Directives($showName: Boolean!, $hideId: Boolean!, $withNickname: Boolean!) @trace(label: \"operation\") {\n  user(id: \"u1\") {\n    id @skip(if: $hideId)\n    name @trace(label: \"field\")\n    bestFriend {\n      id\n    }\n    ... on User @trace(label: \"inline\") @include(if: $showName) {\n      aliasName: nickname @skip(if: $hideId)\n    }\n    ...DirectiveFields @trace(label: \"spread\") @include(if: $withNickname)\n  }\n}\n\nfragment DirectiveFields on User @trace(label: \"fragment\") {\n  friends @include(if: $showName) @skip(if: $hideId) {\n    id\n  }\n}"
+
+def GqlBuildVariables_Directives (gql_showName : Bool) (gql_hideId : Bool) (gql_withNickname : Bool) :
+    GqlVariables_Directives :=
+  { gql_showName := gql_showName, gql_hideId := gql_hideId, gql_withNickname := gql_withNickname }
+
+def GqlOperation_Directives :
+    Except GraphQL.Protocol.Operation.OperationError
+      (GraphQL.Protocol.Operation.Operation GqlVariables_Directives) :=
+  GraphQL.Protocol.Operation.ofText? (some "Directives") gqlDocument
+    GqlEncodeVariables_Directives
+
+def GqlRequest_Directives (gql_showName : Bool) (gql_hideId : Bool) (gql_withNickname : Bool) :
+    Except GraphQL.Protocol.Operation.OperationError GraphQL.Protocol.Http.Request := do
+  let operation ← GqlOperation_Directives
+  GraphQL.Protocol.Operation.request operation
+    (GqlBuildVariables_Directives gql_showName gql_hideId gql_withNickname)

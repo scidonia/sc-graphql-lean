@@ -1,4 +1,6 @@
 import GraphQL.Response
+import GraphQL.Protocol.Operation
+import GraphQL.Protocol.Http
 import GeneratedAbstractSchema
 
 /-!
@@ -10,6 +12,7 @@ namespace Generated_GetAbstractTypes
 
 open Lean (Json)
 open GraphQL.Response
+open GraphQL.Protocol.Operation
 open GeneratedAbstractSchema
 
 structure GqlObject_2 where
@@ -131,3 +134,19 @@ def GqlDecode_GetAbstractTypes (gqlJson : Json) :
   decodeResponse GqlDecodeObject_0 gqlJson
 
 def gqlDocument : String := "query GetAbstractTypes($id: ID!, $query: String!) {\n  node(id: $id) {\n    __typename\n    id\n    label\n    ... on AdminUser {\n      adminLevel\n    }\n    ... on GuestUser {\n      guestSince\n    }\n  }\n  search(query: $query) {\n    __typename\n    ... on AdminUser {\n      id\n      adminLevel\n    }\n    ... on Event {\n      id\n      title\n    }\n  }\n}"
+
+def GqlBuildVariables_GetAbstractTypes (gql_id : String) (gql_query : String) :
+    GqlVariables_GetAbstractTypes :=
+  { gql_id := gql_id, gql_query := gql_query }
+
+def GqlOperation_GetAbstractTypes :
+    Except GraphQL.Protocol.Operation.OperationError
+      (GraphQL.Protocol.Operation.Operation GqlVariables_GetAbstractTypes) :=
+  GraphQL.Protocol.Operation.ofText? (some "GetAbstractTypes") gqlDocument
+    GqlEncodeVariables_GetAbstractTypes
+
+def GqlRequest_GetAbstractTypes (gql_id : String) (gql_query : String) :
+    Except GraphQL.Protocol.Operation.OperationError GraphQL.Protocol.Http.Request := do
+  let operation ← GqlOperation_GetAbstractTypes
+  GraphQL.Protocol.Operation.request operation
+    (GqlBuildVariables_GetAbstractTypes gql_id gql_query)

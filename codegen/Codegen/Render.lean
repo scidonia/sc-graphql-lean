@@ -8,7 +8,9 @@ module into one Lean source file that imports and opens that module.
 
 The output order is fixed: the module header, then each object and abstract selection shape with
 its decoder in dependency order, then the variables structure and its encoder, then the response
-entry point, then the `gqlDocument` document text. The shared helpers, enums, input-object
+entry point, then the `gqlDocument` document text, then the positional variables builder, the
+`Operation` binding over `gqlDocument`, and the request helper composed from the binding and the
+builder. The shared helpers, enums, input-object
 structures, and mapped-scalar aliases live in the vocabulary module and are referenced by name.
 The document reconstructs the
 operation definition with its preserved operation directives and selection entries — field
@@ -105,6 +107,8 @@ private def fieldType (field : OutputField) : String :=
 in. -/
 private def header (operation : TypedOperation) (vocabularyModule : String) : List String :=
   [ "import GraphQL.Response"
+  , "import GraphQL.Protocol.Operation"
+  , "import GraphQL.Protocol.Http"
   , s!"import {vocabularyModule}"
   , ""
   , "/-!"
@@ -116,6 +120,7 @@ private def header (operation : TypedOperation) (vocabularyModule : String) : Li
   , ""
   , "open Lean (Json)"
   , "open GraphQL.Response"
+  , "open GraphQL.Protocol.Operation"
   , s!"open {vocabularyModule}"
   , "" ]
 
@@ -486,6 +491,72 @@ private def operationDocumentText (operation : TypedOperation) : String :=
 private def documentBlock (operation : TypedOperation) : List String :=
   [ "", s!"def gqlDocument : String := {stringLiteral (operationDocumentText operation)}" ]
 
+/-- The positional builder parameters in required-first order: every required variable first in
+declaration order, then every defaulted or optional variable in declaration order. -/
+private def builderParameters (operation : TypedOperation) : List InputVariable :=
+  let variables := operation.variables.toList
+  variables.filter (fun input => input.required) ++
+    variables.filter (fun input => !input.required)
+
+/-- The rendered parameter list of the variables builder and the request helper. A required
+variable is a plain undefaulted parameter; a defaulted or optional variable is a `GqlPresence`
+parameter defaulted to `.omitted`. A zero-variable operation has no parameters. -/
+private def builderParameterText (operation : TypedOperation) : String :=
+  let parameters := builderParameters operation
+  if parameters.isEmpty then ""
+  else
+    " " ++ String.intercalate " " (parameters.map fun input =>
+      let name := fieldLabel input.name
+      if input.required then
+        s!"({name} : {inputTypeExpr input.inputType})"
+      else
+        s!"({name} : {variableType input} := .omitted)")
+
+/-- The positional variables builder: all required variables first in declaration order as plain
+undefaulted parameters, then all defaulted or optional variables in declaration order as
+`GqlPresence` parameters defaulted to `.omitted`. -/
+private def builderBlock (operation : TypedOperation) : List String :=
+  let fieldAssignments := operation.variables.toList.map fun input =>
+    s!"{fieldLabel input.name} := {fieldLabel input.name}"
+  let value :=
+    if fieldAssignments.isEmpty then "{}"
+    else "{ " ++ String.intercalate ", " fieldAssignments ++ " }"
+  if operation.variables.isEmpty then
+    [ "", s!"def GqlBuildVariables_{operation.name} : GqlVariables_{operation.name} := {value}" ]
+  else
+    [ ""
+    , s!"def GqlBuildVariables_{operation.name}{builderParameterText operation} :"
+    , s!"    GqlVariables_{operation.name} :="
+    , s!"  {value}" ]
+
+/-- The `Operation` binding over the reconstructed document text and the generated encoder,
+carrying the declared operation name for a named operation and `none` for an anonymous one. -/
+private def operationBlock (operation : TypedOperation) : List String :=
+  let operationName := match operation.declaredName with
+    | some name => s!"(some {stringLiteral name})"
+    | none => "none"
+  [ ""
+  , s!"def GqlOperation_{operation.name} :"
+  , "    Except GraphQL.Protocol.Operation.OperationError"
+  , s!"      (GraphQL.Protocol.Operation.Operation GqlVariables_{operation.name}) :="
+  , s!"  GraphQL.Protocol.Operation.ofText? {operationName} gqlDocument"
+  , s!"    GqlEncodeVariables_{operation.name}" ]
+
+/-- The request helper: takes the same required-first parameter order as the positional builder,
+runs the `Operation` binding, and turns the operation and built variables into a
+`GraphQL.Protocol.Http.Request` through `GraphQL.Protocol.Operation.request`. -/
+private def requestBlock (operation : TypedOperation) : List String :=
+  let arguments := (builderParameters operation).map fun input => fieldLabel input.name
+  let variables :=
+    if arguments.isEmpty then s!"GqlBuildVariables_{operation.name}"
+    else s!"(GqlBuildVariables_{operation.name} {String.intercalate " " arguments})"
+  [ ""
+  , s!"def GqlRequest_{operation.name}{builderParameterText operation} :"
+  , "    Except GraphQL.Protocol.Operation.OperationError GraphQL.Protocol.Http.Request := do"
+  , s!"  let operation ← GqlOperation_{operation.name}"
+  , "  GraphQL.Protocol.Operation.request operation"
+  , s!"    {variables}" ]
+
 /-! ## Declaration order -/
 
 mutual
@@ -553,7 +624,8 @@ def render (operation : TypedOperation) (vocabularyModule : String) : String :=
   let outputs := outputBlocks operation
   let lines :=
     header operation vocabularyModule ++ outputs ++ variablesBlock operation ++
-      entryPoint operation ++ documentBlock operation
+      entryPoint operation ++ documentBlock operation ++ builderBlock operation ++
+      operationBlock operation ++ requestBlock operation
   String.intercalate "\n" lines ++ "\n"
 
 end Codegen

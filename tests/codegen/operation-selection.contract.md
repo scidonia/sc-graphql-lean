@@ -18,7 +18,7 @@ refused with a diagnostic and no output written.
 
 ## Focused command
 
-- `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckOperationSelection.lean`
+- `LEAN_PATH="$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckOperationSelection.lean`
 
 ### ANON1 — an anonymous single-operation document generates under the requested name
 

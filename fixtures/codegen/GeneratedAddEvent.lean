@@ -1,4 +1,6 @@
 import GraphQL.Response
+import GraphQL.Protocol.Operation
+import GraphQL.Protocol.Http
 import GeneratedSchema
 
 /-!
@@ -10,6 +12,7 @@ namespace Generated_AddEvent
 
 open Lean (Json)
 open GraphQL.Response
+open GraphQL.Protocol.Operation
 open GeneratedSchema
 
 structure GqlObject_1 where
@@ -54,3 +57,19 @@ def GqlDecode_AddEvent (gqlJson : Json) :
   decodeResponse GqlDecodeObject_0 gqlJson
 
 def gqlDocument : String := "mutation AddEvent($input: EventWindow!, $title: String!) {\n  createEvent(title: $title, window: $input) {\n    id\n    title\n    startsAt\n    status\n    tags\n  }\n}"
+
+def GqlBuildVariables_AddEvent (gql_input : GqlInput_EventWindow) (gql_title : String) :
+    GqlVariables_AddEvent :=
+  { gql_input := gql_input, gql_title := gql_title }
+
+def GqlOperation_AddEvent :
+    Except GraphQL.Protocol.Operation.OperationError
+      (GraphQL.Protocol.Operation.Operation GqlVariables_AddEvent) :=
+  GraphQL.Protocol.Operation.ofText? (some "AddEvent") gqlDocument
+    GqlEncodeVariables_AddEvent
+
+def GqlRequest_AddEvent (gql_input : GqlInput_EventWindow) (gql_title : String) :
+    Except GraphQL.Protocol.Operation.OperationError GraphQL.Protocol.Http.Request := do
+  let operation ← GqlOperation_AddEvent
+  GraphQL.Protocol.Operation.request operation
+    (GqlBuildVariables_AddEvent gql_input gql_title)

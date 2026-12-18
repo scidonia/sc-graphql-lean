@@ -1,4 +1,6 @@
 import GraphQL.Response
+import GraphQL.Protocol.Operation
+import GraphQL.Protocol.Http
 import GeneratedSchema
 
 /-!
@@ -10,6 +12,7 @@ namespace Generated_GetTournament
 
 open Lean (Json)
 open GraphQL.Response
+open GraphQL.Protocol.Operation
 open GeneratedSchema
 
 structure GqlObject_1 where
@@ -59,3 +62,19 @@ def GqlDecode_GetTournament (gqlJson : Json) :
   decodeResponse GqlDecodeObject_0 gqlJson
 
 def gqlDocument : String := "query GetTournament($status: EventStatus, $requiredStatus: EventStatus!) {\n  events(status: $status, requiredStatus: $requiredStatus) {\n    id\n    status\n    previousStatus\n    statusHistory\n  }\n}"
+
+def GqlBuildVariables_GetTournament (gql_requiredStatus : GqlEnum_EventStatus) (gql_status : GqlPresence (Option GqlEnum_EventStatus) := .omitted) :
+    GqlVariables_GetTournament :=
+  { gql_status := gql_status, gql_requiredStatus := gql_requiredStatus }
+
+def GqlOperation_GetTournament :
+    Except GraphQL.Protocol.Operation.OperationError
+      (GraphQL.Protocol.Operation.Operation GqlVariables_GetTournament) :=
+  GraphQL.Protocol.Operation.ofText? (some "GetTournament") gqlDocument
+    GqlEncodeVariables_GetTournament
+
+def GqlRequest_GetTournament (gql_requiredStatus : GqlEnum_EventStatus) (gql_status : GqlPresence (Option GqlEnum_EventStatus) := .omitted) :
+    Except GraphQL.Protocol.Operation.OperationError GraphQL.Protocol.Http.Request := do
+  let operation ← GqlOperation_GetTournament
+  GraphQL.Protocol.Operation.request operation
+    (GqlBuildVariables_GetTournament gql_requiredStatus gql_status)

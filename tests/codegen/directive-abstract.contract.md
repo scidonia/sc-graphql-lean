@@ -44,7 +44,7 @@ From the repository root of the worktree, after the root and codegen builds
 (`nix develop "path:$PWD" -c lake build` and
 `nix develop "path:$PWD" -c lake -d codegen build`):
 
-- Scenario check: `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckDirectiveAbstract.lean`
+- Scenario check: `LEAN_PATH="$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckDirectiveAbstract.lean`
 
 The check writes the scratch schema, operation, companion `GeneratedVocabulary` module,
 generated module, oleans, and assertion program only into temporary directories; the vocabulary
@@ -57,8 +57,8 @@ the worktree root (repository root). Scenario and fixture paths:
 - Generated-module output: `GeneratedAbstractDirectives.lean` in the case's temporary directory,
   compiled to `GeneratedAbstractDirectives.olean` there
 - Assertion program: `<tempdir>/assertion.lean` run with `lean --run` from that directory with
-  `LEAN_PATH` containing the temporary directory, the repository root build, and inherited
-  entries (the `CheckSubscriptionOperation.lean` compile-and-run mechanics)
+  `LEAN_PATH` containing the temporary directory, the repository root build, the http dependency
+  build, and inherited entries (the `CheckSubscriptionOperation.lean` compile-and-run mechanics)
 
 ## Scenario
 

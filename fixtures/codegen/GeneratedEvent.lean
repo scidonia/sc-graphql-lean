@@ -1,4 +1,6 @@
 import GraphQL.Response
+import GraphQL.Protocol.Operation
+import GraphQL.Protocol.Http
 import GeneratedSchema
 
 /-!
@@ -10,6 +12,7 @@ namespace Generated_GetEvent
 
 open Lean (Json)
 open GraphQL.Response
+open GraphQL.Protocol.Operation
 open GeneratedSchema
 
 structure GqlObject_1 where
@@ -61,3 +64,19 @@ def GqlDecode_GetEvent (gqlJson : Json) :
   decodeResponse GqlDecodeObject_0 gqlJson
 
 def gqlDocument : String := "query GetEvent($id: ID!, $since: DateTime, $until: DateTime!) {\n  event(id: $id, since: $since, until: $until) {\n    id\n    startsAt\n    recordedAt\n    milestones\n  }\n}"
+
+def GqlBuildVariables_GetEvent (gql_id : String) (gql_until : GqlScalar_DateTime) (gql_since : GqlPresence (Option GqlScalar_DateTime) := .omitted) :
+    GqlVariables_GetEvent :=
+  { gql_id := gql_id, gql_since := gql_since, gql_until := gql_until }
+
+def GqlOperation_GetEvent :
+    Except GraphQL.Protocol.Operation.OperationError
+      (GraphQL.Protocol.Operation.Operation GqlVariables_GetEvent) :=
+  GraphQL.Protocol.Operation.ofText? (some "GetEvent") gqlDocument
+    GqlEncodeVariables_GetEvent
+
+def GqlRequest_GetEvent (gql_id : String) (gql_until : GqlScalar_DateTime) (gql_since : GqlPresence (Option GqlScalar_DateTime) := .omitted) :
+    Except GraphQL.Protocol.Operation.OperationError GraphQL.Protocol.Http.Request := do
+  let operation ← GqlOperation_GetEvent
+  GraphQL.Protocol.Operation.request operation
+    (GqlBuildVariables_GetEvent gql_id gql_until gql_since)

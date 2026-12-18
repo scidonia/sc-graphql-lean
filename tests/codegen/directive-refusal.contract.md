@@ -27,7 +27,7 @@ From the repository root of the worktree, after the root and codegen builds
 (`nix develop "path:$PWD" -c lake build` and
 `nix develop "path:$PWD" -c lake -d codegen build`):
 
-- Scenario check: `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckDirectiveRefusal.lean`
+- Scenario check: `LEAN_PATH="$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckDirectiveRefusal.lean`
 
 The check writes derived schemas, scratch operations, and temporary outputs only into temporary
 directories. Repository: the worktree root (repository root). Scenario and fixture paths:

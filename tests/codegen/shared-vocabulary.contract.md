@@ -19,16 +19,16 @@ vocabulary module and reference its shared declarations without redeclaring them
 - Prerequisites: `nix develop "path:$PWD" -c lake build` and
   `nix develop "path:$PWD" -c lake -d codegen build`
 - Run the shared-vocabulary checks:
-  `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckSharedVocabulary.lean`
+  `LEAN_PATH="$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckSharedVocabulary.lean`
 - Compile the tracked vocabulary modules into `<dir>` first, starting with:
-  `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean -o <dir>/GeneratedSchema.olean fixtures/codegen/GeneratedSchema.lean`
+  `LEAN_PATH="$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" nix develop "path:$PWD" -c lean -o <dir>/GeneratedSchema.olean fixtures/codegen/GeneratedSchema.lean`
   and likewise `GeneratedGitHubSchema`, `GeneratedDirectivesSchema`,
   `GeneratedSubscriptionSchema`, and `GeneratedAbstractSchema`.
 - Compile each tracked operation module into `<dir>` with the vocabulary oleans on `LEAN_PATH`:
-  `LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean -o <dir>/GeneratedEvent.olean fixtures/codegen/GeneratedEvent.lean`
+  `LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" nix develop "path:$PWD" -c lean -o <dir>/GeneratedEvent.olean fixtures/codegen/GeneratedEvent.lean`
   and likewise each of the fourteen operation modules.
-- Run each existing check with `<dir>` and the root build on `LEAN_PATH`:
-  `LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckEvent.lean`
+- Run each existing check with `<dir>`, the root build, and the http dependency build on `LEAN_PATH`:
+  `LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckEvent.lean`
   and likewise every `tests/codegen/Check*.lean` file except `CheckSharedVocabulary.lean`.
   The vocabulary modules are `fixtures/codegen/GeneratedSchema.lean`,
   `GeneratedGitHubSchema.lean`, `GeneratedDirectivesSchema.lean`,
@@ -133,7 +133,8 @@ commands for `GeneratedSchema` (with `scalar-mapping.json`), `GeneratedDirective
 inline abstract schema text), the reachability-limited command for `GeneratedGitHubSchema` from
 SV2, and the `operation` subcommand for the fourteen tracked operation modules against their
 expected vocabulary modules. The five vocabulary modules are compiled first into one temporary
-directory, then the fourteen operation modules with that directory on `LEAN_PATH`.
+directory, then the fourteen operation modules with that directory, the root build, and the http
+dependency build on `LEAN_PATH`.
 
 Then: all nineteen modules regenerate byte-identically across the two runs and match the tracked
 files; all compile and produce their oleans; the shared-declaration scan finds no declaration in
@@ -166,9 +167,9 @@ schema declaring `BigEnum` with 245 values (`V_1` … `V_245`), `EdgeEnum` with 
 scalar mapping; then writes `GeneratedEnumProbe.lean` for operation
 `query EnumProbe($big: BigEnum!, $edge: EdgeEnum!, $small: SmallEnum!) { probe(big: $big, edge: $edge, small: $small) }`
 against `EnumVocab`. The vocabulary module is compiled first and the operation module second
-into the temporary directory with the root build on `LEAN_PATH`, and an embedded Lean consumer
-program imports both modules and exercises the generated public enum, variables, encode, and
-decode declarations.
+into the temporary directory with the root build and the http dependency build on `LEAN_PATH`,
+and an embedded Lean consumer program imports both modules and exercises the generated public
+enum, variables, encode, and decode declarations.
 
 Then: both modules compile with no constructor-limit error; the vocabulary source contains
 `structure GqlEnum_BigEnum where`, `  raw : String`, `deriving Repr, BEq` as the contiguous
@@ -214,8 +215,8 @@ with a mapping entry `{"name":"DateTime","leanType":"TestScalars.Timestamp","dec
 A temporary `TestScalars.lean` module defines `TestScalars.Timestamp` (a structure carrying
 `millis : Int`), `decodeTimestamp` reading an integral JSON number, and `encodeTimestamp`
 writing one; it is compiled first into the temporary directory. The vocabulary and operation
-modules are compiled next with the temporary directory and the root build on `LEAN_PATH`, and
-an embedded Lean consumer program imports `TestScalars`, `ImportedVocab`, and
+modules are compiled next with the temporary directory, the root build, and the http dependency
+build on `LEAN_PATH`, and an embedded Lean consumer program imports `TestScalars`, `ImportedVocab`, and
 `GeneratedProbeEvent` and exercises the generated public declarations. Three refusal mappings
 run into fresh temporary outputs with the same schema: one adding an unknown member `bogus`,
 one with `"import":"9Bad.Module"`, and one with `"import":7`.
@@ -251,3 +252,58 @@ control: the base CLI accepts a four-member mapping (exit 0, output written) and
 mapping carrying `"import"` with exit 1, no output, and the single stderr line
 `error: scalar mapping entry 0 has unknown member(s): import`. No pre-fix red is reconstructed;
 the generated vocabulary and operation modules are pinned green on the final bytes.
+
+### SV7 — Builder and Operation binding produce typed requests
+
+Boundary action: the CLI writes schema-wide vocabulary `BuilderVocab` and operation modules
+`GeneratedBuilderProbe` and `GeneratedZeroProbe` from a scratch schema declaring
+`input ProbeInput { value: String! }`, `enum Choice { A B }`,
+`type Result { id: ID!, choice: Choice, at: Int }`, and
+`type Query { probe(required: String!, count: Int!, flag: Boolean, input: ProbeInput!, choice: Choice, after: String): Result }`.
+The `BuilderProbe` operation declares `$after: String` before the required `$required: String!`,
+with defaulted non-null `$count: Int! = 5`, nullable `$flag: Boolean`, required `$input: ProbeInput!`,
+and nullable `$choice: Choice`, selecting
+`probe(required: $required, count: $count, flag: $flag, input: $input, choice: $choice, after: $after) { id choice at }`.
+The `ZeroProbe` operation has no variables and selects
+`probe(required: "r", count: 1, input: { value: "v" }) { id }`. The three modules are compiled in
+order with the temporary directory, the repository root build, and the http dependency build on
+`LEAN_PATH`, and an embedded Lean consumer program imports `GraphQL.Language`, `BuilderVocab`,
+`GeneratedBuilderProbe`, and `GeneratedZeroProbe` and calls the generated public declarations.
+
+Then: `GqlBuildVariables_BuilderProbe` and `GqlRequest_BuilderProbe` have the parameter prefix
+`(gql_required : String) (gql_input : GqlInput_ProbeInput) (gql_after : GqlPresence (Option String) := .omitted) (gql_count : GqlPresence Int := .omitted) (gql_flag : GqlPresence (Option Bool) := .omitted) (gql_choice : GqlPresence (Option GqlEnum_Choice) := .omitted)`,
+each declared once; the `ZeroProbe` module declares
+`def GqlBuildVariables_ZeroProbe : GqlVariables_ZeroProbe := {}`, and no-argument
+`GqlOperation_ZeroProbe` and `GqlRequest_ZeroProbe`; the required-only builder call
+`GqlBuildVariables_BuilderProbe "req" { gql_value := "v" }` encodes `required` `"req"` and
+`input.value` `"v"` while omitting `after`, `count`, `flag`, and `choice` (with those required
+members found by the same member-lookup detector as the control); the explicit optional call
+with `(.present (some "cursor")) (.present 7) (.present none) (.present (some .«A»))` encodes
+`after` `"cursor"`, `count` `7`, `flag` JSON `null`, and `choice` `"A"` together with
+`required` and `input`; the required-only request returns `.ok` with a
+`GraphQL.Protocol.Http.Request` whose `document` equals the document parsed from `gqlDocument`,
+whose `operationName` is `some "BuilderProbe"`, and whose `variables` equal the expected
+required-only JSON and omit the four optional members; the request with `.omitted .omitted (.present none) .omitted`
+preserves `flag` as JSON `null` while omitting `after`, `count`, and `choice`; `GqlOperation_BuilderProbe`
+returns `.ok` with the same document and operation name and an encoder that produces the expected
+required-only JSON for the built variables; and the zero-variable builder, binding, and request
+have no parameters, return the empty variables object `{}`, and carry the parsed `gqlDocument`
+document and `some "ZeroProbe"`.
+
+Classification: `new surface`. Base observation at `3337a828d45904dac0425d131cb04ce8d614233c`
+confirmed in an isolated `git archive 3337a828d45904dac0425d131cb04ce8d614233c | tar -x` copy:
+`grep -rnE 'GqlBuildVariables_|GqlOperation_|GqlRequest_' codegen fixtures/codegen` exits 1 with
+no matches; `grep -rnE 'Protocol\.Operation|Protocol\.Http' codegen fixtures/codegen` exits 1
+with no matches; `grep -rnE 'ofText\?|Operation\.request' codegen fixtures/codegen` exits 1 with
+no matches; `grep -rnE '^import GraphQL\.Protocol' fixtures/codegen` exits 1 with no matches; and
+the equivalent-exposure search
+`grep -rnEi 'builder|operation binding|request helper|GqlBuildVariables|GqlRequest_|Protocol\.Operation|Protocol\.Http' codegen fixtures/codegen`
+exits 1 with no matches. Base `codegen/Codegen/Render.lean` declares `def render (operation : TypedOperation) : String`
+at `:848` and only `variablesBlock` at `:572`, `entryPoint` at `:590`, and `documentBlock` at
+`:782`, with no `builderBlock`, `operationBlock`, `requestBlock`, or `renderVocabulary`
+(`codegen/Codegen/Vocabulary.lean` is absent). Same-detector control: the base tracked fixtures
+contain 14 `def GqlEncodeVariables_` declarations (from `fixtures/codegen/Generated.lean:95` and
+`GeneratedUserCard.lean:92`) and 14 `def gqlDocument` declarations (including
+`Generated.lean:116` and `GeneratedUserCard.lean:107`), found by the same grep detector. No
+pre-fix red is reconstructed and no cut is staged; the generated modules and consumer are pinned
+green on the final bytes.

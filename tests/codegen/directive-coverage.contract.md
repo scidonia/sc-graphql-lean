@@ -25,13 +25,13 @@ From the repository root of the worktree, after the root and codegen builds
 `nix develop "path:$PWD" -c lake -d codegen build`):
 
 - Compile the tracked shared vocabulary module into a temporary directory:
-  `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean -o <dir>/GeneratedDirectivesSchema.olean fixtures/codegen/GeneratedDirectivesSchema.lean`
+  `LEAN_PATH="$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" nix develop "path:$PWD" -c lean -o <dir>/GeneratedDirectivesSchema.olean fixtures/codegen/GeneratedDirectivesSchema.lean`
 - Compile the tracked generated module into that directory:
-  `LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean -o <dir>/GeneratedDirectives.olean fixtures/codegen/GeneratedDirectives.lean`
+  `LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" nix develop "path:$PWD" -c lean -o <dir>/GeneratedDirectives.olean fixtures/codegen/GeneratedDirectives.lean`
 - Run the tracked pair check:
-  `LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckDirectives.lean`
+  `LEAN_PATH="<dir>:$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/CheckDirectives.lean`
 - Tracked-module enumeration and compile check:
-  `LEAN_PATH="$PWD/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/Check.lean`
+  `LEAN_PATH="$PWD/.lake/build/lib/lean:$PWD/.lake/packages/http/.lake/build/lib/lean" nix develop "path:$PWD" -c lean --run tests/codegen/Check.lean`
 
 Repository: the worktree root (repository root).
 

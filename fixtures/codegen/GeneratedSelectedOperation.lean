@@ -1,4 +1,6 @@
 import GraphQL.Response
+import GraphQL.Protocol.Operation
+import GraphQL.Protocol.Http
 import GeneratedSchema
 
 /-!
@@ -10,6 +12,7 @@ namespace Generated_SelectedOperation
 
 open Lean (Json)
 open GraphQL.Response
+open GraphQL.Protocol.Operation
 open GeneratedSchema
 
 structure GqlObject_1 where
@@ -43,3 +46,17 @@ def GqlDecode_SelectedOperation (gqlJson : Json) :
   decodeResponse GqlDecodeObject_0 gqlJson
 
 def gqlDocument : String := "query SelectedOperation {\n  event(id: \"e1\", until: \"2024-01-01T00:00:00Z\") {\n    id\n    title\n  }\n}"
+
+def GqlBuildVariables_SelectedOperation : GqlVariables_SelectedOperation := {}
+
+def GqlOperation_SelectedOperation :
+    Except GraphQL.Protocol.Operation.OperationError
+      (GraphQL.Protocol.Operation.Operation GqlVariables_SelectedOperation) :=
+  GraphQL.Protocol.Operation.ofText? (some "SelectedOperation") gqlDocument
+    GqlEncodeVariables_SelectedOperation
+
+def GqlRequest_SelectedOperation :
+    Except GraphQL.Protocol.Operation.OperationError GraphQL.Protocol.Http.Request := do
+  let operation ← GqlOperation_SelectedOperation
+  GraphQL.Protocol.Operation.request operation
+    GqlBuildVariables_SelectedOperation

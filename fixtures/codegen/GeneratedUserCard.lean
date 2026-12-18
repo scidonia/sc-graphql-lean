@@ -1,4 +1,6 @@
 import GraphQL.Response
+import GraphQL.Protocol.Operation
+import GraphQL.Protocol.Http
 import GeneratedSchema
 
 /-!
@@ -10,6 +12,7 @@ namespace Generated_GetUserCard
 
 open Lean (Json)
 open GraphQL.Response
+open GraphQL.Protocol.Operation
 open GeneratedSchema
 
 structure GqlObject_2 where
@@ -84,3 +87,19 @@ def GqlDecode_GetUserCard (gqlJson : Json) :
   decodeResponse GqlDecodeObject_0 gqlJson
 
 def gqlDocument : String := "query GetUserCard($id: ID!, $withNickname: Boolean!, $limit: Int! = 10) {\n  user(id: $id) {\n    ...UserCard(withNickname: true)\n  }\n  users(first: $limit) {\n    ...UserCard(withNickname: $withNickname, showName: false)\n  }\n}\n\nfragment UserCard($withNickname: Boolean! = false, $showName: Boolean! = true) on User {\n  id\n  name @include(if: $showName)\n  nickname @skip(if: $withNickname)\n  ...UserDetails(showFriends: $withNickname)\n}\n\nfragment UserDetails($showFriends: Boolean! = false, $includeId: Boolean! = true) on User {\n  id @include(if: $includeId)\n  friends @include(if: $showFriends) {\n    id\n  }\n}"
+
+def GqlBuildVariables_GetUserCard (gql_id : String) (gql_withNickname : Bool) (gql_limit : GqlPresence Int := .omitted) :
+    GqlVariables_GetUserCard :=
+  { gql_id := gql_id, gql_withNickname := gql_withNickname, gql_limit := gql_limit }
+
+def GqlOperation_GetUserCard :
+    Except GraphQL.Protocol.Operation.OperationError
+      (GraphQL.Protocol.Operation.Operation GqlVariables_GetUserCard) :=
+  GraphQL.Protocol.Operation.ofText? (some "GetUserCard") gqlDocument
+    GqlEncodeVariables_GetUserCard
+
+def GqlRequest_GetUserCard (gql_id : String) (gql_withNickname : Bool) (gql_limit : GqlPresence Int := .omitted) :
+    Except GraphQL.Protocol.Operation.OperationError GraphQL.Protocol.Http.Request := do
+  let operation ← GqlOperation_GetUserCard
+  GraphQL.Protocol.Operation.request operation
+    (GqlBuildVariables_GetUserCard gql_id gql_withNickname gql_limit)

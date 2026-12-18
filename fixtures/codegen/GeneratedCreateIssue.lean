@@ -1,4 +1,6 @@
 import GraphQL.Response
+import GraphQL.Protocol.Operation
+import GraphQL.Protocol.Http
 import GeneratedGitHubSchema
 
 /-!
@@ -10,6 +12,7 @@ namespace Generated_CreateIssue
 
 open Lean (Json)
 open GraphQL.Response
+open GraphQL.Protocol.Operation
 open GeneratedGitHubSchema
 
 structure GqlObject_2 where
@@ -62,3 +65,19 @@ def GqlDecode_CreateIssue (gqlJson : Json) :
   decodeResponse GqlDecodeObject_0 gqlJson
 
 def gqlDocument : String := "mutation CreateIssue($input: CreateIssueInput!) {\n  createIssue(input: $input) {\n    clientMutationId\n    issue {\n      id\n      number\n      title\n      url\n      createdAt\n    }\n  }\n}"
+
+def GqlBuildVariables_CreateIssue (gql_input : GqlInput_CreateIssueInput) :
+    GqlVariables_CreateIssue :=
+  { gql_input := gql_input }
+
+def GqlOperation_CreateIssue :
+    Except GraphQL.Protocol.Operation.OperationError
+      (GraphQL.Protocol.Operation.Operation GqlVariables_CreateIssue) :=
+  GraphQL.Protocol.Operation.ofText? (some "CreateIssue") gqlDocument
+    GqlEncodeVariables_CreateIssue
+
+def GqlRequest_CreateIssue (gql_input : GqlInput_CreateIssueInput) :
+    Except GraphQL.Protocol.Operation.OperationError GraphQL.Protocol.Http.Request := do
+  let operation ← GqlOperation_CreateIssue
+  GraphQL.Protocol.Operation.request operation
+    (GqlBuildVariables_CreateIssue gql_input)
