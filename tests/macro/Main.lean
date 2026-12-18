@@ -6,6 +6,7 @@ import MacroCheck.C4
 import MacroCheck.C5
 import MacroCheck.C6
 import MacroCheck.C7
+import MacroCheck.C9
 
 /-!
 # The gql-macro check executable
@@ -15,7 +16,7 @@ it drives temporary consumer and compile-failure probes over the tracked fixture
 vocabulary modules, and codegen fixtures, exercising both `gql%` quotation forms, `gqlSchema`
 registration, schema caching and timing, generated diagnostics, and linter isolation.
 
-The executable gathers the case arrays exported by the seven scenario modules and calls
+The executable gathers the case arrays exported by the eight scenario modules and calls
 `reportCases`, which prints one result line per case and exits nonzero when any case failed. Each
 scenario module defines `namespace MacroCheck.C<n>` and exports `def cases : IO (Array CaseResult)`:
 
@@ -29,11 +30,17 @@ scenario module defines `namespace MacroCheck.C<n>` and exports `def cases : IO 
 - `MacroCheck.C4` - duplicate expansion diagnostics remapped to the invoking command, with an
   indented variant and a single-expansion control (GM4).
 - `MacroCheck.C5` - fixture and GitHub codec schema cache-hit sequences, phase timing records,
-  and the macro closure's no-SDL-parse source census (GM5.1-GM5.5).
+  clearing recorded reports with `GqlMacro.clearExpansionTimings`, and the macro closure's
+  no-SDL-parse source census (GM5.1-GM5.6).
 - `MacroCheck.C6` - GitHub-scale `RepositoryIssues` command expansion at root and in a nested
   namespace, with generated declaration use and recorded costs (GM6).
 - `MacroCheck.C7` - no generated-code linter warning leakage under `linter.missingDocs`, with
   generated-declaration and user-declaration warning controls (GM7).
+- `MacroCheck.C9` - refusal probes for duplicate and missing `gqlSchema` registration, invalid
+  vocabulary module names, malformed scalar-mapping JSON shape and members, scalar-mapping
+  `import` member and module-name errors, non-raw document literals in both quotation forms,
+  `Codegen.buildOperation` failure, and a missing vocabulary import during generated-command
+  elaboration, all reported at documented Lean source positions (GM8a-GM8h).
 
 `MacroCheck.Harness` compiles the tracked schema and vocabulary fixtures into a temporary
 directory, generates and compiles the GitHub codec module with the `meta` package's
@@ -63,4 +70,5 @@ def main : IO UInt32 := do
   let c5 ← MacroCheck.C5.cases
   let c6 ← MacroCheck.C6.cases
   let c7 ← MacroCheck.C7.cases
-  reportCases (c1 ++ c2 ++ c3 ++ c4 ++ c5 ++ c6 ++ c7)
+  let c9 ← MacroCheck.C9.cases
+  reportCases (c1 ++ c2 ++ c3 ++ c4 ++ c5 ++ c6 ++ c7 ++ c9)

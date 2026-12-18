@@ -7,15 +7,20 @@ with `gqlSchema <schemaConstant> "<vocabularyModule>" "<scalarMappingJson>"`, an
 `gql% <schemaConstant> <operationName> r#"..."#` as a command at file root or inside a namespace,
 observed by running the program with `lean --run` through the check harness. The same boundary
 covers compile-failure probes run with `lean`, generated-command diagnostic remapping to the
-invoking command source and generated-declaration linter isolation observed by compiling temp
-probes and controls, the `GqlMacro.expansionTimings` observation accessor read at program run
-time, and the macro library closure's import and call surface as read from source. Each case
+invoking command source, generated-declaration linter isolation observed by compiling temp
+probes and controls, the advertised refusal diagnostics for duplicate and missing `gqlSchema`
+registration, invalid vocabulary module names, malformed scalar-mapping JSON shape and members,
+scalar-mapping `import` members, non-raw document literals in both quotation forms,
+`Codegen.buildOperation` failures, and missing vocabulary imports during generated-command
+elaboration, the `GqlMacro.expansionTimings` and `GqlMacro.clearExpansionTimings` observation
+accessors read at program run time, and the macro library closure's import and call surface as
+read from source. Each case
 writes only into temporary directories, reads tracked local fixtures relative to the repository
 root, and reaches no network, model, clock-based assertion, or external service. Scenario cases
 live in `tests/macro/MacroCheck/C1.lean`, `tests/macro/MacroCheck/C2.lean`,
 `tests/macro/MacroCheck/C3.lean`, `tests/macro/MacroCheck/C4.lean`,
-`tests/macro/MacroCheck/C5.lean`, `tests/macro/MacroCheck/C6.lean`, and
-`tests/macro/MacroCheck/C7.lean` and are run by the
+`tests/macro/MacroCheck/C5.lean`, `tests/macro/MacroCheck/C6.lean`,
+`tests/macro/MacroCheck/C7.lean`, and `tests/macro/MacroCheck/C9.lean` and are run by the
 `tests/macro/.lake/build/bin/macro-check` executable from the repository root. No mock or fake is
 used: tracked fixtures (`fixtures/codegen/get_event.graphql`,
 `fixtures/codegen/github_repository_issues.graphql`, `fixtures/codegen/github-schema.graphql`,
@@ -130,7 +135,15 @@ linter-isolation behavior are absent at the nominated base under those names and
 equivalent-exposure search above, while the same detector finds the existing parser, validator,
 printer, code generator, generated operation fixture, and schema/codec modules. The intended
 external boundary is absent, so the approved scenarios are checked green on the implemented
-worktree bytes.
+worktree bytes. The same base observation also covers the advertised refusal diagnostics
+(GM8a–GM8h) and the timing-reset observation (GM5.6): no `GqlMacro` library, `gql%` syntax,
+`gqlSchema` command, registration or scalar-mapping refusal path, macro
+`Codegen.buildOperation` failure path, missing-vocabulary-import generated-elaboration path, or
+`clearExpansionTimings` accessor exists at `cb094e6e896518d04f7d33d662c5087c4f4cda80` under any
+name; the same detector finds the existing codegen `validateModuleName`, scalar-mapping parser,
+and `buildOperation`, the GraphQL parser/validator/printer, and
+`SchemaModule.Facts`/`FixtureSchema` as positive controls, and the equivalent-exposure search
+above found no equivalent exposure. No pre-fix run or cut is recorded for GM8a–GM8h or GM5.6.
 
 ## Scenarios
 
@@ -433,12 +446,15 @@ Actor: package consumers running temp Lean programs via `Harness.runLeanProgram`
 tracked `FixtureSchema` and compiled `GeneratedSchema` for term and command quotations, and over
 a codec `GithubSchema` module generated and compiled by
 `schema-module-gen sdl fixtures/codegen/github-schema.graphql <tmp>/GithubSchema.lean GithubSchema`
-with compiled `GeneratedGitHubSchema` for term and command quotations — and a source census of
+with compiled `GeneratedGitHubSchema` for term and command quotations, a clear-timing consumer
+over compiled tracked `FixtureSchema` — and a source census of
 the macro library closure read with the harness fixture reader.
 
 Boundary: two term quotations and two command quotations of the same schema constant in one
 elaboration process, with `GqlMacro.expansionTimings` printed by the consumer program after
-elaboration; the generated GitHub codec consumer temp directory and source; and the macro
+elaboration; the clear-timing consumer's `GqlMacro.expansionTimings` read, its
+`GqlMacro.clearExpansionTimings` call, and the subsequent read; the generated GitHub codec
+consumer temp directory and source; and the macro
 closure source files `meta/GqlMacro.lean`, `meta/GqlMacro/Timing.lean`,
 `meta/GqlMacro/Schema.lean`, `meta/GqlMacro/Diagnostics.lean`, `meta/GqlMacro/ToExpr.lean`,
 `meta/GqlMacro/Term.lean`, `meta/GqlMacro/Registration.lean`, and
@@ -490,16 +506,24 @@ Then:
    `schemaConstant=GithubSchema.schema`, first `schemaCacheHit=false` and second
    `schemaCacheHit=true`, and every cost field parsing as `Nat` and printed without a cost
    assertion.
+6. Clear expansion timings: a temp program imports `GqlMacro` and compiled `FixtureSchema`,
+   elaborates one term quotation from `gql% FixtureSchema.schema` over
+   `fixtures/codegen/get_event.graphql`, reads `GqlMacro.expansionTimings` (expecting one
+   report), calls `GqlMacro.clearExpansionTimings`, reads `GqlMacro.expansionTimings` again,
+   and prints `GM5.6 before=<n> after=<n>`. The check asserts exit 0 within 120 seconds and
+   exactly one structured line matching `GM5.6 before=1 after=0`.
 
-The term observations (1 and 2) and command observations (4 and 5) all hold in the same check;
+The term observations (1 and 2), command observations (4 and 5), and timing-reset observation
+(6) all hold in the same check;
 no term observation is dropped. Compiler warnings from generated declarations are tolerated on
 exit-0 consumers.
 
 Classification: `new surface`. Base observation at
-`cb094e6e896518d04f7d33d662c5087c4f4cda80`: `GqlMacro.expansionTimings`, `schemaCacheHit`,
-`gqlSchema`, command quotation, and the `GqlMacro` library are absent (`git grep` above has no
-match), while the detector finds `import GraphQL.Schema.SDL` and `GraphQL.Schema.SDL.parse` in
-`meta/Main.lean` at the same base.
+`cb094e6e896518d04f7d33d662c5087c4f4cda80`: `GqlMacro.expansionTimings`,
+`GqlMacro.clearExpansionTimings`, `schemaCacheHit`, `gqlSchema`, command quotation, and the
+`GqlMacro` library are absent (`git grep` above has no match), while the detector finds
+`import GraphQL.Schema.SDL` and `GraphQL.Schema.SDL.parse` in `meta/Main.lean` at the same base.
+Observed line for observation 6: `GM5.6 before=1 after=0`.
 
 ### GM6 — GitHub-scale command operation and recorded costs
 
@@ -603,3 +627,220 @@ Classification: `new surface`. Base observation at
 `GqlMacro` library, command form of `gql%`, and any generated-declaration linter isolation under
 those names, with the same-detector controls and equivalent-exposure search; the existing code
 generator and tracked GitHub fixtures exist at the base. No pre-fix run or cut is recorded.
+
+### GM8a — duplicate `gqlSchema` registration refused at the second schema identifier
+
+Actor: a package consumer compiling a temp probe with `lean` via `Harness.runLeanFile` in a temp
+directory holding compiled tracked `FixtureSchema` and `GeneratedSchema`.
+
+Boundary: elaboration of a probe importing `GqlMacro`, `FixtureSchema`, and `GeneratedSchema`
+and containing two consecutive valid registrations
+`gqlSchema FixtureSchema.schema "GeneratedSchema" "<tracked scalar-mapping JSON as a Lean string literal>"`;
+the second registration is observed.
+
+Then: compilation exits nonzero; the `: error:` diagnostic line contains the exact message
+``gqlSchema: schema constant `FixtureSchema.schema` already has a registration``; its parsed
+`file:line:column:` equals the probe name and the independently computed position of the
+`FixtureSchema.schema` identifier in the second `gqlSchema` command; the diagnostic carries no
+GraphQL parse or validation suffix. Single-registration consumers in GM2a and GM2b compile exit 0
+in the same check run.
+
+Classification: `new surface`. Base observation: shared base observation above; registration
+and duplicate-registration refusal are absent at `cb094e6e896518d04f7d33d662c5087c4f4cda80`,
+while the same detector finds the existing code generator, schema module, and vocabulary
+fixture. Observed line: ``Gm8aDuplicateRegistrationProbe.lean:6:10: error: gqlSchema: schema constant `FixtureSchema.schema` already has a registration``.
+
+### GM8b — command quotation without registration refused at the schema identifier
+
+Actor: a package consumer compiling a temp probe with `lean` via `Harness.runLeanFile` in a temp
+directory holding compiled tracked `FixtureSchema`.
+
+Boundary: command elaboration of a probe importing `GqlMacro` and `FixtureSchema` with no
+`gqlSchema` command and a top-level
+`gql% FixtureSchema.schema GetEvent r#"<content of fixtures/codegen/get_event.graphql>"#`.
+
+Then: compilation exits nonzero; the `: error:` diagnostic line contains the exact message
+``gql%: schema constant `FixtureSchema.schema` has no gqlSchema registration``; its parsed
+`file:line:column:` equals the probe name and the independently computed position of
+`FixtureSchema.schema` in the `gql%` command; no code-generation or generated-command diagnostic
+is present.
+
+Classification: `new surface`. Base observation: shared base observation above; no pre-fix run
+or cut is recorded. Observed line: ``Gm8bUnregisteredCommandProbe.lean:4:5: error: gql%: schema constant `FixtureSchema.schema` has no gqlSchema registration``.
+
+### GM8c — invalid vocabulary module name refused at the vocabulary string literal
+
+Actor: a package consumer compiling a temp probe with `lean` via `Harness.runLeanFile` in a temp
+directory holding compiled tracked `FixtureSchema`.
+
+Boundary: `gqlSchema FixtureSchema.schema "bad-module" "[]"` in a probe importing `GqlMacro`
+and `FixtureSchema`; the vocabulary string is not a dotted Lean module or namespace name.
+
+Then: compilation exits nonzero; the `: error:` diagnostic line contains the exact message
+`invalid vocabulary module name bad-module; expected a dotted Lean module name`; its parsed
+`file:line:column:` equals the probe name and the independently computed position of the opening
+quote of the `"bad-module"` literal; no GraphQL or code-generation suffix is present.
+
+Classification: `new surface`. Base observation: shared base observation above; no pre-fix run
+or cut is recorded. Observed line: `Gm8cInvalidVocabularyProbe.lean:4:31: error: invalid vocabulary module name bad-module; expected a dotted Lean module name`.
+
+### GM8d — malformed scalar-mapping JSON shape and member refusals at the mapping literal
+
+Actor: package consumers compiling temp probes with `lean` via `Harness.runLeanFile` in a temp
+directory holding compiled tracked `FixtureSchema`.
+
+Boundary: six probes, each importing `GqlMacro` and `FixtureSchema` and issuing
+`gqlSchema FixtureSchema.schema "GeneratedSchema" <mapping literal>`, where the mapping literal
+decodes to one of the JSON texts below. Each probe's expected position is the opening quote of
+that mapping literal, computed independently from the probe bytes.
+
+Then: each probe exits nonzero; its `: error:` diagnostic line is at the computed mapping-literal
+position and carries the stated message; no GraphQL or code-generation suffix is present:
+
+1. malformed JSON `[` — message contains `scalar mapping spec parse error:`; the observed full
+   detail is `offset 1: unexpected end of input`;
+2. non-array spec `{}` — exact message
+   `scalar mapping spec must be a JSON array of mapping objects`;
+3. non-object entry `["x"]` — exact message
+   `scalar mapping entry 0 must be a JSON object`;
+4. unknown member `[{"name":"DateTime","leanType":"String","decoder":"asString","encoder":"e","extra":"x"}]`
+   — exact message `scalar mapping entry 0 has unknown member(s): extra`;
+5. missing member `[{"name":"DateTime","leanType":"String","encoder":"e"}]` — exact message
+   `scalar mapping entry 0 is missing the member decoder`;
+6. non-string member `[{"name":1,"leanType":"String","decoder":"asString","encoder":"e"}]` —
+   exact message `scalar mapping entry 0 member name must be a string`.
+
+Classification: `new surface`. Base observation: shared base observation above; scalar-mapping
+registration refusal is absent at `cb094e6e896518d04f7d33d662c5087c4f4cda80`, while the same
+detector finds the existing codegen scalar-mapping parser. No pre-fix run or cut is recorded.
+Observed lines:
+`Gm8dMalformedJsonProbe.lean:4:49: error: scalar mapping spec parse error: offset 1: unexpected end of input`;
+`Gm8dNonArrayProbe.lean:4:49: error: scalar mapping spec must be a JSON array of mapping objects`;
+`Gm8dNonObjectEntryProbe.lean:4:49: error: scalar mapping entry 0 must be a JSON object`;
+`Gm8dUnknownMemberProbe.lean:4:49: error: scalar mapping entry 0 has unknown member(s): extra`;
+`Gm8dMissingMemberProbe.lean:4:49: error: scalar mapping entry 0 is missing the member decoder`;
+`Gm8dNonStringMemberProbe.lean:4:49: error: scalar mapping entry 0 member name must be a string`.
+
+### GM8e — scalar-mapping `import` member refusals at the mapping literal
+
+Actor and boundary: the same probe shape and `Harness.runLeanFile` boundary as GM8d, with two
+mapping specs:
+
+1. non-string `import` member
+   `[{"name":"DateTime","leanType":"String","decoder":"asString","encoder":"e","import":1}]`;
+2. invalid `import` module name
+   `[{"name":"DateTime","leanType":"String","decoder":"asString","encoder":"e","import":"bad-import"}]`.
+
+Then: each probe exits nonzero; its `: error:` diagnostic line is at the independently computed
+opening quote of the mapping literal and contains the exact message
+`scalar mapping entry 0 member import must be a string` (probe 1) and
+`scalar mapping entry 0: invalid import module name bad-import; expected a dotted Lean module name`
+(probe 2); no GraphQL or code-generation suffix is present.
+
+Classification: `new surface`. Base observation: shared base observation above; no pre-fix run
+or cut is recorded. Observed lines:
+`Gm8eNonStringImportProbe.lean:4:49: error: scalar mapping entry 0 member import must be a string`;
+`Gm8eInvalidImportNameProbe.lean:4:49: error: scalar mapping entry 0: invalid import module name bad-import; expected a dotted Lean module name`.
+
+### GM8f — non-raw document literals refused at the literal in both quotation forms
+
+Actor: package consumers compiling temp probes with `lean` via `Harness.runLeanFile` in a temp
+directory holding compiled tracked `FixtureSchema` and `GeneratedSchema`.
+
+Boundary: two probes in one temp directory:
+
+1. term probe importing `GqlMacro` and `FixtureSchema` with
+   `def probe : GraphQL.Language.Document :=` followed by
+   `gql% FixtureSchema.schema "query { __typename }"` (ordinary string literal);
+2. command probe importing `GqlMacro`, `FixtureSchema`, and `GeneratedSchema`, issuing a valid
+   `gqlSchema` registration, followed by
+   `gql% FixtureSchema.schema GetEvent "query { __typename }"` (ordinary string literal; the
+   literal refusal occurs before registration lookup or generated elaboration).
+
+Then: each probe exits nonzero; the `: error:` diagnostic line contains the exact message
+``gql% requires a raw string literal `r#"..."#` for the GraphQL document so GraphQL positions map into the Lean source``;
+its parsed `file:line:column:` equals the probe name and the independently computed opening-quote
+position of the ordinary document string literal; the output contains no `GraphQL parse error`,
+GraphQL validation, or generated-command diagnostic.
+
+Classification: `new surface`. Base observation: shared base observation above; no pre-fix run
+or cut is recorded. Observed lines:
+``Gm8fNonRawTermProbe.lean:5:28: error: gql% requires a raw string literal `r#"..."#` for the GraphQL document so GraphQL positions map into the Lean source``;
+``Gm8fNonRawCommandProbe.lean:7:35: error: gql% requires a raw string literal `r#"..."#` for the GraphQL document so GraphQL positions map into the Lean source``.
+
+### GM8g — `Codegen.buildOperation` failure reports at the invoking `gql%` command
+
+Actor: a package consumer compiling a temp probe with `lean` via `Harness.runLeanFile` in a temp
+directory holding compiled tracked `FixtureSchema` and `GeneratedSchema`.
+
+Boundary: probe imports `GqlMacro`, `FixtureSchema`, and `GeneratedSchema`, issues a valid
+`gqlSchema` registration with the tracked scalar-mapping JSON, then elaborates
+`gql% FixtureSchema.schema GetMissing r#"<content of fixtures/codegen/get_event.graphql>"#`;
+the document validates but declares only the `GetEvent` operation, so
+`Codegen.buildOperation` refuses the requested name.
+
+Then: compilation exits nonzero; the `: error:` diagnostic line contains the exact message
+`gql%: code generation failed: the operation is named GetEvent, not GetMissing`; its parsed
+`file:line:column:` equals the probe name and the independently computed position of the `gql%`
+command token; combined output contains no `gql-generated` text and no GraphQL validation-failed
+or generated-command diagnostic, so the failure is the `buildOperation` refusal remapped to the
+invoking command.
+
+Classification: `new surface`. Base observation: shared base observation above; no pre-fix run
+or cut is recorded. Observed line: `Gm8gBuildOperationProbe.lean:7:0: error: gql%: code generation failed: the operation is named GetEvent, not GetMissing`.
+
+### GM8h — missing vocabulary import fails during generated-command elaboration at the invoking `gql%` command
+
+Actor: a package consumer compiling a temp probe with `lean` via `Harness.runLeanFile` in a temp
+directory holding compiled tracked `FixtureSchema` and `GeneratedSchema` (present in the temp
+directory but deliberately not imported by the probe).
+
+Boundary: probe imports only `GqlMacro` and `FixtureSchema`, issues
+`gqlSchema FixtureSchema.schema "GeneratedSchema" "<tracked scalar-mapping JSON as a Lean string literal>"`,
+and elaborates `gql% FixtureSchema.schema GetEvent r#"<content of fixtures/codegen/get_event.graphql>"#`;
+validation and `buildOperation` succeed, and generated declarations reference the unimported
+vocabulary module's symbols.
+
+Then: compilation exits nonzero; a `: error:` diagnostic line parses to the probe name and the
+independently computed position of the invoking `gql%` command token (6:0 in this shape) and
+contains `` unknown namespace `GeneratedSchema` ``; combined output contains the unresolved
+vocabulary diagnostics `` Unknown identifier `GqlDecodeScalar_DateTime` ``,
+`` Unknown identifier `GqlDecodeArray` ``, and
+`` Unknown identifier `GqlEncodeScalar_DateTime` ``, and
+names `GqlPresence` with typeclass-stuck errors; at least one unresolved-identifier diagnostic is
+at the computed position; every `: error:` line carrying a probe-file location reports that same
+computed line and column. Combined output contains none of
+`gql%: generated command failed to elaborate:`, `gql-generated`, `code generation failed`,
+schema diagnostics (`schema constant` or registration refusal), `GraphQL parse error`,
+`GraphQL validation`, or a `(GraphQL` suffix.
+
+Classification: `new surface`. Base observation: shared base observation above; no pre-fix run
+or cut is recorded. Observed diagnostics (all probe-file error headers at the independently
+computed invoking command position `6:0`):
+
+```
+Gm8hMissingVocabularyImportProbe.lean:6:0: error: unknown namespace `GeneratedSchema`
+Gm8hMissingVocabularyImportProbe.lean:6:0: error: typeclass instance problem is stuck
+Gm8hMissingVocabularyImportProbe.lean:6:0: error: typeclass instance problem is stuck
+Gm8hMissingVocabularyImportProbe.lean:6:0: error(lean.unknownIdentifier): Unknown identifier `GqlDecodeScalar_DateTime`
+Gm8hMissingVocabularyImportProbe.lean:6:0: error(lean.unknownIdentifier): Unknown identifier `GqlDecodeScalar_DateTime`
+Gm8hMissingVocabularyImportProbe.lean:6:0: error(lean.unknownIdentifier): Unknown identifier `GqlDecodeArray`
+Gm8hMissingVocabularyImportProbe.lean:6:0: error: Type mismatch
+Gm8hMissingVocabularyImportProbe.lean:6:0: error: Function expected at
+Gm8hMissingVocabularyImportProbe.lean:6:0: error(lean.invalidField): Invalid field notation: Field projection operates on types of the form `C ...` where C is a constant. The expression
+Gm8hMissingVocabularyImportProbe.lean:6:0: error(lean.unknownIdentifier): Unknown identifier `GqlEncodeScalar_DateTime`
+Gm8hMissingVocabularyImportProbe.lean:6:0: error(lean.invalidField): Invalid field notation: Field projection operates on types of the form `C ...` where C is a constant. The expression
+Gm8hMissingVocabularyImportProbe.lean:6:0: error(lean.invalidField): Invalid field notation: Field projection operates on types of the form `C ...` where C is a constant. The expression
+Gm8hMissingVocabularyImportProbe.lean:6:0: error(lean.invalidDottedIdent): Invalid dotted identifier notation: The expected type of `.omitted` could not be determined
+Gm8hMissingVocabularyImportProbe.lean:6:0: error: Application type mismatch: The argument
+Gm8hMissingVocabularyImportProbe.lean:6:0: error: Function expected at
+Gm8hMissingVocabularyImportProbe.lean:6:0: error: invalid {...} notation, expected type is not of the form (C ...)
+Gm8hMissingVocabularyImportProbe.lean:6:0: error: Function expected at
+```
+
+Continuation lines name `GqlScalar_DateTime` in the type-mismatch diagnostic and `GqlPresence` in
+the function-expected and invalid-application diagnostics. No
+`gql%: generated command failed to elaborate:` line, `gql-generated` filename, `code generation
+failed` text, schema/registration refusal, or GraphQL parse/validation diagnostic is emitted.
+`Command.elabCommand` logs elaboration exceptions through `withLogging` rather than rethrowing,
+so generated-command errors are logged directly at the remapped invoking command position.

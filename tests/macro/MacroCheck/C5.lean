@@ -46,6 +46,19 @@ private def timingProgram (schemaModule document : String) : String :=
   "  for timing in timings do\n" ++
   "    IO.println s!\"timing form={timing.form} schemaConstant={timing.schemaConstant} schemaCacheHit={timing.schemaCacheHit} schemaAccessMs={timing.schemaAccessMs} validationMs={timing.validationMs} generationMs={timing.generationMs} elaborationMs={timing.elaborationMs} totalMs={timing.totalMs}\"\n"
 
+private def clearTimingProgram (schemaModule document : String) : String :=
+  "import GqlMacro\n" ++
+  "import " ++ schemaModule ++ "\n" ++
+  "\n" ++
+  "def firstDocument : GraphQL.Language.Document :=\n" ++
+  "  gql% " ++ schemaModule ++ ".schema " ++ rawStringLiteral document ++ "\n" ++
+  "\n" ++
+  "def main : IO Unit := do\n" ++
+  "  let before ← GqlMacro.expansionTimings\n" ++
+  "  GqlMacro.clearExpansionTimings\n" ++
+  "  let after ← GqlMacro.expansionTimings\n" ++
+  "  IO.println s!\"GM5.6 before={before.length} after={after.length}\"\n"
+
 private def commandTimingProgram (schemaModule vocabularyModule operationName mappingJson
     document : String) : String :=
   "import GqlMacro\n" ++
@@ -362,6 +375,34 @@ private def checkGm5GitHubCommand : IO (Except String Unit) := do
                                           pure (.ok ())
                         checkInput
 
+private def clearTimingLines (output : ProcessOutput) : List String :=
+  (output.stdout.splitOn "\n").filter fun line => line.startsWith "GM5.6 "
+
+private def checkGm5ClearExpansionTimings : IO (Except String Unit) := do
+  match ← readFixture eventOperationPath with
+  | .error message => pure (.error message)
+  | .ok document =>
+      withTempDir fun dir => do
+        match ← compileFixtureSchemaModule dir with
+        | .error message => pure (.error s!"GM5.6: {message}")
+        | .ok _ =>
+            let sourceName := "Gm56ClearTimingConsumer.lean"
+            let source := clearTimingProgram "FixtureSchema" document
+            match ← writeSource dir sourceName source with
+            | .error message => pure (.error message)
+            | .ok () =>
+                match ← runLeanProgram dir sourceName with
+                | .error message => pure (.error s!"GM5.6: consumer failed: {message}")
+                | .ok output =>
+                    let lines := clearTimingLines output
+                    match expectEq "GM5.6: structured output lines" lines
+                        ["GM5.6 before=1 after=0"] with
+                    | .error message => pure (.error message)
+                    | .ok () =>
+                        for line in lines do
+                          IO.println line
+                        pure (.ok ())
+
 private def checkGm5Census : IO (Except String Unit) := do
   match ← checkClosureFiles closurePaths with
   | .error message => pure (.error message)
@@ -384,6 +425,9 @@ def cases : IO (Array CaseResult) := do
   let gm55 ← runCase
     "GM5.5 GitHub codec schema command expansions report cache hit without SDL input"
     checkGm5GitHubCommand
-  pure #[gm51, gm52, gm53, gm54, gm55]
+  let gm56 ← runCase
+    "GM5.6 clearExpansionTimings clears recorded timing reports"
+    checkGm5ClearExpansionTimings
+  pure #[gm51, gm52, gm53, gm54, gm55, gm56]
 
 end MacroCheck.C5

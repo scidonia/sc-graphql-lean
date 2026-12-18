@@ -42,9 +42,9 @@ All paths below are relative to the repository root.
   `tests/schema-module/schema-module.contract.md`.
 - `tests/macro/` - the `gql-macro-check` package: `lakefile.lean`, `lean-toolchain`,
   `lake-manifest.json`, `Main.lean`, the `MacroCheck/Harness.lean` helpers, the scenario modules
-  `tests/macro/MacroCheck/C1.lean` through `C7.lean`, and the behavior contract document
-  `tests/macro/gql-macro.contract.md`. No tracked fixtures live under `fixtures/macro/`; the
-  check uses the tracked schema-module and codegen fixtures.
+  `tests/macro/MacroCheck/C1.lean` through `C7.lean` and `C9.lean`, and the behavior contract
+  document `tests/macro/gql-macro.contract.md`. No tracked fixtures live under
+  `fixtures/macro/`; the check uses the tracked schema-module and codegen fixtures.
 
 ## Validation-facts codec
 
@@ -459,9 +459,9 @@ only the two tracked fixture modules; the GitHub module is scratch and is never 
 
 `tests/macro/` is its own Lake package (`«gql-macro-check»`) whose default target is the
 `macro-check` executable; its `MacroCheck` library holds `Harness.lean` and the scenario modules
-`C1.lean` through `C7.lean`, and `tests/macro/gql-macro.contract.md` records the behavior
-contract. The package requires the root `graphql` package, the `codegen` package, and the `meta`
-`schema-module` package; `lean-toolchain` pins Lean `v4.35.0`.
+`C1.lean` through `C7.lean` and `C9.lean`, and `tests/macro/gql-macro.contract.md` records the
+behavior contract. The package requires the root `graphql` package, the `codegen` package, and
+the `meta` `schema-module` package; `lean-toolchain` pins Lean `v4.35.0`.
 
 Build the root library, `codegen`, `meta`, and the check package, then run the executable from
 the repository root:
@@ -484,7 +484,7 @@ sources. Child `lean` processes get a `LEAN_PATH` carrying the built root, `code
 modules; a missing prerequisite reports the exact build command to run. Every spawned process is
 bounded at 120 seconds, scratch files live in OS temporary directories removed on every controlled
 path, and no network or external service is reached. The check prints one line per case and exits
-nonzero on any mismatch. Its 17 cases cover:
+nonzero on any mismatch. Its 26 cases cover:
 
 - `MacroCheck.C1` (GM1): term quotation against the tracked fixture schema elaborates to the
   parsed `GraphQL.Language.Document` with canonical printed text;
@@ -496,10 +496,17 @@ nonzero on any mismatch. Its 17 cases cover:
   validation failure before generation, asserting rule/diagnostic text and mapped Lean positions;
 - `MacroCheck.C4` (GM4): duplicate expansion diagnostics report the invoking `gql%` command
   position, including an indented variant and a single-expansion control;
-- `MacroCheck.C5` (GM5.1–GM5.5): fixture and GitHub codec schema cache-hit sequences, phase
-  timing records, and a macro-closure source census showing no SDL parse path;
+- `MacroCheck.C5` (GM5.1–GM5.6): fixture and GitHub codec schema cache-hit sequences, phase
+  timing records, clearing recorded reports with `GqlMacro.clearExpansionTimings`, and a
+  macro-closure source census showing no SDL parse path;
 - `MacroCheck.C6` (GM6): GitHub-scale `RepositoryIssues` command expansion at root and in a
   nested namespace, generated declaration use, timing records, and no `.graphql` or SDL input in
   the consumer;
 - `MacroCheck.C7` (GM7): no generated-code linter warning leaks under `linter.missingDocs`, with a
-  generated-declaration warning control and a user-declaration warning control.
+  generated-declaration warning control and a user-declaration warning control;
+- `MacroCheck.C9` (GM8a–GM8h): refusal diagnostics at documented Lean source positions for
+  duplicate and missing `gqlSchema` registration, invalid vocabulary module names, malformed
+  scalar-mapping JSON shape and members, scalar-mapping `import` member and module-name errors,
+  non-raw document literals in both quotation forms, `Codegen.buildOperation` failure, and a
+  missing vocabulary import during generated-command elaboration remapped to the invoking
+  command.
