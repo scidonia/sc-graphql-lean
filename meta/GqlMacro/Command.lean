@@ -166,49 +166,79 @@ private def elabGeneratedCommands (commandStx : Syntax) (commands : Array Syntax
   finally
     modify fun state => { state with scopes := savedScopes }
 
-syntax (name := gqlCommand) "gql%" ident ident str : command
+/-- Elaborate one command form from a prepared raw document: load the schema and its registration,
+parse the document, take the explicit operation name or derive and refuse it from the parsed
+document, validate, generate, elaborate the generated commands, and record the expansion timing. -/
+private def elabCommandForm (stx : Syntax) (schemaId : Syntax) (docStx : Syntax)
+    (explicitName : Option String) : CommandElabM Unit := do
+  let start ← nowMs
+  let raw ← prepareRawDocument docStx
+  let loaded ← loadSchema schemaId
+  let afterSchema ← nowMs
+  let registration ← match ← getSchemaRegistration loaded.constantName with
+    | some registration => pure registration
+    | none =>
+        throwErrorAt schemaId
+          m!"gql%: schema constant `{loaded.constantName}` has no gqlSchema registration"
+  let located ← parseDocument docStx raw
+  let operationName ← match explicitName with
+    | some operationName => pure operationName
+    | none =>
+        let operations := located.document.definitions.filterMap fun definition =>
+          match definition with
+          | .operation operation => some operation
+          | .fragment _ => none
+        match operations with
+        | [] =>
+            throwErrorAt stx
+              m!"gql%: the document declares no operation; the explicit operation-name form is required"
+        | [operation] =>
+            match operation.name with
+            | some name => pure name
+            | none =>
+                throwErrorAt stx
+                  m!"gql%: the sole operation is anonymous; the explicit operation-name form is required"
+        | _ =>
+            throwErrorAt stx
+              m!"gql%: the document declares more than one operation; the explicit operation-name form is required"
+  validateDocument loaded.schema docStx raw located
+  let afterValidation ← nowMs
+  let operation ← match Codegen.buildOperation loaded.schema located.document
+      operationName registration.scalarMappings with
+    | .ok operation => pure operation
+    | .error message =>
+        throwErrorAt stx m!"gql%: code generation failed: {message}"
+  let source := generatedSource operation registration.vocabularyModule
+  let scope ← match ← getScopes with
+    | scope :: _ => pure scope
+    | [] => throwErrorAt stx m!"gql%: no active command scope"
+  let commands ← match ← parseGeneratedCommands source scope with
+    | .ok commands => pure commands
+    | .error message => throwErrorAt stx m!"gql%: {message}"
+  let afterGeneration ← nowMs
+  elabGeneratedCommands stx commands
+  let afterElaboration ← nowMs
+  let timing : ExpansionTiming := {
+    form := "command"
+    schemaConstant := loaded.constantName.toString
+    schemaCacheHit := loaded.cacheHit
+    schemaAccessMs := loaded.accessMs
+    validationMs := afterValidation - afterSchema
+    generationMs := afterGeneration - afterValidation
+    elaborationMs := afterElaboration - afterGeneration
+    totalMs := afterElaboration - start }
+  monadLift (recordExpansionTiming timing)
 
-@[command_elab gqlCommand]
+syntax (name := gqlCommand) "gql%" ident ident str : command
+syntax (name := gqlCommandInferred) "gql%" ident str : command
+
+@[command_elab gqlCommand, command_elab gqlCommandInferred]
 def elabGqlCommand : CommandElab := fun stx => do
   match stx with
-  | `(gql% $schemaId:ident $operationNameId:ident $docStx:str) => do
-      let start ← nowMs
-      let raw ← prepareRawDocument docStx.raw
-      let loaded ← loadSchema schemaId.raw
-      let afterSchema ← nowMs
-      let registration ← match ← getSchemaRegistration loaded.constantName with
-        | some registration => pure registration
-        | none =>
-            throwErrorAt schemaId.raw
-              m!"gql%: schema constant `{loaded.constantName}` has no gqlSchema registration"
-      let located ← parseAndValidate loaded.schema docStx.raw raw
-      let afterValidation ← nowMs
-      let operationName := operationNameId.getId.toString
-      let operation ← match Codegen.buildOperation loaded.schema located.document
-          operationName registration.scalarMappings with
-        | .ok operation => pure operation
-        | .error message =>
-            throwErrorAt stx m!"gql%: code generation failed: {message}"
-      let source := generatedSource operation registration.vocabularyModule
-      let scope ← match ← getScopes with
-        | scope :: _ => pure scope
-        | [] => throwErrorAt stx m!"gql%: no active command scope"
-      let commands ← match ← parseGeneratedCommands source scope with
-        | .ok commands => pure commands
-        | .error message => throwErrorAt stx m!"gql%: {message}"
-      let afterGeneration ← nowMs
-      elabGeneratedCommands stx commands
-      let afterElaboration ← nowMs
-      let timing : ExpansionTiming := {
-        form := "command"
-        schemaConstant := loaded.constantName.toString
-        schemaCacheHit := loaded.cacheHit
-        schemaAccessMs := loaded.accessMs
-        validationMs := afterValidation - afterSchema
-        generationMs := afterGeneration - afterValidation
-        elaborationMs := afterElaboration - afterGeneration
-        totalMs := afterElaboration - start }
-      monadLift (recordExpansionTiming timing)
+  | `(gql% $schemaId:ident $operationNameId:ident $docStx:str) =>
+      elabCommandForm stx schemaId.raw docStx.raw (some operationNameId.getId.toString)
+  | `(gql% $schemaId:ident $docStx:str) =>
+      elabCommandForm stx schemaId.raw docStx.raw none
   | _ => throwUnsupportedSyntax
 
 end GqlMacro

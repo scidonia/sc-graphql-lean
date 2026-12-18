@@ -7,6 +7,7 @@ import MacroCheck.C5
 import MacroCheck.C6
 import MacroCheck.C7
 import MacroCheck.C9
+import MacroCheck.C10
 
 /-!
 # The gql-macro check executable
@@ -71,4 +72,5 @@ def main : IO UInt32 := do
   let c6 ← MacroCheck.C6.cases
   let c7 ← MacroCheck.C7.cases
   let c9 ← MacroCheck.C9.cases
-  reportCases (c1 ++ c2 ++ c3 ++ c4 ++ c5 ++ c6 ++ c7 ++ c9)
+  let c10 ← MacroCheck.C10.cases
+  reportCases (c1 ++ c2 ++ c3 ++ c4 ++ c5 ++ c6 ++ c7 ++ c9 ++ c10)

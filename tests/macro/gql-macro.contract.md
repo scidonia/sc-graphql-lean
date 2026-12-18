@@ -5,6 +5,9 @@ program importing `GqlMacro`, a compiled schema module, and a generated vocabula
 elaborating `gql% <schemaConstant> r#"..."#` in a term definition, registering a schema constant
 with `gqlSchema <schemaConstant> "<vocabularyModule>" "<scalarMappingJson>"`, and elaborating
 `gql% <schemaConstant> <operationName> r#"..."#` as a command at file root or inside a namespace,
+as well as the inferred command form `gql% <schemaConstant> r#"..."#` at file root or inside a
+namespace, which derives the operation name from the sole named operation of the quoted document
+and refuses zero, multiple, or sole-anonymous operations at the invoking command,
 observed by running the program with `lean --run` through the check harness. The same boundary
 covers compile-failure probes run with `lean`, generated-command diagnostic remapping to the
 invoking command source, generated-declaration linter isolation observed by compiling temp
@@ -20,7 +23,8 @@ root, and reaches no network, model, clock-based assertion, or external service.
 live in `tests/macro/MacroCheck/C1.lean`, `tests/macro/MacroCheck/C2.lean`,
 `tests/macro/MacroCheck/C3.lean`, `tests/macro/MacroCheck/C4.lean`,
 `tests/macro/MacroCheck/C5.lean`, `tests/macro/MacroCheck/C6.lean`,
-`tests/macro/MacroCheck/C7.lean`, and `tests/macro/MacroCheck/C9.lean` and are run by the
+`tests/macro/MacroCheck/C7.lean`, `tests/macro/MacroCheck/C9.lean`, and
+`tests/macro/MacroCheck/C10.lean` and are run by the
 `tests/macro/.lake/build/bin/macro-check` executable from the repository root. No mock or fake is
 used: tracked fixtures (`fixtures/codegen/get_event.graphql`,
 `fixtures/codegen/github_repository_issues.graphql`, `fixtures/codegen/github-schema.graphql`,
@@ -144,6 +148,81 @@ name; the same detector finds the existing codegen `validateModuleName`, scalar-
 and `buildOperation`, the GraphQL parser/validator/printer, and
 `SchemaModule.Facts`/`FixtureSchema` as positive controls, and the equivalent-exposure search
 above found no equivalent exposure. No pre-fix run or cut is recorded for GM8a–GM8h or GM5.6.
+
+### Inferred command form base observation at `b23197e79b14ee18d6577913866a4e54dec96760`
+
+Nominated base revision for GM9a–GM11d: `b23197e79b14ee18d6577913866a4e54dec96760`.
+Classification: `new surface`. The inferred command form — a command-category `gql%` syntax
+accepting a schema constant and a raw-string document without an operation name and elaborating
+generated declarations — is genuinely absent at this revision under any name. No pre-fix run or
+cut is recorded; the contract is checked green on the implementation bytes. The explicit-form
+controls inside GM10a–GM10c and the explicit consumers inside GM9a, GM9b, and GM11a exercise
+existing explicit behavior and are affirmative controls, not standalone vacuous scenarios.
+
+Absence evidence at `b23197e79b14ee18d6577913866a4e54dec96760`:
+
+- `git show b23197e79b14ee18d6577913866a4e54dec96760:meta/GqlMacro/Command.lean` exits 0 and
+  shows exactly one command syntax rule,
+  `syntax (name := gqlCommand) "gql%" ident ident str : command` (line 169), registered by
+  `@[command_elab gqlCommand]` (line 171) with an elaborator matching only the three-operand
+  explicit pattern. The file contains no `gqlCommandInferred`, no second `command_elab`
+  registration, no inferred match arm, and none of the refusal messages
+  `the document declares no operation`, `the document declares more than one operation`, or
+  `the sole operation is anonymous`.
+- `git grep -n -E 'gqlCommandInferred|elabCommandForm|declares no operation; the explicit operation-name form|declares more than one operation; the explicit operation-name form|sole operation is anonymous; the explicit operation-name form' b23197e79b14ee18d6577913866a4e54dec96760 -- meta tests/macro`
+  prints nothing and exits 1.
+- `git grep -n -E 'syntax.*"gql%".*: command' b23197e79b14ee18d6577913866a4e54dec96760 -- meta codegen GraphQL tests`
+  exits 0, matching only
+  `b23197e79b14ee18d6577913866a4e54dec96760:meta/GqlMacro/Command.lean:169:syntax (name := gqlCommand) "gql%" ident ident str : command`;
+  no command rule with two operands exists.
+
+Detector-validity controls on the same detector at the same base:
+
+- `git show b23197e79b14ee18d6577913866a4e54dec96760:meta/GqlMacro/Command.lean | grep -n 'syntax (name := gqlCommand)'`
+  exits 0 and prints
+  `169:syntax (name := gqlCommand) "gql%" ident ident str : command`, proving the detector finds
+  an existing command syntax at the base.
+- `git show b23197e79b14ee18d6577913866a4e54dec96760:meta/GqlMacro/Term.lean | grep -n 'syntax (name := gqlTerm)'`
+  exits 0 and prints `20:syntax (name := gqlTerm) "gql%" ident str : term`, proving the same
+  detector finds an existing `gql% <ident> <str>` syntax in the `term` category only. That term
+  rule elaborates to a `GraphQL.Language.Document` term through `parseAndValidate` and generates
+  no declarations; it cannot stand in command position and is not an equivalent exposure of the
+  inferred command boundary.
+- `git grep -n 'the document declares no operation' b23197e79b14ee18d6577913866a4e54dec96760 -- codegen/Codegen/Model.lean`
+  exits 0 and prints
+  `b23197e79b14ee18d6577913866a4e54dec96760:codegen/Codegen/Model.lean:1649:  | [] => .error "the document declares no operation"`
+  and
+  `b23197e79b14ee18d6577913866a4e54dec96760:codegen/Codegen/Model.lean:1665:      | none => .error s!"the document declares no operation named {name}"`,
+  proving the message detector finds existing operation-selection prose elsewhere while the
+  macro grep above finds none.
+- `git grep -n 'command_elab' b23197e79b14ee18d6577913866a4e54dec96760 -- meta/GqlMacro/Command.lean`
+  exits 0 and matches only
+  `b23197e79b14ee18d6577913866a4e54dec96760:meta/GqlMacro/Command.lean:171:@[command_elab gqlCommand]`.
+
+Equivalent-exposure search under other names at the same base:
+
+- `git grep -n -E 'syntax.*"gql%".*: command|@\[command_elab|elab_rules|macro_rules' b23197e79b14ee18d6577913866a4e54dec96760 -- meta codegen GraphQL`
+  exits 0, matching only:
+  `codegen/Codegen/Vocabulary.lean:86` (`"macro_rules"` in the vocabulary reserved-word list),
+  `meta/GqlMacro/Command.lean:169` (the explicit `gqlCommand` syntax),
+  `meta/GqlMacro/Command.lean:171` (`@[command_elab gqlCommand]`),
+  `meta/GqlMacro/Registration.lean:117` (`@[command_elab gqlSchemaCommand]`, the separate
+  `gqlSchema` command elaborator), `meta/Main.lean:72` (`"macro_rules"` in a reserved-word list),
+  and `meta/Main.lean:73` (`"elab_rules"` in a reserved-word list). No command syntax, command
+  elaborator, macro rule, or elab rule under another name accepts `gql%` with one schema
+  identifier and one document string.
+- `git grep -n -E 'filterMap.*operation|operation\.name|definitions.*operation' b23197e79b14ee18d6577913866a4e54dec96760 -- meta/GqlMacro`
+  exits 0, matching only
+  `meta/GqlMacro/Command.lean:51:    stripped ++ s!"end Generated_{operation.name}\n"` and
+  `meta/GqlMacro/Command.lean:53:    stripped ++ s!"\nend Generated_{operation.name}\n"`;
+  no command-form operation inspection or inference helper exists at the base.
+- `git grep -n 'gql%' b23197e79b14ee18d6577913866a4e54dec96760 -- meta/GqlMacro`
+  exits 0, matching the term rule in `meta/GqlMacro/Term.lean:20`, the explicit command rule in
+  `meta/GqlMacro/Command.lean:169`, and `gql%` diagnostic and match-arm text in the existing
+  `meta/GqlMacro/Command.lean` (lines 95, 147, 174, 183, 191, 195, 198),
+  `meta/GqlMacro/Diagnostics.lean` (lines 36, 39, 47, 51, 53, 55, 176, 182),
+  `meta/GqlMacro/Schema.lean` (lines 63, 77, 83, 85, 89, 97, 100, 105), and
+  `meta/GqlMacro/Term.lean:24`.
 
 ## Scenarios
 
@@ -844,3 +923,403 @@ the function-expected and invalid-application diagnostics. No
 failed` text, schema/registration refusal, or GraphQL parse/validation diagnostic is emitted.
 `Command.elabCommand` logs elaboration exceptions through `withLogging` rather than rethrowing,
 so generated-command errors are logged directly at the remapped invoking command position.
+
+### GM9a — inferred command quotation matches explicit GetEvent declarations at file root
+
+Actor: a package consumer running two temp Lean programs (inferred and explicit control) via
+`Harness.runLeanProgram` in one temp directory after compiling tracked `FixtureSchema` and
+`GeneratedSchema`.
+
+Boundary: elaboration at file root of
+`gql% FixtureSchema.schema r#"<content of fixtures/codegen/get_event.graphql>"#` in the inferred
+program and `gql% FixtureSchema.schema GetEvent r#"<content of fixtures/codegen/get_event.graphql>"#`
+in the explicit program, each after a root
+`gqlSchema FixtureSchema.schema "GeneratedSchema" "<scalar-mapping JSON as a Lean string literal>"`
+registration; both sources import `GqlMacro`, `FixtureSchema`, `GeneratedSchema`, and
+`open Lean (Json)`.
+
+Then:
+
+1. Both programs exit 0 within 120 seconds and each prints exactly one line matching
+   `GM9a documentEq=<bool> fieldsEq=<bool> builderEq=<bool> encodeEq=<bool> decodeEq=<bool> operationOk=<bool> requestOk=<bool>`.
+   The inferred line equals the explicit line byte-for-byte, and both equal
+   `GM9a documentEq=true fieldsEq=true builderEq=true encodeEq=true decodeEq=true operationOk=true requestOk=true`.
+2. `Generated_GetEvent.gqlDocument : String` equals the canonical GetEvent text
+
+   ```
+   query GetEvent($id: ID!, $since: DateTime, $until: DateTime!) {
+     event(id: $id, since: $since, until: $until) {
+       id
+       startsAt
+       recordedAt
+       milestones
+     }
+   }
+   ```
+
+   with no trailing newline; `documentEq` binds this.
+3. The generated declarations match `fixtures/codegen/GeneratedEvent.lean` bytes by typed
+   bindings rather than text matching: variables type
+   `Generated_GetEvent.GqlVariables_GetEvent` with record literal
+   `{ gql_id := "event-1", gql_since := .omitted, gql_until := "2026-01-01T00:00:00Z" }` and
+   typed field projections `gql_id : String`,
+   `gql_since : GeneratedSchema.GqlPresence (Option GeneratedSchema.GqlScalar_DateTime)`,
+   `gql_until : GeneratedSchema.GqlScalar_DateTime`; encoder
+   `Generated_GetEvent.GqlEncodeVariables_GetEvent : Generated_GetEvent.GqlVariables_GetEvent → Except String Json`;
+   builder bound at type
+   `(gql_id : String) → (gql_until : GeneratedSchema.GqlScalar_DateTime) → (gql_since : GeneratedSchema.GqlPresence (Option GeneratedSchema.GqlScalar_DateTime)) → Generated_GetEvent.GqlVariables_GetEvent`,
+   exercised both positionally as `GqlBuildVariables_GetEvent "event-1" "2026-01-01T00:00:00Z"`
+   (default `since`) and by named arguments `(gql_id := "event-1") (gql_until := "2026-01-01T00:00:00Z") (gql_since := .omitted)`,
+   with `builderEq` asserting both results equal `variables` via derived `BEq`; decoder
+   `Generated_GetEvent.GqlDecode_GetEvent : Json → Except GraphQL.Response.DecodeError (GraphQL.Response.Response Generated_GetEvent.GqlObject_0)`;
+   operation
+   `Generated_GetEvent.GqlOperation_GetEvent : Except GraphQL.Protocol.Operation.OperationError (GraphQL.Protocol.Operation.Operation Generated_GetEvent.GqlVariables_GetEvent)`;
+   request bound at type
+   `(gql_id : String) → (gql_until : GeneratedSchema.GqlScalar_DateTime) → (gql_since : GeneratedSchema.GqlPresence (Option GeneratedSchema.GqlScalar_DateTime)) → Except GraphQL.Protocol.Operation.OperationError GraphQL.Protocol.Http.Request`,
+   called as `GqlRequest_GetEvent "event-1" "2026-01-01T00:00:00Z"` with the default `since`.
+4. Encoding `variables` yields `.ok encoded` whose object member `id` equals
+   `Json.str "event-1"`, member `until` equals `Json.str "2026-01-01T00:00:00Z"`, and member
+   `since` is absent; `encodeEq` binds these.
+5. Decoding the envelope
+   `{"data":{"event":{"id":"event-1","startsAt":"2026-01-01T08:00:00Z","recordedAt":"2026-01-05T10:00:00Z","milestones":["2026-02-02T09:00:00Z","2026-03-03T09:00:00Z"]}}}`
+   yields `response.data` `.value data`, `data.gql_event : Option Generated_GetEvent.GqlObject_1`
+   holding `some event`, and typed field values
+   `event.gql_id : String == "event-1"`,
+   `event.gql_startsAt : GeneratedSchema.GqlScalar_DateTime == "2026-01-01T08:00:00Z"`,
+   `event.gql_recordedAt : Option GeneratedSchema.GqlScalar_DateTime == some "2026-01-05T10:00:00Z"`,
+   and
+   `event.gql_milestones : Option (Array GeneratedSchema.GqlScalar_DateTime) == some #["2026-02-02T09:00:00Z", "2026-03-03T09:00:00Z"]`;
+   `decodeEq` binds response and event presence and `fieldsEq` binds the four field values.
+6. `Generated_GetEvent.GqlOperation_GetEvent` results in `.ok _` and
+   `Generated_GetEvent.GqlRequest_GetEvent "event-1" "2026-01-01T00:00:00Z"` results in `.ok _`;
+   `operationOk` and `requestOk` bind these.
+
+Why: an inferred sole-named-operation document must elaborate the same declarations and runtime
+values as naming that operation explicitly.
+
+Classification: `new surface`. Base observation: shared base observation for
+`b23197e79b14ee18d6577913866a4e54dec96760` above. No pre-fix run or cut.
+
+Focused check: `tests/macro/.lake/build/bin/macro-check` from the repository root; case `GM9a`.
+
+### GM9b — inferred command quotation matches explicit form in a nested namespace, restores scope, and does not leak
+
+Actor: a package consumer running two temp programs (nested inferred and nested explicit control)
+via `Harness.runLeanProgram`, plus compile probes via `Harness.runLeanFile`, in one temp directory
+after compiling tracked `FixtureSchema` and `GeneratedSchema`.
+
+Boundary: elaboration inside `namespace Demo` of
+`gql% FixtureSchema.schema r#"<content of fixtures/codegen/get_event.graphql>"#` (inferred) and
+`gql% FixtureSchema.schema GetEvent r#"<content of fixtures/codegen/get_event.graphql>"#`
+(explicit control), each after the root registration; plus negative and affirmative probes for
+scope and open leakage.
+
+Then:
+
+1. Both nested consumers declare the command inside `namespace Demo`, then
+   `def afterNested : Nat := 1` inside `Demo`, `end Demo`, and `def afterRoot : Nat := 2` at
+   root. Each exits 0 within 120 seconds and prints exactly one line matching
+   `GM9b documentEq=<bool> fieldsEq=<bool> builderEq=<bool> encodeEq=<bool> decodeEq=<bool> operationOk=<bool> requestOk=<bool> scopeRestored=<bool>`;
+   the inferred line equals the explicit line byte-for-byte and both equal the exact all-true
+   line. Every declaration access is qualified under `Demo.Generated_GetEvent` (`gqlDocument`,
+   `GqlVariables_GetEvent`, `GqlEncodeVariables_GetEvent`, `GqlBuildVariables_GetEvent`,
+   `GqlDecode_GetEvent`, `GqlObject_0`, `GqlObject_1`, `GqlOperation_GetEvent`,
+   `GqlRequest_GetEvent`) and asserts the same typed bindings and values as GM9a; `scopeRestored`
+   holds when `Demo.afterNested == 1 && afterRoot == 2`.
+2. Root-leak probe: a source with the root registration, `namespace Demo`, the inferred command
+   inside `Demo`, `end Demo`, and `def leak : String := Generated_GetEvent.gqlDocument` exits
+   nonzero with an unknown-identifier diagnostic (`unknownIdentifier` or `Unknown identifier`)
+   naming `Generated_GetEvent`. Affirmative control in the same case: the same source shape with
+   the inferred command at root and `def sink : String := Generated_GetEvent.gqlDocument`
+   compiles with exit 0.
+3. Open-leak probe: a source with the root registration, `namespace Demo`, the inferred command
+   inside `Demo`, and `def openLeak : Type := GqlScalar_DateTime` inside `Demo` before
+   `end Demo` exits nonzero with an unknown-identifier diagnostic naming `GqlScalar_DateTime`.
+   Affirmative control in the same case: a source importing `GeneratedSchema`, executing
+   `open GeneratedSchema`, and declaring `def sink : Type := GqlScalar_DateTime` compiles with
+   exit 0.
+
+Why: inferred declarations belong to the invoking namespace, and the enclosing scope and open
+set must be exactly as the explicit form leaves them.
+
+Classification: `new surface`. Base observation: shared base observation for
+`b23197e79b14ee18d6577913866a4e54dec96760` above. No pre-fix run or cut.
+
+Focused check: `tests/macro/.lake/build/bin/macro-check` from the repository root; case `GM9b`.
+
+### GM10a — inferred command refuses a fragment-only document at the invoking command; explicit form's validation refusal is unchanged
+
+Actor: a package consumer compiling temp probes via `Harness.runLeanFile` in one temp directory
+holding compiled tracked `FixtureSchema` and `GeneratedSchema`.
+
+Boundary: probe sources import `GqlMacro`, `FixtureSchema`, and `GeneratedSchema`, issue the root
+`gqlSchema FixtureSchema.schema "GeneratedSchema" "<scalar-mapping JSON as a Lean string literal>"`
+registration, and elaborate either the inferred command
+`gql% FixtureSchema.schema r#"fragment EventFields on Event { id }"#` or the explicit control
+`gql% FixtureSchema.schema GetEvent r#"fragment EventFields on Event { id }"#`. Positions are
+computed independently from the probe source bytes (one-based line, zero-based character column,
+`FileMap.toPosition` convention).
+
+Then:
+
+1. Inferred probe: compilation exits nonzero. The `: error:` diagnostic line contains the exact
+   message
+   `gql%: the document declares no operation; the explicit operation-name form is required`;
+   its parsed `file:line:column:` equals the probe name and the independently computed position of
+   the `gql%` token (first character of `gql%`). Combined stdout and stderr contain none of
+   `GraphQL parse error`, `GraphQL validation`, `code generation failed`,
+   `generated command failed`, `gql-generated`, or `(GraphQL`, proving inference refuses before
+   validation or generation.
+2. Explicit control: compilation exits nonzero. The `: error:` diagnostic text contains
+   `GraphQL validation failed in the fragment rules (fragmentUsed)`, `EventFields`, and
+   `(GraphQL 1:1)` across its header and continuation lines; its parsed `file:line:column:`
+   equals the probe name and the independently
+   computed mapped Lean position of the raw-string content's first byte (`fragment`); combined
+   output contains none of `code generation failed`, `generated command failed`, `gql-generated`,
+   or the inferred no-operation refusal message, so validation refuses before generation.
+
+Why: zero-operation documents are refused by the inferred form before validation with the
+explicit-form guidance, while the explicit form keeps its existing validation refusal.
+
+Classification: `new surface`. Base observation: shared base observation for
+`b23197e79b14ee18d6577913866a4e54dec96760` above. No pre-fix run or cut.
+
+Focused check: `tests/macro/.lake/build/bin/macro-check` from the repository root; case `GM10a`.
+
+### GM10b — inferred command refuses a multi-operation document at the invoking command; explicit form still selects one named operation
+
+Actor: a package consumer compiling a temp probe via `Harness.runLeanFile` and running a temp
+consumer via `Harness.runLeanProgram` in one temp directory holding compiled tracked
+`FixtureSchema` and `GeneratedSchema`.
+
+Boundary: tracked document `fixtures/codegen/multi_operation.graphql` (declaring named operations
+`SelectedOperation` and `OtherOperation`). Inferred probe: registration followed by
+`gql% FixtureSchema.schema r#"<content of fixtures/codegen/multi_operation.graphql>"#`. Explicit
+control consumer: registration followed by
+`gql% FixtureSchema.schema SelectedOperation r#"<content of fixtures/codegen/multi_operation.graphql>"#`,
+then uses `Generated_SelectedOperation`.
+
+Then:
+
+1. Inferred probe: compilation exits nonzero; the `: error:` diagnostic line contains the exact
+   message
+   `gql%: the document declares more than one operation; the explicit operation-name form is required`;
+   its parsed `file:line:column:` equals the probe name and the independently computed position of
+   the `gql%` token. Combined output contains none of `GraphQL parse error`, `GraphQL validation`,
+   `code generation failed`, `generated command failed`, `gql-generated`, or `(GraphQL`.
+2. Explicit control: `lean --run` exits 0 within 120 seconds and prints exactly
+   `GM10b documentEq=true decodeEq=true operationOk=true requestOk=true`.
+   `Generated_SelectedOperation.gqlDocument : String` equals
+
+   ```
+   query SelectedOperation {
+     event(id: "e1", until: "2024-01-01T00:00:00Z") {
+       id
+       title
+     }
+   }
+   ```
+
+   `Generated_SelectedOperation.GqlDecode_SelectedOperation` decodes
+   `{"data":{"event":{"id":"e1","title":"Milestone"}}}` binding
+   `event.gql_id : String == "e1"` and `event.gql_title : String == "Milestone"`;
+   `Generated_SelectedOperation.GqlOperation_SelectedOperation` and
+   `Generated_SelectedOperation.GqlRequest_SelectedOperation` each return `.ok _`.
+
+Why: multi-operation documents are refused by the inferred form with the explicit-name guidance,
+while the explicit form still selects the requested operation from the same document.
+
+Classification: `new surface`. Base observation: shared base observation for
+`b23197e79b14ee18d6577913866a4e54dec96760` above. No pre-fix run or cut.
+
+Focused check: `tests/macro/.lake/build/bin/macro-check` from the repository root; case `GM10b`.
+
+### GM10c — inferred command refuses a sole anonymous operation at the invoking command; explicit form still names it
+
+Actor: a package consumer compiling a temp probe via `Harness.runLeanFile` and running a temp
+consumer via `Harness.runLeanProgram` in one temp directory holding compiled tracked
+`FixtureSchema` and `GeneratedSchema`.
+
+Boundary: tracked document `fixtures/codegen/anonymous_event.graphql` (a sole operation with no
+declared name). Inferred probe: registration followed by
+`gql% FixtureSchema.schema r#"<content of fixtures/codegen/anonymous_event.graphql>"#`. Explicit
+control consumer: registration followed by
+`gql% FixtureSchema.schema AnonymousEvent r#"<content of fixtures/codegen/anonymous_event.graphql>"#`,
+then uses `Generated_AnonymousEvent`.
+
+Then:
+
+1. Inferred probe: compilation exits nonzero; the `: error:` diagnostic line contains the exact
+   message
+   `gql%: the sole operation is anonymous; the explicit operation-name form is required`;
+   its parsed `file:line:column:` equals the probe name and the independently computed position of
+   the `gql%` token. Combined output contains none of `GraphQL parse error`, `GraphQL validation`,
+   `code generation failed`, `generated command failed`, `gql-generated`, or `(GraphQL`.
+2. Explicit control: `lean --run` exits 0 within 120 seconds and prints exactly
+   `GM10c documentEq=true decodeEq=true operationOk=true requestOk=true`.
+   `Generated_AnonymousEvent.gqlDocument : String` equals
+
+   ```
+   query {
+     event(id: "e1", until: "2024-01-01T00:00:00Z") {
+       id
+       title
+       status
+     }
+   }
+   ```
+
+   `Generated_AnonymousEvent.GqlDecode_AnonymousEvent` decodes
+   `{"data":{"event":{"id":"e1","title":"Opening","status":"LIVE"}}}` binding
+   `event.gql_id : String == "e1"`, `event.gql_title : String == "Opening"`, and
+   `event.gql_status : GeneratedSchema.GqlEnum_EventStatus == .«LIVE»`;
+   `Generated_AnonymousEvent.GqlOperation_AnonymousEvent` and
+   `Generated_AnonymousEvent.GqlRequest_AnonymousEvent` each return `.ok _`.
+
+Why: a sole anonymous operation is refused by the inferred form with the explicit-name guidance,
+while the explicit form still names and elaborates it as before.
+
+Classification: `new surface`. Base observation: shared base observation for
+`b23197e79b14ee18d6577913866a4e54dec96760` above. No pre-fix run or cut.
+
+Focused check: `tests/macro/.lake/build/bin/macro-check` from the repository root; case `GM10c`.
+
+### GM11a — inferred command preserves schema cache and timing records
+
+Actor: a package consumer running two temp programs (inferred and explicit control) via
+`Harness.runLeanProgram` in one temp directory after compiling tracked `FixtureSchema` and
+`GeneratedSchema`.
+
+Boundary: the inferred program registers the schema, expands
+`gql% FixtureSchema.schema r#"<content of fixtures/codegen/get_event.graphql>"#` at top level
+and again inside `namespace Demo`, and prints every `GqlMacro.expansionTimings` record in `main`;
+the explicit control program does the same with
+`gql% FixtureSchema.schema GetEvent r#"<content of fixtures/codegen/get_event.graphql>"#`.
+
+Then: both programs exit 0 within 120 seconds and print exactly two `timing ...` lines in the
+ordered format
+`timing form=<form> schemaConstant=<name> schemaCacheHit=<true|false> schemaAccessMs=<n> validationMs=<n> generationMs=<n> elaborationMs=<n> totalMs=<n>`.
+Each line parses into ordered key-value pairs with keys exactly
+`[form, schemaConstant, schemaCacheHit, schemaAccessMs, validationMs, generationMs, elaborationMs, totalMs]`.
+For both programs, record 1 has `form=command`, `schemaConstant=FixtureSchema.schema`,
+`schemaCacheHit=false`; record 2 has `form=command`, `schemaConstant=FixtureSchema.schema`,
+`schemaCacheHit=true`; every one of `schemaAccessMs`, `validationMs`, `generationMs`,
+`elaborationMs`, `totalMs` parses as `Nat` with no cost bound asserted. The inferred program's two
+`(form, schemaConstant, schemaCacheHit)` tuples equal the explicit program's two tuples in order.
+
+Why: the inferred form expands through the same per-constant schema cache and records the same
+command timing shape as the explicit form.
+
+Classification: `new surface`. Base observation: shared base observation for
+`b23197e79b14ee18d6577913866a4e54dec96760` above. No pre-fix run or cut.
+
+Focused check: `tests/macro/.lake/build/bin/macro-check` from the repository root; case `GM11a`.
+
+### GM11b — inferred command maps GraphQL validation diagnostics into the raw-string content position
+
+Actor: a package consumer compiling two temp probes (inferred and explicit control) via
+`Harness.runLeanFile` in one temp directory holding compiled tracked `FixtureSchema` and
+`GeneratedSchema`.
+
+Boundary: probes with the root registration followed by
+`gql% FixtureSchema.schema r#"<DOC>"#` (inferred) and
+`gql% FixtureSchema.schema GetEvent r#"<DOC>"#` (explicit control), where `<DOC>` is
+`query GetEvent($id: ID!, $since: DateTime, $until: DateTime!) { event(id: $id, since: $since, until: $until) { id noSuchField } }`
+on one line. The GraphQL column of `noSuchField` in `<DOC>` and the mapped Lean line and
+zero-based character column of its first content byte in each probe are computed independently
+from the probe bytes.
+
+Then: both probes exit nonzero. Each has a `: error:` diagnostic containing
+`GraphQL validation failed in the field rules (fieldExists)`, `noSuchField`, and
+`(GraphQL 1:<independently computed column of noSuchField in DOC>)` across its header and
+continuation lines; its parsed
+`file:line:column:` equals that probe's file name and the independently computed mapped Lean
+position of the first byte of `noSuchField` inside the raw-string content; the message text after
+`: error: ` is byte-equal between the inferred and explicit probes. The inferred probe's combined
+output contains none of `code generation failed`, `generated command failed`, or
+`gql-generated`, proving validation fails before generation.
+
+Why: the inferred form reports the same mapped GraphQL validation diagnostic at the raw-string
+content position as the explicit form.
+
+Classification: `new surface`. Base observation: shared base observation for
+`b23197e79b14ee18d6577913866a4e54dec96760` above. No pre-fix run or cut.
+
+Focused check: `tests/macro/.lake/build/bin/macro-check` from the repository root; case `GM11b`.
+
+### GM11c — inferred command remaps generated-command duplicate-declaration diagnostics to the invoking command
+
+Actor: a package consumer compiling temp probes and a control via `Harness.runLeanFile` in one
+temp directory holding compiled tracked `FixtureSchema` and `GeneratedSchema`.
+
+Boundary: probe sources import `GqlMacro`, `FixtureSchema`, and `GeneratedSchema`, register the
+schema, open `namespace DuplicateInferredNs` (or `DuplicateExplicitNs` for the explicit control),
+and elaborate the same command twice inside that namespace before `end`. Inferred command
+`gql% FixtureSchema.schema r#"<content of fixtures/codegen/get_event.graphql>"#`; explicit
+control `gql% FixtureSchema.schema GetEvent r#"<content of fixtures/codegen/get_event.graphql>"#`.
+The second `gql%` token position is computed independently from each probe's bytes.
+
+Then:
+
+1. Inferred duplicate probe (second `gql%` unindented): compilation exits nonzero; there is at
+   least one `: error:` line containing `has already been declared`; at least one such line names
+   `DuplicateInferredNs.Generated_GetEvent` and `has already been declared`; every such line
+   parses to the probe file and the independently computed line and zero-based column of the
+   second `gql%` token; combined stdout and stderr contain no `gql-generated` substring.
+2. Inferred indented variant (second `gql%` indented two leading spaces): compilation exits
+   nonzero; every `: error:` line containing `has already been declared` reports the probe file
+   and the independently computed line and column (column 2) of the second `gql%` token; combined
+   output contains no `gql-generated` substring.
+3. Explicit duplicate control (same shape with the explicit command, namespace
+   `DuplicateExplicitNs`): compilation exits nonzero; `: error:` lines containing
+   `has already been declared` name `DuplicateExplicitNs.Generated_GetEvent` and report the probe
+   file and the independently computed line and column of the second `gql%` token; combined
+   output contains no `gql-generated` substring.
+4. Single-inferred-expansion control: the same inferred source shape with one command expansion
+   compiles with exit 0 and emits no line containing `has already been declared`.
+
+Why: diagnostics from elaborating generated declarations are attributed to the invoking inferred
+`gql%` command, never to a generated source name.
+
+Classification: `new surface`. Base observation: shared base observation for
+`b23197e79b14ee18d6577913866a4e54dec96760` above. No pre-fix run or cut.
+
+Focused check: `tests/macro/.lake/build/bin/macro-check` from the repository root; case `GM11c`.
+
+### GM11d — inferred command suppresses generated-declaration linter warnings with same-run affirmative controls
+
+Actor: a package consumer compiling temp sources via `Harness.runLeanFile` in one temp directory
+holding compiled tracked `FixtureSchema` and `GeneratedSchema`, through a shared warning scanner
+collecting every combined stdout and stderr warning diagnostic line carrying `: warning:` (hint
+lines mentioning `warning:` are not diagnostics).
+
+Boundary: the inferred command
+`gql% FixtureSchema.schema r#"<content of fixtures/codegen/get_event.graphql>"#` under
+`set_option linter.missingDocs true in` after the root registration. Three sources share the
+scanner in one run:
+
+1. Clean inferred consumer: imports `GqlMacro`, `FixtureSchema`, and `GeneratedSchema`, registers
+   the schema, elaborates the inferred command under `set_option linter.missingDocs true in`, and
+   declares `def gqlGeneratedDoc : String := Generated_GetEvent.gqlDocument`. Compilation exits 0
+   within 120 seconds and the scanner finds zero warning lines.
+2. Generated-declaration affirmative control: a temp copy of tracked
+   `fixtures/codegen/GeneratedEvent.lean` with `set_option linter.missingDocs true` inserted
+   after its module docstring and immediately before `namespace Generated_GetEvent`, compiled
+   against the compiled `GeneratedSchema`. Compilation exits 0 and the same scanner finds at
+   least one warning line containing `missing doc string` and naming `GqlObject_1`.
+3. Combined command-plus-user warning control: inferred consumer with the same registration and
+   inferred command under `set_option linter.missingDocs true in`, followed by
+   `def gqlUnusedControl (gqlUnusedArg : Nat) : Nat := 1` at a source position computed
+   independently from the control bytes. Compilation exits 0 within 120 seconds; the same
+   scanner finds exactly one warning line; its `<file>:<line>:<column>: warning:` prefix names
+   the control source file and the independently computed line and zero-based column of the
+   `gqlUnusedArg` binder, and the warning text names `gqlUnusedArg`; no generated-declaration
+   warning is present.
+
+Why: generated declarations from the inferred command stay isolated from the missing-docs linter
+while the user's own linter diagnostics remain active.
+
+Classification: `new surface`. Base observation: shared base observation for
+`b23197e79b14ee18d6577913866a4e54dec96760` above. No pre-fix run or cut.
+
+Focused check: `tests/macro/.lake/build/bin/macro-check` from the repository root; case `GM11d`.

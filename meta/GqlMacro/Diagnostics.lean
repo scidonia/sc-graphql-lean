@@ -164,22 +164,38 @@ private def validationErrorPosition : ValidationError → Option SourcePosition
   | .fragments error => some error.position
   | .locationPathFailure _ _ => none
 
+/-- Parse a GraphQL document, reporting parse errors at the mapped position inside the raw string
+literal. -/
+def parseDocument {m : Type → Type} [Monad m] [MonadError m] [MonadRef m]
+    [MonadFileMap m] [MonadOptions m] [AddMessageContext m] [MonadLog m]
+    (litStx : Syntax) (raw : RawDocument) : m LocatedDocument := do
+  match GraphQL.Language.parseLocated raw.content with
+  | .error error =>
+      throwGraphQLError litStx raw (some error.position)
+        m!"gql%: GraphQL parse error: {error.message}"
+  | .ok located => pure located
+
+/-- Validate a parsed GraphQL document against `schema`, reporting validation errors at the mapped
+position inside the raw string literal. -/
+def validateDocument {m : Type → Type} [Monad m] [MonadError m] [MonadRef m]
+    [MonadFileMap m] [MonadOptions m] [AddMessageContext m] [MonadLog m]
+    (schema : GraphQL.Schema.Schema) (litStx : Syntax) (raw : RawDocument)
+    (located : LocatedDocument) : m Unit := do
+  match GraphQL.Validation.validate schema located with
+  | .ok () => pure ()
+  | .error error =>
+      let message :=
+        m!"gql%: GraphQL validation failed in the {layerName error.layer} rules ({validationRuleName error}): {repr error}"
+      throwGraphQLError litStx raw (validationErrorPosition error) message
+
 /-- Parse and validate a GraphQL document against `schema`, reporting parse and validation
 errors at the mapped position inside the raw string literal. -/
 def parseAndValidate {m : Type → Type} [Monad m] [MonadError m] [MonadRef m]
     [MonadFileMap m] [MonadOptions m] [AddMessageContext m] [MonadLog m]
     (schema : GraphQL.Schema.Schema) (litStx : Syntax) (raw : RawDocument) :
     m LocatedDocument := do
-  match GraphQL.Language.parseLocated raw.content with
-  | .error error =>
-      throwGraphQLError litStx raw (some error.position)
-        m!"gql%: GraphQL parse error: {error.message}"
-  | .ok located =>
-      match GraphQL.Validation.validate schema located with
-      | .ok () => pure located
-      | .error error =>
-          let message :=
-            m!"gql%: GraphQL validation failed in the {layerName error.layer} rules ({validationRuleName error}): {repr error}"
-          throwGraphQLError litStx raw (validationErrorPosition error) message
+  let located ← parseDocument litStx raw
+  validateDocument schema litStx raw located
+  pure located
 
 end GqlMacro
