@@ -1,22 +1,25 @@
 import GeneratedTournament
+import GeneratedSchema
 
 /-!
 # Generated Tournament module behavior checks
 
 Actor: a package consumer of the generated `GetTournament` module.
 
-Boundary: the generated public decoder `Generated_GetTournament.GqlDecode_GetTournament`, the
-enum inductive `Generated_GetTournament.GqlEnum_EventStatus`, and the variable encoder
-`Generated_GetTournament.GqlEncodeVariables_GetTournament`, compiled from the tracked
-`fixtures/codegen/GeneratedTournament.lean`.
+Boundary: the generated public decoder `Generated_GetTournament.GqlDecode_GetTournament` and
+variable encoder `Generated_GetTournament.GqlEncodeVariables_GetTournament`, compiled from the
+tracked `fixtures/codegen/GeneratedTournament.lean` against the shared enum inductive
+`GqlEnum_EventStatus` from `GeneratedSchema`.
 
 Every case prints one result and the run exits nonzero when a case does not hold. Compile
-`fixtures/codegen/GeneratedTournament.lean` into a directory on `LEAN_PATH` before running the
-check; no case reaches a network, clock, or external service.
+`fixtures/codegen/GeneratedSchema.lean` and then `fixtures/codegen/GeneratedTournament.lean` into
+a directory on `LEAN_PATH` before running the check; no case reaches a network, clock, or
+external service.
 -/
 
 open Lean (Json)
 open GraphQL.Response
+open GeneratedSchema
 open Generated_GetTournament
 
 /-- Fail unless `condition` holds, reporting `message`. -/

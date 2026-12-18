@@ -1,4 +1,5 @@
 import GeneratedDirectives
+import GeneratedDirectivesSchema
 import GraphQL.Language
 import GraphQL.Schema.SDL
 import GraphQL.Validation
@@ -12,10 +13,12 @@ the built codegen executable.
 Boundary: the generated public document constant `Generated_Directives.gqlDocument` parsed with
 `GraphQL.Language.parseLocated` and validated against `fixtures/codegen/directives_schema.graphql`;
 the generated decoder `GqlDecode_Directives` and variable encoder `GqlEncodeVariables_Directives`
-compiled from `fixtures/codegen/GeneratedDirectives.lean`; and the codegen CLI over the tracked
-schema and operation fixtures writing into a temporary directory.
+compiled from `fixtures/codegen/GeneratedDirectives.lean` against the shared vocabulary
+`GeneratedDirectivesSchema`; and the codegen CLI over the tracked schema and operation fixtures
+writing into a temporary directory.
 
 Every case prints one result and the run exits nonzero when a case does not hold. Compile
+`fixtures/codegen/GeneratedDirectivesSchema.lean` and then
 `fixtures/codegen/GeneratedDirectives.lean` into a directory on `LEAN_PATH` before running the
 check; no case reaches a network, clock, or external service.
 -/
@@ -23,6 +26,7 @@ check; no case reaches a network, clock, or external service.
 open Lean (Json)
 open GraphQL.Language
 open GraphQL.Response
+open GeneratedDirectivesSchema
 open Generated_Directives
 
 private def schemaFixture : String := "fixtures/codegen/directives_schema.graphql"
@@ -62,11 +66,11 @@ private def parseJson (label text : String) : Except String Json :=
   | .error message => .error s!"{label} is not valid JSON: {message}"
 
 /-- Run the built executable with the repository root as its working directory. -/
-private def runCodegen (schema operation operationName output : String) :
+private def runCodegen (schema operation operationName output vocabularyModule : String) :
     IO IO.Process.Output :=
   IO.Process.output {
     cmd := codegenExecutable
-    args := #[schema, operation, operationName, output]
+    args := #["operation", schema, operation, operationName, output, vocabularyModule]
     cwd := some "."
   }
 
@@ -387,6 +391,7 @@ private def checkRegeneration : IO (Except String Unit) := do
   IO.FS.withTempDir fun directory => do
     let output := directory / "GeneratedDirectives.lean"
     let run ← runCodegen schemaFixture operationFixture "Directives" output.toString
+      "GeneratedDirectivesSchema"
     if run.exitCode != 0 then
       return .error s!"the CLI exited {run.exitCode}, expected 0: {run.stderr}"
     let wroteOutput ← output.pathExists

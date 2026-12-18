@@ -6,9 +6,9 @@ import GraphQL.Language
 Actor: a package consumer invoking the built codegen executable.
 
 Boundary: the built `codegen/.lake/build/bin/codegen` executable, invoked through
-`IO.Process.output` from the repository root over the tracked schema
-`fixtures/codegen/schema.graphql` and a scratch operation document written into a temporary
-directory, writing to a fresh temporary output path. The generated module's namespace
+`IO.Process.output` from the repository root with its `operation` subcommand and a vocabulary
+module argument over the tracked schema `fixtures/codegen/schema.graphql` and a scratch operation
+document written into a temporary directory, writing to a fresh temporary output path. The generated module's namespace
 declaration line and its emitted `gqlDocument` text, parsed with
 `GraphQL.Language.parseLocated`, are the observable output.
 
@@ -41,11 +41,11 @@ private def expect (condition : Bool) (message : String) : Except String Unit :=
   if condition then .ok () else .error message
 
 /-- Run the built executable with the repository root as its working directory. -/
-private def runCodegen (schema operation operationName output : String) :
+private def runCodegen (schema operation operationName output vocabularyModule : String) :
     IO IO.Process.Output :=
   IO.Process.output {
     cmd := codegenExecutable
-    args := #[schema, operation, operationName, output]
+    args := #["operation", schema, operation, operationName, output, vocabularyModule]
     cwd := some "."
   }
 
@@ -118,7 +118,7 @@ private def checkAnonymousGeneration : IO (Except String Unit) := do
     let operation := directory / "anonymous_event.graphql"
     let output := directory / "AnonymousEvent.lean"
     IO.FS.writeFile operation anonymousEventText
-    let run ← runCodegen schemaFixture operation.toString "AnonymousEvent" output.toString
+    let run ← runCodegen schemaFixture operation.toString "AnonymousEvent" output.toString "GeneratedSchema"
     let wroteOutput ← output.pathExists
     let moduleText ← if wroteOutput then IO.FS.readFile output else pure ""
     pure do
@@ -156,7 +156,7 @@ private def checkSelectedNamedOperation : IO (Except String Unit) := do
     let operation := directory / "multi_named.graphql"
     let output := directory / "FirstEvent.lean"
     IO.FS.writeFile operation multiNamedText
-    let run ← runCodegen schemaFixture operation.toString "FirstEvent" output.toString
+    let run ← runCodegen schemaFixture operation.toString "FirstEvent" output.toString "GeneratedSchema"
     let wroteOutput ← output.pathExists
     let moduleText ← if wroteOutput then IO.FS.readFile output else pure ""
     pure do
@@ -195,9 +195,9 @@ private def checkMissingOperationRefusal : IO (Except String Unit) := do
     let controlOutput := directory / "FirstEvent.lean"
     let refusedOutput := directory / "NoSuchOperation.lean"
     IO.FS.writeFile operation multiNamedText
-    let controlRun ← runCodegen schemaFixture operation.toString "FirstEvent" controlOutput.toString
+    let controlRun ← runCodegen schemaFixture operation.toString "FirstEvent" controlOutput.toString "GeneratedSchema"
     let controlWrote ← controlOutput.pathExists
-    let refusedRun ← runCodegen schemaFixture operation.toString "NoSuchOperation" refusedOutput.toString
+    let refusedRun ← runCodegen schemaFixture operation.toString "NoSuchOperation" refusedOutput.toString "GeneratedSchema"
     let refusedWrote ← refusedOutput.pathExists
     pure do
       let _ ← expect (refusedRun.exitCode != 0)
@@ -233,11 +233,11 @@ private def checkAmbiguousRefusal : IO (Except String Unit) := do
     IO.FS.writeFile controlOperation anonymousEventText
     IO.FS.writeFile anonymousOperation twoAnonymousText
     IO.FS.writeFile mixedOperation mixedAnonymousNamedText
-    let controlRun ← runCodegen schemaFixture controlOperation.toString "AnonymousEvent" controlOutput.toString
+    let controlRun ← runCodegen schemaFixture controlOperation.toString "AnonymousEvent" controlOutput.toString "GeneratedSchema"
     let controlWrote ← controlOutput.pathExists
-    let anonymousRun ← runCodegen schemaFixture anonymousOperation.toString "AnonymousEvent" anonymousOutput.toString
+    let anonymousRun ← runCodegen schemaFixture anonymousOperation.toString "AnonymousEvent" anonymousOutput.toString "GeneratedSchema"
     let anonymousWrote ← anonymousOutput.pathExists
-    let mixedRun ← runCodegen schemaFixture mixedOperation.toString "FirstEvent" mixedOutput.toString
+    let mixedRun ← runCodegen schemaFixture mixedOperation.toString "FirstEvent" mixedOutput.toString "GeneratedSchema"
     let mixedWrote ← mixedOutput.pathExists
     pure do
       let _ ← expect (anonymousRun.exitCode != 0)

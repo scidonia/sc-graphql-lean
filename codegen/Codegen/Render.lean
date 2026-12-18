@@ -1,15 +1,18 @@
-import Codegen.Model
+import Codegen.Vocabulary
 
 /-!
 # `Codegen.Render`
 
-The renderer turns a `Codegen.TypedOperation` into one Lean source file.
+The renderer turns a `Codegen.TypedOperation` and the name of its shared schema vocabulary
+module into one Lean source file that imports and opens that module.
 
-The output order is fixed: the module header, then only the helpers the operation needs, then
-one inductive, open decoder, and closed encoder per used enum, then each input object structure
-with its presence-aware encoder in dependency order, then each object and abstract selection
-shape with its decoder in dependency order, then the variables structure and its encoder, then
-the response entry point, then the `gqlDocument` document text. The document reconstructs the
+The output order is fixed: the module header, then each object and abstract selection shape with
+its decoder in dependency order, then the variables structure and its encoder, then the response
+entry point, then the `gqlDocument` document text, then the positional variables builder, the
+`Operation` binding over `gqlDocument`, and the request helper composed from the binding and the
+builder. The shared helpers, enums, input-object
+structures, and mapped-scalar aliases live in the vocabulary module and are referenced by name.
+The document reconstructs the
 operation definition with its preserved operation directives and selection entries — field
 entries carrying their preserved directives, named fragment spreads with their supplied arguments
 and preserved directives, and recursive inline-fragment entries with their type conditions,
@@ -46,33 +49,13 @@ namespace Codegen
 
 open GraphQL.Language
 
-/-! ## Literals and shapes -/
-
-/-- Escape one character for a Lean string literal. A GraphQL response key or variable name
-contains only letters, digits, and underscores, so the control escapes are the complete set a
-renderable name can need. -/
-private def escapeChar : Char → String
-  | '"' => "\\\""
-  | '\\' => "\\\\"
-  | '\n' => "\\n"
-  | '\r' => "\\r"
-  | '\t' => "\\t"
-  | char => char.toString
-
-/-- Render a string as a Lean string literal. -/
-def stringLiteral (value : String) : String :=
-  "\"" ++ String.join (value.toList.map escapeChar) ++ "\""
-
-/-- The Lean structure field name of a GraphQL response key or variable name: the `gql_` category
-prefix in front of the unchanged GraphQL spelling. The prefix is injective and makes every
-GraphQL name a valid Lean identifier, so no name has to be reserved or rewritten. -/
-def fieldLabel (name : String) : String := "gql_" ++ name
+/-! ## Shapes -/
 
 /-- A type expression that is already parenthesized when it is compound, so it can sit inside a
 larger type expression. -/
 def typeAtom : OutputShape → String
   | .scalar kind => kind.leanType
-  | .customScalar mapping => s!"({mapping.leanType})"
+  | .customScalar mapping => s!"({scalarLeanTypeName mapping.name})"
   | .enum definition => definition.leanType
   | .object id => s!"GqlObject_{id}"
   | .abstract id => s!"GqlAbstract_{id}"
@@ -81,25 +64,10 @@ def typeAtom : OutputShape → String
 
 /-- The Lean type expression of an output shape, without redundant outer parentheses. -/
 def typeExpr : OutputShape → String
-  | .customScalar mapping => mapping.leanType
+  | .customScalar mapping => scalarLeanTypeName mapping.name
   | .array element => s!"Array {typeAtom element}"
   | .nullable inner => s!"Option {typeAtom inner}"
   | shape => typeAtom shape
-
-/-- The Lean type expression of an input type, parenthesized when it is compound, so it can sit
-inside a larger type expression. -/
-private def inputTypeAtom : InputType → String
-  | .scalar scalar => scalar.leanType
-  | .inputObject typeName => s!"GqlInput_{typeName}"
-  | .list element => s!"(Array {inputTypeAtom element})"
-  | .nullable inner => s!"(Option {inputTypeAtom inner})"
-
-/-- The Lean type expression of an input type, without redundant outer parentheses. -/
-private def inputTypeExpr : InputType → String
-  | .scalar scalar => scalar.leanType
-  | .inputObject typeName => s!"GqlInput_{typeName}"
-  | .list element => s!"Array {inputTypeAtom element}"
-  | .nullable inner => s!"Option {inputTypeAtom inner}"
 
 mutual
 
@@ -119,7 +87,7 @@ private partial def nonNullDecoderExpr (shape : OutputShape) : String :=
   | .scalar .boolean => "asBool"
   | .scalar .int => "asInt"
   | .scalar .float => "GqlDecodeFloat"
-  | .customScalar mapping => s!"({mapping.decoder})"
+  | .customScalar mapping => scalarDecoderName mapping.name
   | .enum definition => s!"GqlDecodeEnum_{definition.name}"
   | .object id => s!"GqlDecodeObject_{id}"
   | .abstract id => s!"GqlDecodeAbstract_{id}"
@@ -133,155 +101,31 @@ field and a present null stay distinct. -/
 private def fieldType (field : OutputField) : String :=
   if field.condition.isConditional then s!"GqlPresence {typeAtom field.shape}" else typeExpr field.shape
 
-/-- Whether any shape in the operation is a list. -/
-private def shapeUsesArray : OutputShape → Bool
-  | .scalar _ => false
-  | .customScalar _ => false
-  | .enum _ => false
-  | .object _ => false
-  | .abstract _ => false
-  | .array _ => true
-  | .nullable inner => shapeUsesArray inner
-
-/-- Whether any shape in the operation decodes a `Float`. -/
-private def shapeUsesFloat : OutputShape → Bool
-  | .scalar .float => true
-  | .scalar _ => false
-  | .customScalar _ => false
-  | .enum _ => false
-  | .object _ => false
-  | .abstract _ => false
-  | .array element => shapeUsesFloat element
-  | .nullable inner => shapeUsesFloat inner
-
-/-- Whether the operation has a conditional field. -/
-private def usesFieldPresence (operation : TypedOperation) : Bool :=
-  operation.objects.any fun object =>
-    object.fields.any fun field => field.condition.isConditional
-
-/-- Whether the operation has an omittable variable. -/
-private def usesVariablesPresence (operation : TypedOperation) : Bool :=
-  operation.variables.any fun input => !input.required
-
-/-- Whether any output shape needs `GqlDecodeArray`. -/
-private def usesArray (operation : TypedOperation) : Bool :=
-  operation.objects.any fun object =>
-    object.fields.any fun field => shapeUsesArray field.shape
-
-/-- Whether any output shape needs `GqlDecodeFloat`. -/
-private def usesFloatOutput (operation : TypedOperation) : Bool :=
-  operation.objects.any fun object =>
-    object.fields.any fun field => shapeUsesFloat field.shape
-
-/-- Whether an input type contains a list. A list inside a referenced input object's fields is
-counted separately over the operation's input object definitions. -/
-private def inputTypeUsesList : InputType → Bool
-  | .scalar _ => false
-  | .inputObject _ => false
-  | .list _ => true
-  | .nullable inner => inputTypeUsesList inner
-
-/-- Whether an input type contains a `Float` leaf. A `Float` inside a referenced input object's
-fields is counted separately over the operation's input object definitions. -/
-private def inputTypeUsesFloat : InputType → Bool
-  | .scalar (.builtin .float) => true
-  | .scalar _ => false
-  | .inputObject _ => false
-  | .list element => inputTypeUsesFloat element
-  | .nullable inner => inputTypeUsesFloat inner
-
-/-- Whether any variable or input-object field needs `GqlEncodeArray`. -/
-private def usesArrayInput (operation : TypedOperation) : Bool :=
-  operation.variables.any (fun input => inputTypeUsesList input.inputType) ||
-  operation.inputObjects.any fun inputObject =>
-    inputObject.fields.any fun field => inputTypeUsesList field.inputType
-
-/-- Whether any variable or input-object field needs `GqlEncodeFloat`. -/
-private def usesFloatInput (operation : TypedOperation) : Bool :=
-  operation.variables.any (fun input => inputTypeUsesFloat input.inputType) ||
-  operation.inputObjects.any fun inputObject =>
-    inputObject.fields.any fun field => inputTypeUsesFloat field.inputType
-
-/-- Whether an input object has a non-required field, which needs the presence type. -/
-private def usesInputObjectPresence (operation : TypedOperation) : Bool :=
-  operation.inputObjects.any fun inputObject =>
-    inputObject.fields.any fun field => !field.required
-
 /-! ## Blocks -/
 
-/-- The module header: the fixed preamble and the namespace the generated API lives in. -/
-private def header (operation : TypedOperation) : List String :=
+/-- The module header: the fixed preamble, imports, namespace, and opens the generated API lives
+in. -/
+private def header (operation : TypedOperation) (vocabularyModule : String) : List String :=
   [ "import GraphQL.Response"
+  , "import GraphQL.Protocol.Operation"
+  , "import GraphQL.Protocol.Http"
+  , s!"import {vocabularyModule}"
   , ""
   , "/-!"
-  , s!"Generated from the `{operation.name}` operation against a pinned schema. Regenerate with the"
-  , "codegen executable; do not edit this file by hand."
+  , s!"Generated from the `{operation.name}` operation against a pinned schema. Shared schema"
+  , s!"vocabulary values and helpers come from `{vocabularyModule}`; response shapes, variables,"
+  , "and the document belong to this module. The module defines the positional variables builder"
+  , s!"`GqlBuildVariables_{operation.name}`, the `Operation` binding"
+  , s!"`GqlOperation_{operation.name}`, and the request helper `GqlRequest_{operation.name}`."
+  , "Regenerate with the codegen executable; do not edit this file by hand."
   , "-/"
   , ""
   , s!"namespace Generated_{operation.name}"
   , ""
-  , "open Lean (Json JsonNumber)"
+  , "open Lean (Json)"
   , "open GraphQL.Response"
-  , "" ]
-
-/-- The presence type used for an omittable variable and a conditional field. -/
-private def presenceType : List String :=
-  [ "/-- A value the request may omit, kept apart from a present value. -/"
-  , "inductive GqlPresence (α : Type) where"
-  , "  | omitted"
-  , "  | present (value : α)"
-  , "deriving Repr, BEq"
-  , "" ]
-
-/-- The decoder for a conditional field: an absent member is omitted, and a present member is
-decoded through the regular field helper. -/
-private def presenceDecoder : List String :=
-  [ "private def GqlDecodePresent (gqlName : String) (gqlDecode : Json → Except DecodeError α)"
-  , "    (gqlJson : Json) : Except DecodeError (GqlPresence α) :="
-  , "  match gqlJson with"
-  , "  | .obj _ =>"
-  , "    match member? gqlJson gqlName with"
-  , "    | none => .ok .omitted"
-  , "    | some _ => (field gqlName gqlDecode gqlJson).map .present"
-  , "  | _ => .error { path := #[PathSegment.field gqlName],"
-  , "                  message := s!\"expected an object at member {gqlName}\" }"
-  , "" ]
-
-/-- The list decoder: every element decodes through its own shape, and a failure from an element
-is prefixed with that element's index. -/
-private def arrayDecoder : List String :=
-  [ "private def GqlDecodeArray (gqlDecode : Json → Except DecodeError α) (gqlJson : Json) :"
-  , "    Except DecodeError (Array α) := do"
-  , "  let gqlValues ← asArray gqlJson"
-  , "  gqlValues.mapIdxM fun gqlIndex gqlValue =>"
-  , "    (gqlDecode gqlValue).mapError fun gqlError =>"
-  , "      { gqlError with path := #[PathSegment.index gqlIndex] ++ gqlError.path }"
-  , "" ]
-
-/-- The list encoder: every element encodes through its own encoder, so an element refusal
-propagates unchanged as the list's refusal. -/
-private def arrayEncoder : List String :=
-  [ "private def GqlEncodeArray (gqlEncode : α → Except String Json) (gqlValues : Array α) :"
-  , "    Except String Json := do"
-  , "  let gqlEncoded ← gqlValues.mapM gqlEncode"
-  , "  return Json.arr gqlEncoded"
-  , "" ]
-
-/-- The `Float` response decoder. -/
-private def floatDecoder : List String :=
-  [ "private def GqlDecodeFloat (gqlJson : Json) : Except DecodeError Float :="
-  , "  match gqlJson.getNum? with"
-  , "  | .ok gqlNumber => .ok gqlNumber.toFloat"
-  , "  | .error gqlMessage => .error { message := gqlMessage }"
-  , "" ]
-
-/-- The `Float` variable encoder. A non-finite value has no JSON number form, so encoding is a
-failure rather than a silent substitution. -/
-private def floatEncoder : List String :=
-  [ "private def GqlEncodeFloat (gqlValue : Float) : Except String Json :="
-  , "  match JsonNumber.fromFloat? gqlValue with"
-  , "  | .inl gqlMessage => .error gqlMessage"
-  , "  | .inr gqlNumber => .ok (Json.num gqlNumber)"
+  , "open GraphQL.Protocol.Operation"
+  , s!"open {vocabularyModule}"
   , "" ]
 
 /-- One object structure and its decoder. -/
@@ -309,13 +153,6 @@ private def objectBlock (object : OutputObject) : List String :=
     fields.map decoderBinding ++
     [literal, ""]
   structureLines ++ decoder
-
-/-- The Lean constructor name of one declared enum value or selected concrete type. The declared
-GraphQL spelling is kept and escaped as a Lean identifier, except a spelling literally named
-`other`, which gets a distinct name so it cannot collide with the open-output fallback
-constructor `other`. -/
-private def escapedConstructorName (value : String) : String :=
-  if value == "other" then "«other!»" else s!"«{value}»"
 
 /-- One abstract selection's sum inductive and `__typename`-discriminated decoder. Each selected
 concrete type gets a constructor carrying the decoded common object and its concrete-specific
@@ -348,73 +185,6 @@ private def variableType (input : InputVariable) : String :=
   if input.required then inputTypeExpr input.inputType
   else s!"GqlPresence {inputTypeAtom input.inputType}"
 
-/-- One enum's inductive, open output decoder, and closed input encoder. The decoder maps a
-declared value string to its constructor and any other string to `other`, carrying the raw
-name; the encoder maps each declared constructor to its exact GraphQL name and refuses `other`
-with a diagnostic. -/
-private def enumBlock (enum : EnumType) : List String :=
-  let typeName := enum.leanType
-  let inductiveLines :=
-    [s!"inductive {typeName} where"]
-    ++ enum.values.map (fun value => s!"  | {escapedConstructorName value}")
-    ++ ["  | other (raw : String)", "deriving Repr, BEq", ""]
-  let decoderArm (value : String) : String :=
-    s!"  | {stringLiteral value} => .ok (.{escapedConstructorName value})"
-  let decoderLines :=
-    [s!"def GqlDecodeEnum_{enum.name} (gqlJson : Json) : Except DecodeError {typeName} := do"
-    , "  let gqlText ← asString gqlJson"
-    , "  match gqlText with"]
-    ++ enum.values.map decoderArm
-    ++ ["  | gqlOther => .ok (.other gqlOther)", ""]
-  let encoderArm (value : String) : String :=
-    s!"  | .{escapedConstructorName value} => .ok (Json.str {stringLiteral value})"
-  let encoderLines :=
-    [s!"def GqlEncodeEnum_{enum.name} (gqlValue : {typeName}) : Except String Json :="
-    , "  match gqlValue with"]
-    ++ enum.values.map encoderArm
-    ++ ["  | .other gqlRaw => .error s!\"enum type " ++ enum.name
-        ++ " has no declared value {gqlRaw}; only declared values can be encoded\"", ""]
-  inductiveLines ++ decoderLines ++ encoderLines
-
-/-- The enum types a shape mentions, in shape order. -/
-private def shapeEnums : OutputShape → List EnumType
-  | .enum definition => [definition]
-  | .array element => shapeEnums element
-  | .nullable inner => shapeEnums inner
-  | _ => []
-
-/-- The enum types an input type mentions directly, in type order. Enums inside a referenced
-input object's fields are collected separately over the operation's input object definitions. -/
-private def inputTypeEnums : InputType → List EnumType
-  | .scalar (.enum definition) => [definition]
-  | .scalar _ => []
-  | .inputObject _ => []
-  | .list element => inputTypeEnums element
-  | .nullable inner => inputTypeEnums inner
-
-/-- The enum types a variable mentions, in type order. -/
-private def variableEnums (input : InputVariable) : List EnumType :=
-  inputTypeEnums input.inputType
-
-/-- The enum types an input-object field mentions, in field order. -/
-private def inputObjectEnums (inputObject : InputObject) : List EnumType :=
-  inputObject.fields.toList.flatMap fun field => inputTypeEnums field.inputType
-
-/-- Deduplicate enums by name, keeping first-seen order. -/
-private def uniqueEnums (candidates : List EnumType) : List EnumType :=
-  candidates.foldl (fun accumulated enum =>
-    if accumulated.any (fun existing => existing.name == enum.name) then accumulated
-    else accumulated ++ [enum]) []
-
-/-- Every enum the operation uses, in deterministic first-seen order over the output shapes, the
-variables, and then the input-object fields. -/
-private def usedEnums (operation : TypedOperation) : List EnumType :=
-  let outputEnums := operation.objects.toList.flatMap fun object =>
-    object.fields.toList.flatMap fun field => shapeEnums field.shape
-  let inputEnums := operation.variables.toList.flatMap variableEnums
-  let inputObjectEnumsList := operation.inputObjects.toList.flatMap inputObjectEnums
-  uniqueEnums (outputEnums ++ inputEnums ++ inputObjectEnumsList)
-
 /-- A scalar value encoded as JSON. -/
 private def encodeValue (scalar : ScalarKind) (value : String) : String :=
   match scalar with
@@ -444,7 +214,7 @@ private def encodeScalarVariable (access : String) (pushValue : String → Strin
     | .builtin kind =>
       ["  " ++ pushValue (encodeValue kind access)]
     | .custom mapping =>
-      ["  let gqlEncoded ← (" ++ mapping.encoder ++ ") " ++ access
+      ["  let gqlEncoded ← " ++ scalarEncoderName mapping.name ++ " " ++ access
       , "  " ++ pushValue "gqlEncoded"]
     | .enum definition =>
       ["  let gqlEncoded ← GqlEncodeEnum_" ++ definition.name ++ " " ++ access
@@ -464,7 +234,7 @@ private def encodeScalarVariable (access : String) (pushValue : String → Strin
             ["      | some gqlText => " ++ pushValue (encodeValue kind "gqlText")]
           | .custom mapping =>
             ["      | some gqlCustom => do"
-            , "          let gqlEncoded ← (" ++ mapping.encoder ++ ") gqlCustom"
+            , "          let gqlEncoded ← " ++ scalarEncoderName mapping.name ++ " gqlCustom"
             , "          " ++ pushValue "gqlEncoded"]
           | .enum definition =>
             ["      | some gqlEnum => do"
@@ -478,69 +248,12 @@ private def encodeScalarVariable (access : String) (pushValue : String → Strin
         | .builtin kind =>
           ["      " ++ pushValue (encodeValue kind "gqlValue")]
         | .custom mapping =>
-          ["      let gqlEncoded ← (" ++ mapping.encoder ++ ") gqlValue"
+          ["      let gqlEncoded ← " ++ scalarEncoderName mapping.name ++ " gqlValue"
           , "      " ++ pushValue "gqlEncoded"]
         | .enum definition =>
           ["      let gqlEncoded ← GqlEncodeEnum_" ++ definition.name ++ " gqlValue"
           , "      " ++ pushValue "gqlEncoded"]
     header ++ body
-
-/-- The Lean expression that encodes a value of an input type as JSON, including its list and
-nullable wrappers. A list encodes elementwise with `GqlEncodeArray`; a nullable value encodes a
-present null as JSON null and any present value through its inner encoder. -/
-private def inputEncoderExpr : InputType → String
-  | .scalar (.builtin .string) => "(fun gqlValue => .ok (Json.str gqlValue))"
-  | .scalar (.builtin .id) => "(fun gqlValue => .ok (Json.str gqlValue))"
-  | .scalar (.builtin .boolean) => "(fun gqlValue => .ok (Json.bool gqlValue))"
-  | .scalar (.builtin .int) => "(fun (gqlValue : Int) => .ok (Json.num gqlValue))"
-  | .scalar (.builtin .float) => "GqlEncodeFloat"
-  | .scalar (.custom mapping) => s!"({mapping.encoder})"
-  | .scalar (.enum definition) => s!"GqlEncodeEnum_{definition.name}"
-  | .inputObject typeName => s!"GqlEncodeInput_{typeName}"
-  | .list element => s!"(GqlEncodeArray {inputEncoderExpr element})"
-  | .nullable inner =>
-    s!"(fun gqlValue => match gqlValue with | none => .ok Json.null | some gqlInner => {inputEncoderExpr inner} gqlInner)"
-
-/-- The Lean type of one input-object field: a required field is its declared type, and a
-non-required field is a presence value wrapping its declared type, so omitted and explicitly
-null stay distinct while an omitted field leaves the member absent. -/
-private def inputFieldType (field : InputObjectField) : String :=
-  if field.required then inputTypeExpr field.inputType
-  else s!"GqlPresence {inputTypeAtom field.inputType}"
-
-/-- The encoder statements for one input-object field. A required field is always written; a
-non-required field is written only when present, and a present null is encoded as JSON null by
-the composed input encoder. A non-required field's omission writes no member, so the server
-applies its declared default. -/
-private def encodeInputField (field : InputObjectField) : List String :=
-  let key := stringLiteral field.name
-  let access := s!"gqlInput.{fieldLabel field.name}"
-  let encode := inputEncoderExpr field.inputType
-  if field.required then
-    [ "  let gqlEncoded ← " ++ encode ++ " " ++ access
-    , "  gqlMembers := gqlMembers.push (" ++ key ++ ", gqlEncoded)" ]
-  else
-    [ "  match " ++ access ++ " with"
-    , "  | .omitted => pure ()"
-    , "  | .present gqlValue => do"
-    , "      let gqlEncoded ← " ++ encode ++ " gqlValue"
-    , "      gqlMembers := gqlMembers.push (" ++ key ++ ", gqlEncoded)" ]
-
-/-- One input object's structure and encoder. -/
-private def inputObjectBlock (inputObject : InputObject) : List String :=
-  let typeName := s!"GqlInput_{inputObject.typeName}"
-  let encoderName := s!"GqlEncodeInput_{inputObject.typeName}"
-  let fields := inputObject.fields.toList
-  let structureLines :=
-    [s!"structure {typeName} where"] ++
-    fields.map (fun field => s!"  {fieldLabel field.name} : {inputFieldType field}") ++
-    ["deriving Repr, BEq", ""]
-  let encoder :=
-    [s!"def {encoderName} (gqlInput : {typeName}) : Except String Json := do"
-    , "  let mut gqlMembers : Array (String × Json) := #[]"] ++
-    fields.flatMap encodeInputField ++
-    ["  return Json.mkObj gqlMembers.toList", ""]
-  structureLines ++ encoder
 
 /-- The encoder statements for one variable. A scalar variable keeps the direct single-value
 encoding; a variable whose type contains a list encodes its value through the composed
@@ -782,6 +495,72 @@ private def operationDocumentText (operation : TypedOperation) : String :=
 private def documentBlock (operation : TypedOperation) : List String :=
   [ "", s!"def gqlDocument : String := {stringLiteral (operationDocumentText operation)}" ]
 
+/-- The positional builder parameters in required-first order: every required variable first in
+declaration order, then every defaulted or optional variable in declaration order. -/
+private def builderParameters (operation : TypedOperation) : List InputVariable :=
+  let variables := operation.variables.toList
+  variables.filter (fun input => input.required) ++
+    variables.filter (fun input => !input.required)
+
+/-- The rendered parameter list of the variables builder and the request helper. A required
+variable is a plain undefaulted parameter; a defaulted or optional variable is a `GqlPresence`
+parameter defaulted to `.omitted`. A zero-variable operation has no parameters. -/
+private def builderParameterText (operation : TypedOperation) : String :=
+  let parameters := builderParameters operation
+  if parameters.isEmpty then ""
+  else
+    " " ++ String.intercalate " " (parameters.map fun input =>
+      let name := fieldLabel input.name
+      if input.required then
+        s!"({name} : {inputTypeExpr input.inputType})"
+      else
+        s!"({name} : {variableType input} := .omitted)")
+
+/-- The positional variables builder: all required variables first in declaration order as plain
+undefaulted parameters, then all defaulted or optional variables in declaration order as
+`GqlPresence` parameters defaulted to `.omitted`. -/
+private def builderBlock (operation : TypedOperation) : List String :=
+  let fieldAssignments := operation.variables.toList.map fun input =>
+    s!"{fieldLabel input.name} := {fieldLabel input.name}"
+  let value :=
+    if fieldAssignments.isEmpty then "{}"
+    else "{ " ++ String.intercalate ", " fieldAssignments ++ " }"
+  if operation.variables.isEmpty then
+    [ "", s!"def GqlBuildVariables_{operation.name} : GqlVariables_{operation.name} := {value}" ]
+  else
+    [ ""
+    , s!"def GqlBuildVariables_{operation.name}{builderParameterText operation} :"
+    , s!"    GqlVariables_{operation.name} :="
+    , s!"  {value}" ]
+
+/-- The `Operation` binding over the reconstructed document text and the generated encoder,
+carrying the declared operation name for a named operation and `none` for an anonymous one. -/
+private def operationBlock (operation : TypedOperation) : List String :=
+  let operationName := match operation.declaredName with
+    | some name => s!"(some {stringLiteral name})"
+    | none => "none"
+  [ ""
+  , s!"def GqlOperation_{operation.name} :"
+  , "    Except GraphQL.Protocol.Operation.OperationError"
+  , s!"      (GraphQL.Protocol.Operation.Operation GqlVariables_{operation.name}) :="
+  , s!"  GraphQL.Protocol.Operation.ofText? {operationName} gqlDocument"
+  , s!"    GqlEncodeVariables_{operation.name}" ]
+
+/-- The request helper: takes the same required-first parameter order as the positional builder,
+runs the `Operation` binding, and turns the operation and built variables into a
+`GraphQL.Protocol.Http.Request` through `GraphQL.Protocol.Operation.request`. -/
+private def requestBlock (operation : TypedOperation) : List String :=
+  let arguments := (builderParameters operation).map fun input => fieldLabel input.name
+  let variables :=
+    if arguments.isEmpty then s!"GqlBuildVariables_{operation.name}"
+    else s!"(GqlBuildVariables_{operation.name} {String.intercalate " " arguments})"
+  [ ""
+  , s!"def GqlRequest_{operation.name}{builderParameterText operation} :"
+  , "    Except GraphQL.Protocol.Operation.OperationError GraphQL.Protocol.Http.Request := do"
+  , s!"  let operation ← GqlOperation_{operation.name}"
+  , "  GraphQL.Protocol.Operation.request operation"
+  , s!"    {variables}" ]
+
 /-! ## Declaration order -/
 
 mutual
@@ -844,22 +623,13 @@ private def outputBlocks (operation : TypedOperation) : List String :=
     | some root => (emitObjectBlock operation root.id [] []).2
     | none => []
 
-/-- Render the whole generated module. -/
-def render (operation : TypedOperation) : String :=
-  let helpers :=
-    (if usesFieldPresence operation || usesVariablesPresence operation ||
-        usesInputObjectPresence operation then presenceType else []) ++
-    (if usesFieldPresence operation then presenceDecoder else []) ++
-    (if usesArray operation then arrayDecoder else []) ++
-    (if usesArrayInput operation then arrayEncoder else []) ++
-    (if usesFloatOutput operation then floatDecoder else []) ++
-    (if usesFloatInput operation then floatEncoder else [])
-  let enums := (usedEnums operation).flatMap enumBlock
-  let inputObjects := operation.inputObjects.toList.flatMap inputObjectBlock
+/-- Render the whole generated operation module against its shared vocabulary module. -/
+def render (operation : TypedOperation) (vocabularyModule : String) : String :=
   let outputs := outputBlocks operation
   let lines :=
-    header operation ++ helpers ++ enums ++ inputObjects ++ outputs ++ variablesBlock operation ++
-      entryPoint operation ++ documentBlock operation
+    header operation vocabularyModule ++ outputs ++ variablesBlock operation ++
+      entryPoint operation ++ documentBlock operation ++ builderBlock operation ++
+      operationBlock operation ++ requestBlock operation
   String.intercalate "\n" lines ++ "\n"
 
 end Codegen

@@ -12,10 +12,13 @@ The render-success cases are taken in sorted case-id order. When there are at mo
 sampled, at indices `i * (count - 1) / 7` for `i = 0, ..., 7`, which spreads the sample across the
 sorted list and always includes the first and last successes.
 
-Each sampled module is written to a temporary directory under the system temp directory and
-compiled by spawning the `lean` compiler directly, with `LEAN_PATH` set to the built library
-directories of the root `graphql` package and the `codegen` package. Each compile is bounded at
-120 seconds; a timeout, a spawn failure, or a nonzero compiler exit is reported as a compile
+Each sampled case is written to its own subdirectory under the system temp directory: the
+shared vocabulary module as `GeneratedVocabulary.lean` and the operation module as
+`sample_<i>.lean`. The vocabulary module is compiled first with `LEAN_PATH` set to the built
+library directories `.lake/build/lib/lean`, `.lake/packages/http/.lake/build/lib/lean`, and
+`codegen/.lake/build/lib/lean`, then the operation module is compiled with the sample directory
+prepended to that `LEAN_PATH`. Each compile is bounded
+at 120 seconds; a timeout, a spawn failure, or a nonzero compiler exit is reported as a compile
 failure rather than a crash. The temporary directory is removed after the stage on every failure
 path the check controls, and nothing is written into the repository.
 -/
@@ -99,7 +102,8 @@ private partial def awaitPromise {α : Type} (promise : IO.Promise α) (deadline
   awaitPromise promise deadline
 
 private def leanPathEntries : List String :=
-  [".lake/build/lib/lean", "codegen/.lake/build/lib/lean"]
+  [".lake/build/lib/lean", ".lake/packages/http/.lake/build/lib/lean",
+    "codegen/.lake/build/lib/lean"]
 
 private def leanBuildPrerequisite : IO (Except String String) := do
   let root ← IO.currentDir
@@ -114,6 +118,11 @@ private def leanBuildPrerequisite : IO (Except String String) := do
   if !(← responseOlean.pathExists) then
     return .error
       s!"compile prerequisites missing: {responseOlean.toString} does not exist; run `lake build` from the repository root"
+  let httpValueOlean :=
+    pathJoin (pathJoin root ".lake/packages/http/.lake/build/lib/lean") "Http/Value.olean"
+  if !(← httpValueOlean.pathExists) then
+    return .error
+      s!"compile prerequisites missing: {httpValueOlean.toString} does not exist; run `lake build` from the repository root"
   pure (.ok (String.intercalate ":" entries.toList))
 
 private def runLean (workDir : System.FilePath) (sourceName oleanName leanPath : String) :
@@ -172,17 +181,30 @@ private def runLean (workDir : System.FilePath) (sourceName oleanName leanPath :
 
 private def compileOne (workDir : System.FilePath) (leanPath : String) (index : Nat)
     (result : CaseResult) : IO CompileCaseResult := do
-  match result.rendered with
-  | none =>
+  match result.rendered, result.renderedVocabulary with
+  | none, _ =>
     pure { caseId := result.caseId,
            outcome := .failed "render success carries no rendered module source" }
-  | some source =>
+  | some _, none =>
+    pure { caseId := result.caseId,
+           outcome := .failed "render success carries no rendered vocabulary module source" }
+  | some source, some vocabulary =>
+    let sampleDir := pathJoin workDir s!"sample_{index}"
+    let vocabularySourceName := "GeneratedVocabulary.lean"
+    let vocabularyOleanName := "GeneratedVocabulary.olean"
     let sourceName := s!"sample_{index}.lean"
     let oleanName := s!"sample_{index}.olean"
     let outcome ←
       try
-        IO.FS.writeFile (pathJoin workDir sourceName) source
-        runLean workDir sourceName oleanName leanPath
+        IO.FS.createDir sampleDir
+        IO.FS.writeFile (pathJoin sampleDir vocabularySourceName) vocabulary
+        IO.FS.writeFile (pathJoin sampleDir sourceName) source
+        match ← runLean sampleDir vocabularySourceName vocabularyOleanName leanPath with
+        | .ok =>
+          let operationLeanPath := sampleDir.toString ++ ":" ++ leanPath
+          runLean sampleDir sourceName oleanName operationLeanPath
+        | .failed diagnostic =>
+          pure (.failed diagnostic)
       catch error =>
         pure (.failed (sanitizeDiagnostic workDir s!"could not run compiler: {error}"))
     pure { caseId := result.caseId, outcome := outcome }

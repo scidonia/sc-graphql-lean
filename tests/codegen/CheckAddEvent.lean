@@ -1,4 +1,5 @@
 import GeneratedAddEvent
+import GeneratedSchema
 
 /-!
 # Generated AddEvent module behavior checks
@@ -6,16 +7,18 @@ import GeneratedAddEvent
 Actor: a package consumer of the generated `AddEvent` module.
 
 Boundary: the generated document constant `Generated_AddEvent.gqlDocument` and variable encoder
-`Generated_AddEvent.GqlEncodeVariables_AddEvent` routing its input-object variable through
-`Generated_AddEvent.GqlEncodeInput_EventWindow`, compiled from the tracked
-`fixtures/codegen/GeneratedAddEvent.lean`.
+`Generated_AddEvent.GqlEncodeVariables_AddEvent` routing its input-object variable through the
+shared `GeneratedSchema.GqlEncodeInput_EventWindow`, compiled from the tracked
+`fixtures/codegen/GeneratedAddEvent.lean` against the shared vocabulary `GeneratedSchema`.
 
 Every case prints one result and the run exits nonzero when a case does not hold. Compile
-`fixtures/codegen/GeneratedAddEvent.lean` into a directory on `LEAN_PATH` before running the
-check; no case reaches a network, clock, or external service.
+`fixtures/codegen/GeneratedSchema.lean` and then `fixtures/codegen/GeneratedAddEvent.lean` into a
+directory on `LEAN_PATH` before running the check; no case reaches a network, clock, or external
+service.
 -/
 
 open Lean (Json)
+open GeneratedSchema
 open Generated_AddEvent
 
 /-- Fail unless `condition` holds, reporting `message`. -/

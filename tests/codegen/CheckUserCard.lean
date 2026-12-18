@@ -1,4 +1,5 @@
 import GeneratedUserCard
+import GeneratedSchema
 import GraphQL.Language
 import GraphQL.Schema.SDL
 import GraphQL.Validation
@@ -10,20 +11,22 @@ Actor: a package consumer of the codegen executable, and a package consumer of t
 `GetUserCard` module.
 
 Boundary: the built `codegen/.lake/build/bin/codegen` executable, invoked through
-`IO.Process.output` from the repository root, and the generated public decoder, variable encoder,
-and document constant in `GeneratedUserCard`. The fragment-argument case writes an embedded
-schema and operation into a temporary directory before invoking the CLI.
+`IO.Process.output` from the repository root with the `operation` subcommand, and the generated
+public decoder, variable encoder, and document constant in `GeneratedUserCard` against the shared
+vocabulary `GeneratedSchema`. The fragment-argument case writes an embedded schema and operation
+into a temporary directory before invoking the CLI.
 
 Every case prints one result and the run exits nonzero when a case does not hold. Compile
-`fixtures/codegen/GeneratedUserCard.lean` into a directory on `LEAN_PATH` before running the
-check; the document case reads `fixtures/codegen/get_user_card.graphql` and
-`fixtures/codegen/schema.graphql` by relative path. No case reaches a network, clock, or external
-service.
+`fixtures/codegen/GeneratedSchema.lean` and then `fixtures/codegen/GeneratedUserCard.lean` into a
+directory on `LEAN_PATH` before running the check; the document case reads
+`fixtures/codegen/get_user_card.graphql` and `fixtures/codegen/schema.graphql` by relative path.
+No case reaches a network, clock, or external service.
 -/
 
 open Lean (Json)
 open GraphQL.Language
 open GraphQL.Response
+open GeneratedSchema
 open Generated_GetUserCard
 
 private def schemaFixture : String := "fixtures/codegen/schema.graphql"
@@ -57,11 +60,11 @@ private def parseJson (label text : String) : Except String Json :=
   | .error message => .error s!"{label} is not valid JSON: {message}"
 
 /-- Run the built executable with the repository root as its working directory. -/
-private def runCodegen (schema operation operationName output : String) :
+private def runCodegen (schema operation operationName output vocabularyModule : String) :
     IO IO.Process.Output :=
   IO.Process.output {
     cmd := codegenExecutable
-    args := #[schema, operation, operationName, output]
+    args := #["operation", schema, operation, operationName, output, vocabularyModule]
     cwd := some "."
   }
 
@@ -164,7 +167,7 @@ private def checkGeneration : IO (Except String Unit) := do
   let schemaText ← IO.FS.readFile schemaFixture
   IO.FS.withTempDir fun directory => do
     let output := directory / "GeneratedUserCard.lean"
-    let run ← runCodegen schemaFixture operationFixture "GetUserCard" output.toString
+    let run ← runCodegen schemaFixture operationFixture "GetUserCard" output.toString "GeneratedSchema"
     if run.exitCode != 0 then
       return .error s!"the CLI exited {run.exitCode}, expected 0: {run.stderr}"
     let wroteOutput ← output.pathExists
@@ -418,7 +421,7 @@ private def checkUnboundParameterRefusal : IO (Except String Unit) := do
     let operation := directory / "get_unbound.graphql"
     let output := directory / "GetUnbound.lean"
     IO.FS.writeFile operation operationText
-    let run ← runCodegen schemaFixture operation.toString "GetUnbound" output.toString
+    let run ← runCodegen schemaFixture operation.toString "GetUnbound" output.toString "GeneratedSchema"
     let wroteOutput ← output.pathExists
     let results : List (Bool × String) := [
       (run.exitCode != 0,
@@ -456,7 +459,7 @@ private def checkFragmentArgumentSubstitution : IO (Except String Unit) := do
     let output := directory / "GetFragmentArguments.lean"
     IO.FS.writeFile schema schemaText
     IO.FS.writeFile operation operationText
-    let run ← runCodegen schema.toString operation.toString "GetFragmentArguments" output.toString
+    let run ← runCodegen schema.toString operation.toString "GetFragmentArguments" output.toString "GeneratedVocabulary"
     if run.exitCode != 0 then
       return .error s!"the CLI exited {run.exitCode}, expected 0: {run.stderr}"
     if !(← output.pathExists) then

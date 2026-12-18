@@ -1,4 +1,5 @@
 import GeneratedRepositoryIssues
+import GeneratedGitHubSchema
 
 /-!
 # Generated RepositoryIssues module behavior checks
@@ -8,15 +9,18 @@ Actor: a package consumer of the generated `RepositoryIssues` module.
 Boundary: the generated public decoder `Generated_RepositoryIssues.GqlDecode_RepositoryIssues`,
 variable encoder `Generated_RepositoryIssues.GqlEncodeVariables_RepositoryIssues`, and document
 constant `Generated_RepositoryIssues.gqlDocument`, compiled from the tracked
-`fixtures/codegen/GeneratedRepositoryIssues.lean`.
+`fixtures/codegen/GeneratedRepositoryIssues.lean` against the shared vocabulary
+`GeneratedGitHubSchema`.
 
 Every case prints one result and the run exits nonzero when a case does not hold. Compile
+`fixtures/codegen/GeneratedGitHubSchema.lean` and then
 `fixtures/codegen/GeneratedRepositoryIssues.lean` into a directory on `LEAN_PATH` before running
 the check; no case reaches a network, clock, or external service.
 -/
 
 open Lean (Json)
 open GraphQL.Response
+open GeneratedGitHubSchema
 open Generated_RepositoryIssues
 
 /-- Fail unless `condition` holds, reporting `message`. -/

@@ -85,6 +85,8 @@ structure CaseResult where
   outcome : Outcome
   /-- The rendered Lean module for a success, if the render stage produced one. -/
   rendered : Option String
+  /-- The rendered shared vocabulary module for a success, if the render stage produced one. -/
+  renderedVocabulary : Option String
 deriving Repr
 
 private def containsSubstring (haystack needle : String) : Bool :=
@@ -144,37 +146,42 @@ private def operationNameFor (document : Document) : String :=
     | some name => name
     | none => ""
 
-private def runPipeline (schemaSource operationSource : String) : Outcome × Option String :=
+private def runPipeline (schemaSource operationSource : String) :
+    Outcome × Option String × Option String :=
   match SDL.parse schemaSource with
   | .error error =>
     let diagnostic :=
       s!"schema parse error at {error.position.line}:{error.position.column}: {error.message}"
-    (.refused .schemaParse (classifyDiagnostic diagnostic) diagnostic, none)
+    (.refused .schemaParse (classifyDiagnostic diagnostic) diagnostic, none, none)
   | .ok schema =>
     match parseLocated operationSource with
     | .error error =>
       let diagnostic :=
         s!"operation parse error at {error.position.line}:{error.position.column}: {error.message}"
-      (.refused .opParse (classifyDiagnostic diagnostic) diagnostic, none)
+      (.refused .opParse (classifyDiagnostic diagnostic) diagnostic, none, none)
     | .ok located =>
       match GraphQL.Validation.validate schema located with
       | .error error =>
         let diagnostic :=
           s!"operation validation failed in the {validationLayerName error.layer} rules: {repr error}"
-        (.refused .validation (classifyDiagnostic diagnostic) diagnostic, none)
+        (.refused .validation (classifyDiagnostic diagnostic) diagnostic, none, none)
       | .ok () =>
         let name := operationNameFor located.document
         match Codegen.buildOperation schema located.document name with
         | .error message =>
-          (.refused .modelBuild (classifyDiagnostic message) message, none)
+          (.refused .modelBuild (classifyDiagnostic message) message, none, none)
         | .ok operation =>
-          let rendered := Codegen.render operation
-          (.success, some rendered)
+          match Codegen.renderVocabulary "GeneratedVocabulary" schema [operation] [] with
+          | .error message =>
+            (.refused .render (classifyDiagnostic message) message, none, none)
+          | .ok renderedVocabulary =>
+            let rendered := Codegen.render operation "GeneratedVocabulary"
+            (.success, some rendered, some renderedVocabulary)
 
-private def runMixed (source : String) : Outcome × Option String :=
+private def runMixed (source : String) : Outcome × Option String × Option String :=
   match splitMixed source with
   | .error message =>
-    (.refused .schemaParse (classifyDiagnostic message) message, none)
+    (.refused .schemaParse (classifyDiagnostic message) message, none, none)
   | .ok (schemaSource, operationSource) =>
     runPipeline schemaSource operationSource
 
@@ -186,14 +193,16 @@ def runCase (case : CorpusCase) : IO CaseResult := do
     | .conformance schemaPath operationPath =>
       let schemaSource ← IO.FS.readFile schemaPath
       let operationSource ← IO.FS.readFile operationPath
-      let (outcome, rendered) := runPipeline schemaSource operationSource
-      pure { caseId := case.caseId, outcome := outcome, rendered := rendered }
+      let (outcome, rendered, renderedVocabulary) := runPipeline schemaSource operationSource
+      pure { caseId := case.caseId, outcome := outcome, rendered := rendered,
+             renderedVocabulary := renderedVocabulary }
     | .tla path =>
       let source ← IO.FS.readFile path
-      let (outcome, rendered) := runMixed source
-      pure { caseId := case.caseId, outcome := outcome, rendered := rendered }
+      let (outcome, rendered, renderedVocabulary) := runMixed source
+      pure { caseId := case.caseId, outcome := outcome, rendered := rendered,
+             renderedVocabulary := renderedVocabulary }
   catch error =>
     pure { caseId := case.caseId, outcome := .unhandled s!"unexpected exception: {error}",
-           rendered := none }
+           rendered := none, renderedVocabulary := none }
 
 end CodegenCorpus
