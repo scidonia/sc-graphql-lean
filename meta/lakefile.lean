@@ -18,10 +18,18 @@ package «schema-module» where
 /-- The root package: the GraphQL schema type model and language types. -/
 require graphql from "../"
 
+/-- The code-generation package: shared vocabulary and operation renderer. -/
+require codegen from "../codegen"
+
 /-- The validation-facts codec library. -/
 @[default_target]
 lean_lib SchemaModule where
   globs := #[.one `SchemaModule, .submodules `SchemaModule]
+
+/-- The elaboration-time macro library. -/
+@[default_target]
+lean_lib GqlMacro where
+  globs := #[.one `GqlMacro, .submodules `GqlMacro]
 
 /-- The schema-module generator executable. Compiling does not run it. -/
 @[default_target]

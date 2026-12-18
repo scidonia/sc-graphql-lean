@@ -1,0 +1,32 @@
+import MacroCheck.Harness
+import MacroCheck.C1
+import MacroCheck.C3
+import MacroCheck.C5
+
+/-!
+# The gql-macro check executable
+
+Gathers the case arrays exported by the scenario modules `MacroCheck.C1`, `MacroCheck.C3`, and
+`MacroCheck.C5`, prints one result line per case, and exits nonzero when any case failed. Each
+scenario module defines `namespace MacroCheck.C<n>` and exports
+`def cases : IO (Array CaseResult)`.
+
+Run from the repository root after building the root `graphql` library, the `codegen` package,
+the `meta` package, and this check package:
+
+```
+nix develop "path:$PWD" -c lake build
+nix develop "path:$PWD" -c lake -d codegen build
+nix develop "path:$PWD" -c lake -d meta build
+nix develop "path:$PWD" -c lake -d tests/macro build
+nix develop "path:$PWD" -c ./tests/macro/.lake/build/bin/macro-check
+```
+-/
+
+open MacroCheck
+
+def main : IO UInt32 := do
+  let c1 ← MacroCheck.C1.cases
+  let c3 ← MacroCheck.C3.cases
+  let c5 ← MacroCheck.C5.cases
+  reportCases (c1 ++ c3 ++ c5)
