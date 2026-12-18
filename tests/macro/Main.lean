@@ -14,10 +14,11 @@ import MacroCheck.C10
 
 `tests/macro/` checks the elaboration-time GraphQL quotation macro (`GqlMacro`) at check level:
 it drives temporary consumer and compile-failure probes over the tracked fixture schema,
-vocabulary modules, and codegen fixtures, exercising both `gql%` quotation forms, `gqlSchema`
-registration, schema caching and timing, generated diagnostics, and linter isolation.
+vocabulary modules, and codegen fixtures, exercising the `gql%` term and command quotations
+(including the inferred command syntax), `gqlSchema` registration, schema caching and timing,
+generated diagnostics, and linter isolation.
 
-The executable gathers the case arrays exported by the eight scenario modules and calls
+The executable gathers the case arrays exported by the nine scenario modules and calls
 `reportCases`, which prints one result line per case and exits nonzero when any case failed. Each
 scenario module defines `namespace MacroCheck.C<n>` and exports `def cases : IO (Array CaseResult)`:
 
@@ -42,6 +43,12 @@ scenario module defines `namespace MacroCheck.C<n>` and exports `def cases : IO 
   `import` member and module-name errors, non-raw document literals in both quotation forms,
   `Codegen.buildOperation` failure, and a missing vocabulary import during generated-command
   elaboration, all reported at documented Lean source positions (GM8a-GM8h).
+- `MacroCheck.C10` - inferred command quotation matching the explicit form at file root and in a
+  nested namespace with scope restoration and no leak; refusals for zero-operation,
+  multi-operation, and sole-anonymous documents at the invoking command with explicit-form
+  controls; and preserved schema cache and timing records, mapped GraphQL validation diagnostics,
+  generated-command duplicate remapping, and generated-declaration linter isolation
+  (GM9a-GM11d).
 
 `MacroCheck.Harness` compiles the tracked schema and vocabulary fixtures into a temporary
 directory, generates and compiles the GitHub codec module with the `meta` package's

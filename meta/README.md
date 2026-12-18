@@ -42,8 +42,8 @@ All paths below are relative to the repository root.
   `tests/schema-module/schema-module.contract.md`.
 - `tests/macro/` - the `gql-macro-check` package: `lakefile.lean`, `lean-toolchain`,
   `lake-manifest.json`, `Main.lean`, the `MacroCheck/Harness.lean` helpers, the scenario modules
-  `tests/macro/MacroCheck/C1.lean` through `C7.lean` and `C9.lean`, and the behavior contract
-  document `tests/macro/gql-macro.contract.md`. No tracked fixtures live under
+  `tests/macro/MacroCheck/C1.lean` through `C7.lean`, `C9.lean`, and `C10.lean`, and the behavior
+  contract document `tests/macro/gql-macro.contract.md`. No tracked fixtures live under
   `fixtures/macro/`; the check uses the tracked schema-module and codegen fixtures.
 
 ## Validation-facts codec
@@ -225,13 +225,28 @@ module.
 
 ```text
 gql% <schemaConstant> <operationName> <rawString>
+gql% <schemaConstant> <rawString>
 ```
 
-The command form takes a generated schema constant, an operation-name identifier, and a
-raw-string GraphQL document. It parses and validates the document against the schema, requires a
-`gqlSchema` registration for the resolved schema constant, runs `Codegen.buildOperation` with the
-schema, document, operation name, and registered scalar mappings for that operation, and renders
-it with `Codegen.render operation vocabularyModule`.
+The command form takes a generated schema constant, optionally an operation-name identifier, and
+a raw-string GraphQL document. It parses and validates the document against the schema, requires
+a `gqlSchema` registration for the resolved schema constant, runs `Codegen.buildOperation` with
+the schema, document, operation name, and registered scalar mappings for that operation, and
+renders it with `Codegen.render operation vocabularyModule`.
+
+The first syntax is the explicit form: the operation-name identifier selects the operation to
+generate. It continues to select one of several named operations, to require the matching name
+for a single named operation, and to name a sole anonymous operation.
+
+The second syntax is the inferred form. It is accepted when the document declares exactly one
+named operation: the macro parses the document, derives the operation name from that sole
+operation, and validates and generates with that derived name. The generated declarations are
+identical to the explicit form's output for that operation, with the same schema cache behavior,
+diagnostics and source mapping, generated-command remapping, linter isolation, and timing
+records (`form = "command"`). A document that declares no operations, more than one operation,
+or a sole anonymous operation is refused in the inferred form at the invoking `gql%` command
+token, after parsing and before validation or generation, with the explicit-name guidance listed
+under Refusals and requirements.
 
 The rendered module header (blank lines, `import` lines, and the module doc comment) is stripped;
 the generated `namespace Generated_<operation>` and its in-namespace `open` commands are retained,
@@ -341,7 +356,7 @@ from generated declarations leaks into the consumer build.
 | `schemaConstant` | `String` | the resolved schema constant name |
 | `schemaCacheHit` | `Bool` | whether the schema came from the per-constant decode cache |
 | `schemaAccessMs` | `Nat` | cache lookup plus payload read and decode on a miss |
-| `validationMs` | `Nat` | GraphQL parse and validation, including the command-form registration lookup |
+| `validationMs` | `Nat` | GraphQL parse and validation, command-form registration lookup, and operation-name inference when omitted |
 | `generationMs` | `Nat` | command-only generation: `Codegen.buildOperation`, `Codegen.render`, and generated header stripping and parsing; `0` for a term quotation |
 | `elaborationMs` | `Nat` | AST `ToExpr` construction (term) or the `Command.elabCommand` loop (command) |
 | `totalMs` | `Nat` | wall time for the expansion |
@@ -354,7 +369,9 @@ The accessors are:
 
 Times are measured with `IO.monoMsNow` and are recorded costs, not asserted. `schemaCacheHit` is
 deterministic: `false` for the first expansion of a schema constant in an elaboration process and
-`true` for later expansions of the same constant.
+`true` for later expansions of the same constant. Both command quotation syntaxes record
+`form = "command"`, the same schema constant and cache-hit sequence, and the same phase fields;
+inferring the operation name adds no timing field.
 
 ### Refusals and requirements
 
@@ -373,9 +390,18 @@ deterministic: `false` for the first expansion of a schema constant in an elabor
   generated `open <vocabularyModule>` inside `Generated_<operation>`; generated `import` lines are
   not elaborated. A missing vocabulary import therefore fails during generated-command
   elaboration with the diagnostic remapped to the invoking command.
-- The named operation must exist in the document and generate successfully; validation runs
-  before generation. Re-expanding the same operation into the same namespace produces Lean's
-  duplicate-declaration refusal at the invoking command.
+- In the inferred command form the document must declare exactly one named operation, whose name
+  is derived from the document. A document with no operations, more than one operation, or a sole
+  anonymous operation is refused at the invoking `gql%` command token, after parsing and before
+  validation or generation, with:
+  - `gql%: the document declares no operation; the explicit operation-name form is required`
+  - `gql%: the document declares more than one operation; the explicit operation-name form is required`
+  - `gql%: the sole operation is anonymous; the explicit operation-name form is required`
+- The operation must exist in the document and generate successfully; validation runs before
+  generation. In the explicit form the supplied operation name selects among several named
+  operations, must match a single named operation, and names a sole anonymous operation.
+  Re-expanding the same operation into the same namespace produces Lean's duplicate-declaration
+  refusal at the invoking command.
 - No ambient options, environment variables, or file paths enter the macro; schemas come only
   from generated codec modules.
 
@@ -459,9 +485,9 @@ only the two tracked fixture modules; the GitHub module is scratch and is never 
 
 `tests/macro/` is its own Lake package (`«gql-macro-check»`) whose default target is the
 `macro-check` executable; its `MacroCheck` library holds `Harness.lean` and the scenario modules
-`C1.lean` through `C7.lean` and `C9.lean`, and `tests/macro/gql-macro.contract.md` records the
-behavior contract. The package requires the root `graphql` package, the `codegen` package, and
-the `meta` `schema-module` package; `lean-toolchain` pins Lean `v4.35.0`.
+`C1.lean` through `C7.lean`, `C9.lean`, and `C10.lean`, and `tests/macro/gql-macro.contract.md`
+records the behavior contract. The package requires the root `graphql` package, the `codegen`
+package, and the `meta` `schema-module` package; `lean-toolchain` pins Lean `v4.35.0`.
 
 Build the root library, `codegen`, `meta`, and the check package, then run the executable from
 the repository root:
@@ -484,7 +510,7 @@ sources. Child `lean` processes get a `LEAN_PATH` carrying the built root, `code
 modules; a missing prerequisite reports the exact build command to run. Every spawned process is
 bounded at 120 seconds, scratch files live in OS temporary directories removed on every controlled
 path, and no network or external service is reached. The check prints one line per case and exits
-nonzero on any mismatch. Its 26 cases cover:
+nonzero on any mismatch. Its 35 cases cover:
 
 - `MacroCheck.C1` (GM1): term quotation against the tracked fixture schema elaborates to the
   parsed `GraphQL.Language.Document` with canonical printed text;
@@ -509,4 +535,10 @@ nonzero on any mismatch. Its 26 cases cover:
   scalar-mapping JSON shape and members, scalar-mapping `import` member and module-name errors,
   non-raw document literals in both quotation forms, `Codegen.buildOperation` failure, and a
   missing vocabulary import during generated-command elaboration remapped to the invoking
-  command.
+  command;
+- `MacroCheck.C10` (GM9a–GM11d): inferred command quotation produces the explicit form's generated
+  declarations at file root and in a nested namespace with scope restoration and no leak; refuses
+  zero-operation, multi-operation, and sole-anonymous documents at the invoking command while the
+  explicit form keeps its behavior; and preserves schema cache and timing records, mapped GraphQL
+  validation diagnostics, generated-command duplicate remapping, and generated-declaration linter
+  isolation with same-run controls.
