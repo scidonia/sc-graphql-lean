@@ -14,7 +14,7 @@ the OpenSSL libraries the pinned TLS bridge wrapped by that carrier needs at lin
 -/
 
 package «transport-sse-check» where
-  version := v!"0.3.0"
+  version := v!"0.4.0"
   description := "Loopback evidence for the GraphQL SSE and incremental adapter."
   license := "Apache-2.0"
   fixedToolchain := true

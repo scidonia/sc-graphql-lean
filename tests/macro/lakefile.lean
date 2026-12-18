@@ -10,7 +10,7 @@ repository root after the root, `codegen`, and `meta` packages are built.
 -/
 
 package «gql-macro-check» where
-  version := v!"0.3.0"
+  version := v!"0.4.0"
   description := "Checks for the elaboration-time GraphQL quotation macro."
   license := "Apache-2.0"
   fixedToolchain := true

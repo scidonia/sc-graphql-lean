@@ -11,7 +11,7 @@ and check packages built.
 -/
 
 package «schema-module-check» where
-  version := v!"0.3.0"
+  version := v!"0.4.0"
   description := "Checks for the validation-facts codec, schema-module generator, and generated schema modules."
   license := "Apache-2.0"
   fixedToolchain := true

@@ -22,7 +22,7 @@ elaboration-time `gql%` quotation macro (a term form validating a raw-string doc
 modules live under `fixtures/schema-module/`, and its check packages are `tests/schema-module/`
 and `tests/macro/`. A client for a particular service belongs in its own repository.
 
-Status: v0.3.0. The layer order, the deferred work, and the open decisions are in [ROADMAP.md](ROADMAP.md).
+Status: v0.4.0. The layer order, the deferred work, and the open decisions are in [ROADMAP.md](ROADMAP.md).
 
 ## Build
 

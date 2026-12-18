@@ -10,7 +10,7 @@ from the root library so a plain root `lake build` still compiles only `GraphQL`
 -/
 
 package «schema-module» where
-  version := v!"0.3.0"
+  version := v!"0.4.0"
   description := "Validation-facts codec and schema module generator for a pinned GraphQL schema."
   license := "Apache-2.0"
   fixedToolchain := true
