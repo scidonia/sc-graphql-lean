@@ -25,7 +25,8 @@ handler or exchange code.
 
 Boundary: the accepted service operation, the `GraphQL.Protocol.Http` request mapping, the
 `transport-leanin` exchange to a loopback HTTP peer on `127.0.0.1`, the response classification,
-the `TransportWsLeanin` session over the compiled loopback WebSocket peer, the service's stop
+the local `graphql-transport-ws` session over `WebSocketLeanin` and the compiled loopback
+WebSocket peer, the service's stop
 handles and lifecycle operations, the subscription handle's operations, and the published
 `ClientServiceLeanin.Result`.
 
@@ -62,8 +63,9 @@ The cases:
   drained service returns `.closed`, leaves `outstanding` at 0, publishes nothing, and contacts no
   peer.
 * `C6 subscription service handle`: a subscription document is submitted through the service's
-  subscribe path with an operation id and variables. The handler connects a `TransportWsLeanin`
-  session to the compiled loopback peer on `127.0.0.1`, initiates the protocol connection,
+  subscribe path with an operation id and variables. The handler connects the local
+  `graphql-transport-ws` session (over `WebSocketLeanin`) to the compiled loopback peer on
+  `127.0.0.1`, initiates the protocol connection,
   receives the acknowledgement, subscribes, and publishes `Result.subscription`. The case drains
   the service and observes the subscription unit settled at publication (`outstanding` 0) with the
   handle still live, binds the peer's observed `connection_init` and `subscribe` frames to the
@@ -123,7 +125,7 @@ private def withWatchdog {α : Type} (detail : String) (op : LeanIn.Task.Async �
     LeanIn.Task.Async α := do
   let hooks ← LeanIn.Task.Async.ofIO LeanIn.Runtime.Hooks.new
   let clock := LeanIn.Runtime.Clock.live hooks
-  let outcome ← LeanIn.Runtime.withTimeout clock
+  let outcome ← LeanIn.Runtime.Time.withTimeout clock
     (Std.Time.Millisecond.Offset.ofNat watchdogMillis) op
   match outcome with
   | some value => pure value
@@ -609,7 +611,7 @@ private def parseWsPeerRow (detail : String) (row : String) : IO WsPeerRow := do
 private def WsPeer.nextLineAsync (peer : WsPeer) (hooks : LeanIn.Runtime.Hooks) :
     LeanIn.Task.Async String := do
   let task ← LeanIn.Task.Async.ofIO (IO.asTask peer.nextLine)
-  let result ← LeanIn.Runtime.awaitTaskE hooks task
+  let result ← LeanIn.Runtime.Leaf.awaitTaskE hooks task
   match result with
   | .ok row => pure row
   | .error error => LeanIn.Task.Async.ofIO (throw error)
@@ -848,7 +850,7 @@ private def classificationFailure? (detail : String) (published : ClientServiceL
       some s!"{detail}: expected the classified response, got Result.unsupportedSubscription"
   | .transportError error =>
       some s!"{detail}: expected the classified response, got Result.transportError \
-        ({toString error})"
+        ({reprStr error})"
   | .subscription _ =>
       some s!"{detail}: expected the classified response, got Result.subscription"
   | .subscriptionError error =>
@@ -992,7 +994,7 @@ private def withRigWith (answer : ReceivedRequest → IO PeerDirective)
         pure (some (← LeanIn.Task.Sync.Channel.new Unit 8))
       else
         pure none
-    let service ← ClientServiceLeanin.Service.new config (publishTo publications publicationGate)
+    let service ← ClientServiceLeanin.Service.new executor config (publishTo publications publicationGate)
       reportFault push 4
     LeanIn.Runtime.run executor
       (program { peer, service, publications, publicationGate, push })
@@ -1069,7 +1071,7 @@ private def subscriptionRefusalCase (fixture : ByteArray)
             "the selected subscription was published as a classified response instead of Result.unsupportedSubscription"
       | .transportError error =>
           failures := failures.push
-            s!"the selected subscription was published as Result.transportError ({toString error}) instead of Result.unsupportedSubscription"
+            s!"the selected subscription was published as Result.transportError ({reprStr error}) instead of Result.unsupportedSubscription"
       | .subscription _ =>
           failures := failures.push
             "the selected subscription was published as Result.subscription instead of Result.unsupportedSubscription"
@@ -1095,7 +1097,7 @@ private def subscriptionRefusalCase (fixture : ByteArray)
 private def describeResult : ClientServiceLeanin.Result → String
   | .classified _ => "Result.classified"
   | .unsupportedSubscription => "Result.unsupportedSubscription"
-  | .transportError error => s!"Result.transportError ({toString error})"
+  | .transportError error => s!"Result.transportError ({reprStr error})"
   | .subscription _ => "Result.subscription"
   | .subscriptionError error => s!"Result.subscriptionError ({toString error})"
 
@@ -1312,7 +1314,7 @@ private def subscriptionCase : IO Unit := do
       let config ← ClientServiceLeanin.Config.live endpoint
         (readDeadline := some (Std.Time.Millisecond.Offset.ofNat 10000))
       let publications ← LeanIn.Task.Sync.Channel.new ClientServiceLeanin.Result 8
-      let service ← ClientServiceLeanin.Service.new config
+      let service ← ClientServiceLeanin.Service.new executor config
         (publishTo publications none) reportFault push 4
       LeanIn.Runtime.run executor do
         let accepted ← ClientServiceLeanin.Service.accept service request
@@ -1403,7 +1405,7 @@ private def subscriptionCancellationCase : IO Unit := do
       let config ← ClientServiceLeanin.Config.live endpoint
         (readDeadline := some (Std.Time.Millisecond.Offset.ofNat 10000))
       let publications ← LeanIn.Task.Sync.Channel.new ClientServiceLeanin.Result 8
-      let service ← ClientServiceLeanin.Service.new config
+      let service ← ClientServiceLeanin.Service.new executor config
         (publishTo publications none) reportFault push 4
       LeanIn.Runtime.run executor do
         let accepted ← ClientServiceLeanin.Service.accept service request
@@ -1460,7 +1462,7 @@ private def exchangeClosedPortCase : IO Unit := do
   let config ← ClientServiceLeanin.Config.live endpoint
     (readDeadline := some (Std.Time.Millisecond.Offset.ofNat 10000))
   let publications ← LeanIn.Task.Sync.Channel.new ClientServiceLeanin.Result 8
-  let service ← ClientServiceLeanin.Service.new config
+  let service ← ClientServiceLeanin.Service.new executor config
     (publishTo publications none) reportFault push 4
   LeanIn.Runtime.run executor do
     let accepted ← ClientServiceLeanin.Service.accept service operation
@@ -1473,8 +1475,8 @@ private def exchangeClosedPortCase : IO Unit := do
     match published with
     | .transportError error =>
         match error with
-        | .connectFailed _ => pure ()
-        | other => failTask s!"{detail}: expected the carrier connect-class failure from {_root_.Http.Url.render endpoint}, got {toString other}"
+        | .transport (.transport (.connectFailed _)) => pure ()
+        | other => failTask s!"{detail}: expected the carrier connect-class failure from {_root_.Http.Url.render endpoint}, got {reprStr other}"
     | other => failTask s!"{detail}: expected Result.transportError from {_root_.Http.Url.render endpoint}, got {describeResult other}"
     ClientServiceLeanin.Service.drain service
 
@@ -1495,7 +1497,7 @@ private def subscribeClosedPortCase : IO Unit := do
   let config ← ClientServiceLeanin.Config.live endpoint
     (readDeadline := some (Std.Time.Millisecond.Offset.ofNat 10000))
   let publications ← LeanIn.Task.Sync.Channel.new ClientServiceLeanin.Result 8
-  let service ← ClientServiceLeanin.Service.new config
+  let service ← ClientServiceLeanin.Service.new executor config
     (publishTo publications none) reportFault push 4
   LeanIn.Runtime.run executor do
     let accepted ← ClientServiceLeanin.Service.accept service request
