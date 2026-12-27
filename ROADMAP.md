@@ -2532,6 +2532,39 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
         "the measured pins in ROADMAP.md name sc-http-lean v0.33.0 and LeanIn v0.34.1 (and the transport status reflects the ported surfaces)"
       ],
       "commit": "deps: reconcile the sc-http-lean v0.33.0 pin contracts and measured pins"
+    },
+    {
+      "id": "N8",
+      "title": "Adopt sc-http-lean v0.34.0",
+      "outcome": "Every tracked pin and manifest resolves sc-http-lean v0.34.0 (commit cff057467fd38cd71c49d1e35ba64775f06e69f1) with LeanIn v0.34.1 and sc_tls-lean v0.9.0 where required; wherever the repository's adapters or checks touch a surface changed in v0.34.0 (the typed `Client.Error.streamProtocol` cause and `unprocessed` stream helpers, incremental retaining-body handling, the shared-executor helpers, HTTPS HTTP/2 streaming), they are adapted to the typed surface with no rendered error-text matching; `tests/integration/DepsCheck.lean` validates the v0.34.0 pins across all 16 lakefiles and 16 manifests with a stale-token scan; the ROADMAP measured-pin note names v0.34.0; and the full merged-tree gate passes.",
+      "dependsOn": [
+        "N7"
+      ],
+      "consumes": [
+        "HTTP",
+        "LANG",
+        "RESP",
+        "GEN"
+      ],
+      "ownedPaths": [
+        "lakefile.lean",
+        "lake-manifest.json",
+        "codegen/",
+        "meta/",
+        "packages/",
+        "tests/",
+        "ROADMAP.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "all 16 lakefiles and 16 manifests pin sc-http-lean v0.34.0 (cff057467fd38cd71c49d1e35ba64775f06e69f1), LeanIn v0.34.1 and sc_tls-lean v0.9.0 where required, with complete manifests (including the path-dependency packages such as tests/schema-module inheriting codegen)",
+        "any adapter or check touching the changed v0.34.0 surfaces compiles and passes against the typed surface (no rendered error-text matching), with the adaptation recorded",
+        "tests/integration/DepsCheck.lean constants and stale lists updated to v0.34.0 and the check passes (all lakefiles, all manifests, stale-token scan)",
+        "ROADMAP measured-pin note names sc-http-lean v0.34.0 (cff057467fd38cd71c49d1e35ba64775f06e69f1) with LeanIn v0.34.1 and sc_tls-lean v0.9.0",
+        "full merged-tree gate green: root/codegen/meta builds; pure protocol check; 22 codegen checks; macro-check 35/35; schema-module-check 23/23; codegen-corpus 278/128 + sample + 3 contracts; transport ws (WS1-WS12), ws-leanin (LI1-LI14 + contracts), sse (SSE1-SSE8), incremental (INC1-INC2); service-check 9; integration-check 9; DepsCheck"
+      ],
+      "commit": "deps: adopt sc-http-lean v0.34.0"
     }
   ]
 }
