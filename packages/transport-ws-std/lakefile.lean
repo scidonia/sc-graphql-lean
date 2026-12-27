@@ -17,7 +17,7 @@ into a build directory.
 -/
 
 package «transport-ws-std» where
-  version := v!"0.4.0"
+  version := v!"0.5.0"
   description := "The graphql-transport-ws driver over the websocket-std client."
   license := "Apache-2.0"
   fixedToolchain := true

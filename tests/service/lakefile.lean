@@ -15,7 +15,7 @@ TLS bridge wrapped by that carrier needs at link time.
 -/
 
 package service where
-  version := v!"0.4.0"
+  version := v!"0.5.0"
   description := "Loopback evidence for the LeanIn service-model client."
   license := "Apache-2.0"
   fixedToolchain := true
