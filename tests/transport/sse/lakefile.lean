@@ -14,7 +14,7 @@ the OpenSSL libraries the pinned TLS bridge wrapped by that carrier needs at lin
 -/
 
 package «transport-sse-check» where
-  version := v!"0.4.0"
+  version := v!"0.5.0"
   description := "Loopback evidence for the GraphQL SSE and incremental adapter."
   license := "Apache-2.0"
   fixedToolchain := true
@@ -26,17 +26,17 @@ require graphql from "../../.."
 /-- The adapter under test. -/
 require «transport-sse» from "../../../packages/transport-sse"
 
-/-- The shared HTTP package whose pooled stream route the adapter uses and the check's carrier
+/-- The shared HTTP package whose client stream seam the adapter uses and the check's client
 speaks, pinned by the root package's tag. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git"@"v0.21.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git"@"v0.33.0"
 
-/-- The LeanIn HTTP carrier the check builds the pool over, pinned by the shared HTTP package's
-tag. -/
+/-- The LeanIn HTTP client the check builds its owner-lane client from, pinned by the shared HTTP
+package's tag. -/
 require «transport-leanin» from
-  git "https://github.com/scidonia/sc-http-lean.git"@"v0.21.0" / "packages/transport-leanin"
+  git "https://github.com/scidonia/sc-http-lean.git"@"v0.33.0" / "packages/transport-leanin"
 
-/-- The LeanIn runtime the carrier's operations run on, pinned to its release tag. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.18.0"
+/-- The LeanIn runtime the client's operations run on, pinned to its release tag. -/
+require leanin from git "https://github.com/scidonia/leanin"@"v0.34.1"
 
 /-- The check executable. Its root module `Main` lives beside this file; compiling does not run
 it. -/

@@ -3,38 +3,46 @@ import GraphQL.Language.Parser
 import GraphQL.Protocol.Http
 import GraphQL.Protocol.Multipart
 import GraphQL.Response
+import Http.Session
 import Http.Value
 import Lean
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
 import LeanIn.Runtime.Io
 import LeanIn.Sched.Executor
+import LeanIn.Task.Basic
 import TransportLeanin
+import TransportLeanin.Client
 
 /-!
 # GraphQL multipart incremental transport checks
 
-Actor: a Lean package consumer driving the LeanIn carrier directly — `TransportLeanin.openStream`
-with a request built by `GraphQL.Protocol.Multipart.postRequest` — and feeding each response body
-piece to `GraphQL.Protocol.Multipart.Reader.feed` as it arrives, then closing the body with
+Actor: a Lean package consumer driving the LeanIn client stream facade directly —
+`TransportLeanin.Client.Client.openStream` with `.streaming` and `StreamHandle.next?` — over a
+request built by `GraphQL.Protocol.Multipart.postRequest`, and feeding each response body piece
+to `GraphQL.Protocol.Multipart.Reader.feed` as it arrives, then closing the body with
 `Reader.finish`, classifying the response head with `Multipart.classifyResponse`, and folding the
 decoded payloads with `Multipart.merge`.
 
 Boundary: the public multipart reader, mapping, classification, and merge surface over the
-caller-owned LeanIn carrier loop, driven against a loopback HTTP peer this check starts on
-`127.0.0.1`. The peer is transport-only: it parses each request structurally, reports the method,
-target, headers, and body it read, and serves a scripted multipart/mixed response — for INC1 the
-body is written in small pieces with delays so the carrier delivers it as several separate read
-pieces, and for INC2 the peer closes the connection after the first part without the closing
-delimiter. This check parses those rows and binds its assertions to the parsed request, never to
-text it merely observes passing, and it feeds every delivered `.data` piece into the reader as it
-arrives.
+caller-owned LeanIn client stream facade, driven against a loopback HTTP peer this check starts
+on `127.0.0.1`. The peer is transport-only: it parses each request structurally, reports the
+method, target, headers, and body it read, and serves a scripted multipart/mixed response — for
+INC1 the body is written in small pieces with delays so the client delivers it as several
+separate read pieces, and for INC2 the peer closes the connection after the first part without the
+closing delimiter. This check parses those rows and binds its assertions to the parsed request,
+never to text it merely observes passing, and it feeds every delivered `.data` piece into the
+reader as it arrives.
 
-Each case prints one result and the run exits nonzero when any case does not hold. The clock is
-read for the local monotonic watchdog, by the carrier's own exchange bounds, and by each case's
-exchange-elapsed bound. The carrier connects with a 5000 ms connect timeout, and each exchange
-receives fresh controls with a 10000 ms absolute deadline and 10000 ms per-read bound, so a
-stalled exchange returns its typed failure rather than holding the case; the case asserts the
+Each case prints one result and the run exits nonzero when any case does not hold. Every case
+runs on a fresh executor whose carrier threads are running for the driver's lifetime; the driver
+opens one HTTP/1.1 `.streaming` exchange, drains its head, data pieces, trailers, end, and
+terminal response, cancels the handle on a failed drain, and closes the client through an
+unpinned task while the carriers are still running. The clock is read for the local monotonic
+watchdog, by the client's own exchange bounds, and by each case's exchange-elapsed bound. The
+client is configured with `connection.protocol := .http1` and a 5000 ms connect timeout, and each
+exchange receives fresh controls with a 10000 ms absolute deadline and 10000 ms per-read bound, so
+a stalled exchange returns its typed failure rather than holding the case; the case asserts the
 whole exchange finishes inside that 10000 ms budget. The peer-row watchdog covers the compiled
 peer's port row and every later reported row of the case for 60000 ms, while compilation has its
 own 60000 ms bound. When the watchdog expires it stops and reaps whatever that case has started
@@ -272,9 +280,9 @@ private def peerReadTimeout (label : String) (millis : Nat)
     {millis} ms; {cleanup}; {settle}"
 
 /-- Run one peer-output line read under a shared monotonic deadline. The read runs in a task so the
-calling thread, which owns the carrier loop, can stop the peer when the deadline expires; the task
-is then joined within `settleBound`, and the setup failure reports whether the peer was stopped and
-reaped and whether the blocked read settled. -/
+calling thread can stop the peer when the deadline expires; the task is then joined within
+`settleBound`, and the setup failure reports whether the peer was stopped and reaped and whether
+the blocked read settled. -/
 private def boundedReadLine (label : String) (millis : Nat) (deadline : Nat)
     (stop : IO (Array String)) (onTimeout : IO Unit) (handle : IO.FS.Handle) (limit : Nat) :
     IO String := do
@@ -303,11 +311,11 @@ private def boundedReadLine (label : String) (millis : Nat) (deadline : Nat)
 
 /-- Compile the tracked peer into a temporary directory, start it in `mode`, and run `body`. The
 peer binds only `127.0.0.1`. Compilation has its own 60000 ms bound; the case's `millis` deadline
-spans the `PORT` row and every later peer row the body reads. The body runs on the calling thread,
-which is the thread that owns the carrier loop the carrier operations are driven on. A
-peer-output timeout stops and reaps the peer, settles the blocked read task within `settleBound`,
-and raises the distinct setup timeout; a stop, reap, or removal that could not be confirmed aborts
-the run instead of racing a later case. -/
+spans the `PORT` row and every later peer row the body reads. The body runs on the calling thread
+and drives its own executor and carrier threads for the case. A peer-output timeout stops and
+reaps the peer, settles the blocked read task within `settleBound`, and raises the distinct setup
+timeout; a stop, reap, or removal that could not be confirmed aborts the run instead of racing a
+later case. -/
 private def withPeer (label : String) (mode : String)
     (body : Peer → IO Unit) (millis : Nat := peerOperationMillis) : IO Unit := do
   let source ← locatePeerSource
@@ -515,8 +523,8 @@ private def graphqlRequest (source : String) (operationName : Option String := n
   | .ok document => pure { document, operationName, variables }
 
 /-- The fresh controls each exchange receives: a caller-owned clock and hooks, no stop token, and
-the absolute deadline and per-read bound the case states. The deadline is an instant on the same
-live clock, computed afresh for every exchange. -/
+the absolute deadline and per-read bound the case states. Each exchange runs this thunk anew, so
+the clock and the absolute deadline instant are computed afresh for every exchange. -/
 private def exchangeControls (deadlineMs : Nat) : IO TransportLeanin.Controls := do
   let hooks ← LeanIn.Runtime.Hooks.new
   let clock := LeanIn.Runtime.Clock.live hooks
@@ -526,77 +534,167 @@ private def exchangeControls (deadlineMs : Nat) : IO TransportLeanin.Controls :=
     readDeadline := some (Std.Time.Millisecond.Offset.ofNat deadlineMs)
     deadlineAt := some (now + deadlineMs * 1_000_000) }
 
-/-- The carrier configuration the check opens exchanges with: the loopback connect timeout the
-sse check configures and the pinned client. -/
-private def carrierConfig : TransportLeanin.Config :=
-  { connectTimeout := Std.Time.Millisecond.Offset.ofNat 5000
-    clientKind := .pinned }
+/-- The client configuration the check opens exchanges with: HTTP/1.1 for the loopback peer and
+the loopback connect timeout. -/
+private def carrierConfig : TransportLeanin.Client.Config :=
+  { connection :=
+      { protocol := .http1
+        connectTimeout := Std.Time.Millisecond.Offset.ofNat 5000 } }
 
-/-- Open one request over the caller-owned carrier loop and return the live stream positioned
-after the response head. -/
-private def openCarrierStream (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
-    (deadlineMs : Nat) (request : _root_.Http.Request) : IO TransportLeanin.Stream := do
-  let controls ← exchangeControls deadlineMs
-  match ← LeanIn.Runtime.runOn lp e
-      (TransportLeanin.openStream carrierConfig request controls) with
-  | .error error => throw (IO.userError s!"the multipart exchange opens: {error}")
-  | .ok stream => pure stream
+/-- Await a `Task.Join` cell from the driver's `Task.Async`. -/
+private def awaitJoinCell {α : Type} (cell : LeanIn.Task.Join α) : LeanIn.Task.Async α :=
+  ⟨fun k ctx => LeanIn.Task.Join.onReady cell ctx k⟩
 
-/-- Close a live response stream through the same carrier loop; a release failure is reported
-instead of discarded. -/
-private def closeCarrierStream (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
-    (stream : TransportLeanin.Stream) : IO Unit := do
-  match ← LeanIn.Runtime.runOn lp e (TransportLeanin.Stream.close stream) with
-  | .error error => throw (IO.userError s!"closing the multipart response stream fails: {error}")
-  | .ok () => pure ()
+/-- Run `action` in unpinned IO from the driver and await its result. The task settles the join
+cell through `push`, so the driver runs on its owner lane while the action is off the worker lanes
+and the client's carriers stay running to serve it. -/
+private def runUnpinnedIO {α : Type} (push : LeanIn.Task.Item → BaseIO Unit)
+    (action : IO α) : LeanIn.Task.Async α := do
+  let cell ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.new (α := α))
+  let _ ← LeanIn.Task.Async.ofIO (IO.asTask (do
+    let value ← action
+    LeanIn.Task.Join.resolveFirst cell push value))
+  awaitJoinCell cell
+
+/-- Render one stream event for a failed assertion. -/
+private def describeStreamEvent? : Option Http.Session.StreamEvent → String
+  | none => "none"
+  | some (.head response) => s!"head(status={response.status.code})"
+  | some (.data bytes) => s!"data({bytes.size} octets)"
+  | some (.trailers fields) => s!"trailers({fields.size} fields)"
+  | some .end => "end"
+  | some (.piece _) => "piece"
+  | some (.message _) => "message"
 
 /-- The response head as an `Http.Response` value for classification, binding its status and
-headers to the carrier's final head. -/
-private def headResponseOf (stream : TransportLeanin.Stream) : _root_.Http.Response :=
-  { version := stream.response.version
-    status := stream.response.status
-    headers := stream.response.headers
+headers to the stream's delivered head. -/
+private def headResponseOf (head : _root_.Http.StreamResponse) : _root_.Http.Response :=
+  { version := head.version
+    status := head.status
+    headers := head.headers
     body := .empty }
 
-/-- Assert the carrier's response head is 200 and classifies as a multipart response with the
+/-- Assert the stream's response head is 200 and classifies as a multipart response with the
 peer's `-` boundary, returning that boundary for `Reader.initial`. -/
-private def multipartBoundaryOfHead (stream : TransportLeanin.Stream) : IO String := do
-  let head := headResponseOf stream
-  expectEq "the peer's response head carries status 200" 200 head.status.code
-  let classification := classifyResponse head
-  expectEq "the response head classifies as multipart with the peer's boundary"
-    (Classification.multipart "-") classification
-  match classification with
-  | .multipart boundary => pure boundary
-  | _ => throw (IO.userError "the response head did not classify as multipart")
+private def multipartBoundaryOfHead (head : _root_.Http.StreamResponse) :
+    Except String String := do
+  let response := headResponseOf head
+  if response.status.code != 200 then
+    throw s!"the peer's response head carries status 200: got {response.status.code}"
+  match classifyResponse response with
+  | .multipart boundary =>
+      if boundary == "-" then
+        pure boundary
+      else
+        throw s!"the response head classifies as multipart with the peer's boundary: \
+          expected \"-\", got {reprStr boundary}"
+  | classification =>
+      throw s!"the response head classifies as multipart with the peer's boundary: \
+        got {repr classification}"
 
-/-- Pull every body piece from the carrier stream, feeding each `.data` piece into a fresh
-`Reader.initial boundary` as it arrives, and report the final reader, the number of `.data` pieces
-delivered, and the payloads the pieces completed. Trailers are ignored; a typed read failure or a
-reader refusal is a case failure. -/
-private def readIncrementalBody (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
-    (stream : TransportLeanin.Stream) (boundary : String) :
-    IO (Reader × Nat × Array Payload) := do
-  let mut reader := Reader.initial boundary
-  let mut pieces := 0
-  let mut payloads : Array Payload := #[]
-  let mut pulling := true
-  while pulling do
-    match ← LeanIn.Runtime.runOn lp e (TransportLeanin.Stream.read? stream) with
-    | .error error =>
-        throw (IO.userError s!"reading the multipart response body fails: {error}")
-    | .ok none => pulling := false
-    | .ok (some (.trailers _)) => pure ()
-    | .ok (some (.data bytes)) => do
-        pieces := pieces + 1
-        match Reader.feed reader bytes with
-        | .error error =>
-            throw (IO.userError
-              s!"the multipart reader refused a response piece: {repr error}")
-        | .ok (next, emitted) => do
-            reader := next
-            payloads := payloads ++ emitted
-  pure (reader, pieces, payloads)
+/-- Drain every event of a `.streaming` handle after its head: feed each `.data` piece into the
+reader as it arrives, ignore trailers, treat `.end` as normal completion and require `none` after
+it. A typed stream failure, a second head, a reader refusal, or a missing end event is reported. -/
+private partial def drainMultipartEvents (handle : TransportLeanin.Client.StreamHandle)
+    (boundary : String) (reader : Reader) (pieces : Nat) (payloads : Array Payload) :
+    LeanIn.Task.Async (Except String (String × Reader × Nat × Array Payload)) := do
+  match ← TransportLeanin.Client.StreamHandle.next? handle with
+  | .error failure =>
+      pure (.error s!"reading the multipart response body fails: {reprStr failure}")
+  | .ok none =>
+      pure (.error "the multipart stream ended without its end event")
+  | .ok (some (.data bytes)) =>
+      match Reader.feed reader bytes with
+      | .error error =>
+          pure (.error s!"the multipart reader refused a response piece: {repr error}")
+      | .ok (next, emitted) =>
+          drainMultipartEvents handle boundary next (pieces + 1) (payloads ++ emitted)
+  | .ok (some (.trailers _)) =>
+      drainMultipartEvents handle boundary reader pieces payloads
+  | .ok (some .end) =>
+      match ← TransportLeanin.Client.StreamHandle.next? handle with
+      | .ok none => pure (.ok (boundary, reader, pieces, payloads))
+      | .ok (some event) =>
+          pure (.error s!"the multipart stream delivered {describeStreamEvent? (some event)} \
+            after its end")
+      | .error failure =>
+          pure (.error s!"reading after the multipart stream end fails: {reprStr failure}")
+  | .ok (some (.head _)) =>
+      pure (.error "the multipart stream delivered a second response head")
+  | .ok (some (.piece _)) =>
+      pure (.error "the multipart stream delivered a raw piece event")
+  | .ok (some (.message _)) =>
+      pure (.error "the multipart stream delivered a message event")
+
+/-- Expect the response head first and then drain the multipart body pieces through the reader. -/
+private def consumeMultipartStream (handle : TransportLeanin.Client.StreamHandle) :
+    LeanIn.Task.Async (Except String (String × Reader × Nat × Array Payload)) := do
+  match ← TransportLeanin.Client.StreamHandle.next? handle with
+  | .error failure =>
+      pure (.error s!"reading the multipart response head fails: {reprStr failure}")
+  | .ok none =>
+      pure (.error "the multipart stream produced no response head")
+  | .ok (some (.head head)) =>
+      match multipartBoundaryOfHead head with
+      | .error message => pure (.error message)
+      | .ok boundary =>
+          drainMultipartEvents handle boundary (Reader.initial boundary) 0 #[]
+  | .ok (some event) =>
+      pure (.error s!"the multipart stream delivered {describeStreamEvent? (some event)} \
+        before its head")
+
+/-- What one drained streaming exchange observes: the classified head boundary, the reader after
+the last delivered piece, the number of `.data` pieces delivered, the payloads the pieces
+completed, and the elapsed exchange time up to the end of the stream. -/
+private structure StreamObservation where
+  boundary : String
+  reader : Reader
+  pieces : Nat
+  payloads : Array Payload
+  elapsedMs : Nat
+
+/-- Open one `.streaming` exchange on the driver's owner lane, drain its events, await the
+terminal response with status 200, and close the client through an unpinned task while the
+carriers are running. A failed drain cancels the handle before the client closes; a close failure
+is reported instead of discarded. -/
+private def runStreamExchange (e : CheckExecutor) (request : _root_.Http.Request)
+    (deadlineMs : Nat) : LeanIn.Task.Async (Except String StreamObservation) := do
+  let started ← LeanIn.Task.Async.ofIO IO.monoMsNow
+  match ← LeanIn.Task.Async.ofIO
+      (TransportLeanin.Client.Client.new e carrierConfig (exchangeControls deadlineMs)) with
+  | .error error =>
+      pure (.error s!"the multipart exchange opens: {reprStr error}")
+  | .ok client => do
+      let outcome ←
+        match ← TransportLeanin.Client.Client.openStream client request .streaming {} with
+        | .error failure =>
+            pure (.error s!"the multipart exchange opens: {reprStr failure}")
+        | .ok handle => do
+            match ← consumeMultipartStream handle with
+            | .error message => do
+                let cancelNote ←
+                  match ← TransportLeanin.Client.StreamHandle.cancel handle with
+                  | .ok () => pure ""
+                  | .error failure =>
+                      pure s!" (and cancelling the stream failed: {reprStr failure})"
+                pure (.error (message ++ cancelNote))
+            | .ok (boundary, reader, pieces, payloads) => do
+                let elapsed ← LeanIn.Task.Async.ofIO IO.monoMsNow
+                let elapsedMs := elapsed - started
+                match ← TransportLeanin.Client.StreamHandle.await handle with
+                | .error failure =>
+                    pure (.error s!"awaiting the multipart response fails: {reprStr failure}")
+                | .ok response =>
+                    if response.status.code != 200 then
+                      pure (.error s!"the terminal response carries status 200: \
+                        got {response.status.code}")
+                    else
+                      pure (.ok { boundary, reader, pieces, payloads, elapsedMs })
+      match ← runUnpinnedIO (LeanIn.Runtime.sharedPush e)
+          (TransportLeanin.Client.Client.close client) with
+      | some error =>
+          pure (.error s!"closing the multipart client fails: {reprStr error}")
+      | none => pure outcome
 
 /-- Parse and decode one expected initial payload for the assertion sequence. -/
 private def decodeInitialIO (detail text : String) : IO GraphQL.Incremental.Initial := do
@@ -665,113 +763,114 @@ private def inc1ExpectedErrors : Array GraphQL.Response.Error :=
      { message := "stream failed",
        path := #[.field "hero", .field "friends", .index 2] } ]
 
-/-- INC1: the consumer opens a multipart exchange over the LeanIn carrier directly; the peer
-observes one POST carrying the mapped multipart request and writes its multipart body in small
-delayed chunks. Every delivered piece is fed to the multipart reader as it arrives, the response
-head classifies as multipart with the peer's boundary, and the merged state carries the ordered
-document and the errors with their decoded indexed paths. -/
-private def caseInc1 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Unit :=
+/-- Run one streaming exchange for a case on a fresh executor with the carriers running, and
+return its observation or the driver's failure message. -/
+private def runCaseExchange (peer : Peer) (request : GraphQL.Protocol.Http.Request) :
+    IO StreamObservation := do
+  let e : CheckExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let (_, outcome) ← LeanIn.Runtime.runCarriers e 1
+    (runStreamExchange e (postRequest (endpoint peer) request) 10000)
+  match outcome with
+  | .ok observation => pure observation
+  | .error message => throw (IO.userError message)
+
+/-- INC1: the consumer opens a multipart streaming exchange through the LeanIn client facade;
+the peer observes one POST carrying the mapped multipart request and writes its multipart body in
+small delayed chunks. Every delivered piece is fed to the multipart reader as it arrives, the
+response head classifies as multipart with the peer's boundary, and the merged state carries the
+ordered document and the errors with their decoded indexed paths. -/
+private def caseInc1 : IO Unit :=
   withPeer "INC1" "inc1" fun peer => do
     let request ← graphqlRequest "query Hero { hero { name friends } }" (some "Hero")
-    let started ← IO.monoMsNow
-    let stream ← openCarrierStream lp e 10000 (postRequest (endpoint peer) request)
-    try
-      let boundary ← multipartBoundaryOfHead stream
-      let (reader, pieces, payloads) ← readIncrementalBody lp e stream boundary
-      let finishResult := Reader.finish reader
-      let elapsed := (← IO.monoMsNow) - started
-      let (finalReader, finalPayloads) ←
-        match finishResult with
-        | .error error =>
-            throw (IO.userError
-              s!"the multipart body did not finish cleanly: {repr error}")
-        | .ok (finalReader, rest) => pure (finalReader, rest)
-      let allPayloads := payloads ++ finalPayloads
-      unless pieces > 1 do
-        throw (IO.userError
-          s!"the carrier delivered {pieces} data piece(s); the split response was expected \
-            to arrive as more than one piece")
-      expectEq "the reader consumed three parts" 3 (Reader.partCount finalReader)
-      expectEq "the reader consumed the closing boundary" true (Reader.closed finalReader)
-      let initial ← decodeInitialIO "the peer's initial part" inc1InitialJson
-      let defer ← decodeSubsequentIO "the peer's defer part" inc1DeferJson
-      let streamPart ← decodeSubsequentIO "the peer's stream part" inc1StreamJson
-      let expectedPayloads : Array Payload :=
-        #[.initial initial, .subsequent defer, .subsequent streamPart]
-      unless allPayloads == expectedPayloads do
-        throw (IO.userError
-          s!"the reader decoded {describePayloads allPayloads}, expected \
-            {describePayloads expectedPayloads}")
-      match merge allPayloads with
+    let observation ← runCaseExchange peer request
+    let finishResult := Reader.finish observation.reader
+    let (finalReader, finalPayloads) ←
+      match finishResult with
       | .error error =>
-          throw (IO.userError s!"Multipart.merge refused the payload sequence: {repr error}")
-      | .ok state => do
-          let expectedData ← parseJsonIO "the expected merged document" inc1MergedJson
-          expectData "the merged document carries the initial data with the deferred and streamed additions"
-            (GraphQL.Response.Data.value expectedData) state.data
-          expectEq "the merged state keeps the peer's errors in arrival order with their decoded indexed paths"
-            inc1ExpectedErrors state.errors
-          expectEq "the merged state keeps the error paths"
-            (#[#[.field "hero", .field "friends", .index 1],
-               #[.field "hero", .field "bio"],
-               #[.field "hero", .field "friends", .index 2]] : Array GraphQL.Response.Path)
-            (state.errors.map (·.path))
-          unless state.extensions == (none : Option Json) do
-            throw (IO.userError "the merged state retained extensions the response did not carry")
-          expectEq "the merged state ends the incremental response" false state.hasNext
-      unless elapsed < 10000 do
-        throw (IO.userError
-          s!"the exchange took {elapsed} ms, outside the 10000 ms carrier deadline")
-      assertMappedRequest peer request
-      expectPeerClosed peer 1
-    finally
-      closeCarrierStream lp e stream
+          throw (IO.userError
+            s!"the multipart body did not finish cleanly: {repr error}")
+      | .ok (finalReader, rest) => pure (finalReader, rest)
+    let allPayloads := observation.payloads ++ finalPayloads
+    expectEq "the response head classifies as multipart with the peer's boundary"
+      "-" observation.boundary
+    unless observation.pieces > 1 do
+      throw (IO.userError
+        s!"the client delivered {observation.pieces} data piece(s); the split response was \
+          expected to arrive as more than one piece")
+    expectEq "the reader consumed three parts" 3 (Reader.partCount finalReader)
+    expectEq "the reader consumed the closing boundary" true (Reader.closed finalReader)
+    let initial ← decodeInitialIO "the peer's initial part" inc1InitialJson
+    let defer ← decodeSubsequentIO "the peer's defer part" inc1DeferJson
+    let streamPart ← decodeSubsequentIO "the peer's stream part" inc1StreamJson
+    let expectedPayloads : Array Payload :=
+      #[.initial initial, .subsequent defer, .subsequent streamPart]
+    unless allPayloads == expectedPayloads do
+      throw (IO.userError
+        s!"the reader decoded {describePayloads allPayloads}, expected \
+          {describePayloads expectedPayloads}")
+    match merge allPayloads with
+    | .error error =>
+        throw (IO.userError s!"Multipart.merge refused the payload sequence: {repr error}")
+    | .ok state => do
+        let expectedData ← parseJsonIO "the expected merged document" inc1MergedJson
+        expectData "the merged document carries the initial data with the deferred and streamed additions"
+          (GraphQL.Response.Data.value expectedData) state.data
+        expectEq "the merged state keeps the peer's errors in arrival order with their decoded indexed paths"
+          inc1ExpectedErrors state.errors
+        expectEq "the merged state keeps the error paths"
+          (#[#[.field "hero", .field "friends", .index 1],
+             #[.field "hero", .field "bio"],
+             #[.field "hero", .field "friends", .index 2]] : Array GraphQL.Response.Path)
+          (state.errors.map (·.path))
+        unless state.extensions == (none : Option Json) do
+          throw (IO.userError "the merged state retained extensions the response did not carry")
+        expectEq "the merged state ends the incremental response" false state.hasNext
+    unless observation.elapsedMs < 10000 do
+      throw (IO.userError
+        s!"the exchange took {observation.elapsedMs} ms, outside the 10000 ms exchange deadline")
+    assertMappedRequest peer request
+    expectPeerClosed peer 1
 
 /-- INC2: the peer writes the response head and the first part, then closes the connection
 without the closing delimiter. The head classifies as multipart with the peer's boundary, the
 delivered pieces are fed to the reader, and `Reader.finish` reports the typed truncation
-diagnostic for the part still open, all inside the carrier's configured deadline. -/
-private def caseInc2 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Unit :=
+diagnostic for the part still open, all inside the exchange deadline. -/
+private def caseInc2 : IO Unit :=
   withPeer "INC2" "inc2" fun peer => do
     let request ← graphqlRequest "query Hero { hero { name } }" (some "Hero")
-    let started ← IO.monoMsNow
-    let stream ← openCarrierStream lp e 10000 (postRequest (endpoint peer) request)
-    try
-      let boundary ← multipartBoundaryOfHead stream
-      let (reader, pieces, _payloads) ← readIncrementalBody lp e stream boundary
-      let elapsed := (← IO.monoMsNow) - started
-      unless pieces > 0 do
-        throw (IO.userError "the carrier delivered no body piece before the truncated end")
-      expectEq "the truncated body never saw a closing boundary" false (Reader.closed reader)
-      let finishResult := Reader.finish reader
-      match finishResult with
-      | .ok _ =>
-          throw (IO.userError
-            "Reader.finish accepted a body that ended without the closing boundary")
-      | .error error =>
-          let expected : FrameError :=
-            .truncated s!"the body ended inside part 0 before the closing delimiter for boundary '-'"
-          expectEq
-            "the truncated body reports the typed truncation diagnostic at the closing boundary"
-            expected error
-      unless elapsed < 10000 do
+    let observation ← runCaseExchange peer request
+    expectEq "the response head classifies as multipart with the peer's boundary"
+      "-" observation.boundary
+    unless observation.pieces > 0 do
+      throw (IO.userError "the client delivered no body piece before the truncated end")
+    expectEq "the truncated body never saw a closing boundary" false
+      (Reader.closed observation.reader)
+    let finishResult := Reader.finish observation.reader
+    match finishResult with
+    | .ok _ =>
         throw (IO.userError
-          s!"the exchange took {elapsed} ms, outside the 10000 ms carrier deadline")
-      assertMappedRequest peer request
-      expectPeerClosed peer 1
-    finally
-      closeCarrierStream lp e stream
+          "Reader.finish accepted a body that ended without the closing boundary")
+    | .error error =>
+        let expected : FrameError :=
+          .truncated s!"the body ended inside part 0 before the closing delimiter for boundary '-'"
+        expectEq
+          "the truncated body reports the typed truncation diagnostic at the closing boundary"
+          expected error
+    unless observation.elapsedMs < 10000 do
+      throw (IO.userError
+        s!"the exchange took {observation.elapsedMs} ms, outside the 10000 ms exchange deadline")
+    assertMappedRequest peer request
+    expectPeerClosed peer 1
 
 /-! ## Entry point -/
 
 private def caseNames : List String :=
   ["INC1", "INC2"]
 
-/-- Each case action owns a carrier loop for its whole body, so every carrier operation runs on
-the loop's owner thread inside this continuation. -/
-private def caseActions (e : CheckExecutor) : List (String × IO Bool) :=
-  [ ("INC1", LeanIn.Runtime.withCarrierLoop fun lp => runCase "INC1" (caseInc1 lp e))
-  , ("INC2", LeanIn.Runtime.withCarrierLoop fun lp => runCase "INC2" (caseInc2 lp e)) ]
+/-- Each case action runs its own executor and carrier threads for that case's driver. -/
+private def caseActions : List (String × IO Bool) :=
+  [ ("INC1", runCase "INC1" caseInc1)
+  , ("INC2", runCase "INC2" caseInc2) ]
 
 def runCases (args : List String) : IO UInt32 := do
   let selectedNames : Option (List String) :=
@@ -784,13 +883,11 @@ def runCases (args : List String) : IO UInt32 := do
       IO.println s!"usage: transport-incremental-check [{String.intercalate "|" caseNames}]"
       pure 1
   | some names => do
-      let e : CheckExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-      let selected := (caseActions e).filter (fun entry => names.contains entry.1)
+      let selected := caseActions.filter (fun entry => names.contains entry.1)
       try
         let mut allOk := true
         for (_, action) in selected do
           allOk := (← action) && allOk
-        LeanIn.Runtime.Io.stop
         pure (if allOk then 0 else 1)
       catch error =>
         if isSetupTimeout error then

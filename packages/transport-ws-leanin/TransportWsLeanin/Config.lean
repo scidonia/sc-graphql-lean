@@ -1,15 +1,18 @@
 /-
   What one `graphql-transport-ws` connection is told about its carrier and its bounds.
 
-  The carrier configuration is the `websocket-leanin` one minus the subprotocol choice: this
-  adapter always offers `graphql-transport-ws` and the peer must echo it exactly, so a session
-  cannot be opened under another subprotocol. The message byte and fragment bounds are the
-  client's, unchanged.
+  The carrier configuration holds the `websocket-leanin` transport, message byte, and message
+  fragment fields and leaves the client's remaining close and outbound settings at their
+  defaults; the subprotocol choice is not exposed. This adapter always offers
+  `graphql-transport-ws` and the peer must echo it exactly, so a session cannot be opened under
+  another subprotocol. The message byte and fragment bounds are the client's, unchanged.
 
-  There is no relative read deadline or close budget in this record. On this carrier those are
-  the `TransportLeanin.Controls` a caller passes to `connect`: the stop token and read deadline
-  are captured for every read the session makes, so a read is bounded and a parked receive is
-  stopped by the caller's own controls rather than by a value baked into the configuration.
+  There is no relative read deadline or close-handshake budget in this record. The read bounds
+  are the `TransportLeanin.Controls` a caller passes to `connect`: the stop token and read
+  deadline are captured for every read the session makes, so a read is bounded and a parked
+  receive is stopped by the caller's own controls rather than by a value baked into the
+  configuration; the WebSocket client's close-handshake budget is not exposed and keeps its
+  default unbounded wait.
 -/
 import TransportLeanin
 import WebSocketLeanin
@@ -29,7 +32,6 @@ structure Config where
   maxMessageBytes : Nat := 1048576
   /-- The most data fragments one fragmented message may carry. -/
   maxMessageFragments : Nat := 65536
-deriving Repr, BEq
 
 namespace Config
 
