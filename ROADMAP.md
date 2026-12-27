@@ -2,9 +2,12 @@
 
 Status: implementation continuing. The language, schema, validation, response, pagination,
 HTTP mapping, code generation, and the pure SSE, incremental, and WebSocket protocol cores are
-landed, together with the `graphql-transport-ws` adapters over the `websocket-std` and
-`websocket-leanin` clients, the SSE/incremental adapter over the LeanIn carrier
-(`transport-leanin`), and the LeanIn service-model client (`packages/client-service-leanin`).
+landed, together with the `graphql-transport-ws` adapters over the direct `WebSocketStd.Client`
+and `WebSocketLeanin.Client` APIs under the `Http.Client` policy (`TransportStd.Client` and
+`TransportLeanin.Client`/`Standalone`), the SSE/incremental adapter over
+`TransportLeanin.Client.openStream` `.streaming` and `Http.Sse.Parser`, and the LeanIn
+service-model client (`packages/client-service-leanin`) over
+`TransportLeanin.Client`/`Standalone`/`OriginPool` and `WebSocketLeanin`.
 The verified core has six
 landed proofs and more in progress. This note records what the library has to
 contain, what it can borrow, what it must not own, and the order in which the risky parts
@@ -12,9 +15,11 @@ should be proved.
 
 Revisions this note was measured against:
 
-- `sc-http-lean` `v0.21.0` (`200560a`), Lean `v4.35.0`. The checkout has newer work on
-  `dag/*` and `wi/*` branches, so the release tag is the boundary used here.
-- `transport-leanin` pins LeanIn `v0.18.0` and `sc-tls-lean` `v0.7.0`.
+- `sc-http-lean` `v0.33.0` (`55ecb905da71ba356c24df17735f8a45f51f22c6`), Lean `v4.35.0`. The
+  checkout has newer work on `dag/*` and `wi/*` branches, so the release tag is the boundary
+  used here.
+- `transport-leanin` pins LeanIn `v0.34.1` (`8fd028ee28d00368e40c2fcfad1c31258f4ef099`) and
+  `sc_tls` `v0.9.0` (`d6496a88f9a08288b9fb418a40144095175deb86`).
 - GraphQL specification, September 2026 edition; GraphQL over HTTP, September 2026 edition
   (the first edition of that specification).
 
@@ -129,7 +134,7 @@ flowchart TB
     T2["stream : Operation -> StreamHandle"]
   end
   subgraph adapters["Adapters — outside the core"]
-    A1[sc-http-lean session / pool]
+    A1[sc-http-lean Http.Client policy / transport client]
     A2[WebSocket: graphql-transport-ws]
     A3[LeanIn carrier, when a loop is caller-owned]
   end
@@ -295,7 +300,7 @@ The question is best answered by naming who owns each loop.
 | work | is it a loop? | where it belongs | what the library exposes |
 | --- | --- | --- | --- |
 | Send one operation | No | Caller, via a transport | `send : Operation -> IO (Except Error Result)` |
-| HTTP retry, redirect, connection reuse | Already implemented | `sc-http-lean` session/pool | Nothing new |
+| HTTP retry, redirect, connection reuse | Already implemented | `sc-http-lean` `Http.Client` policy and transport clients (`TransportStd.Client`, `TransportLeanin.Client`/`Standalone`/`OriginPool`) | Nothing new |
 | GraphQL semantic retry and rate-limit backoff | Bounded loop | Client layer, with injected sleep and clock | Pure `retryDecision`, `rateLimitDecision` |
 | Pagination over `pageInfo` | Yes, caller-driven | Caller | Pure `nextPage?` / `Page` value |
 | Subscriptions | Intrinsic message loop | Adapter, caller-owned | Protocol state machine and a pull handle |
@@ -329,13 +334,14 @@ deprecated `subscriptions-transport-ws`): `connection_init` → `connection_ack`
 `subscribe` → `next`* → `complete`, with `ping`/`pong` and error termination. That is a state
 machine over messages, and `sc-http-lean` already carries the whole WebSocket layer:
 `Http.WebSocket.Handshake` renders the upgrade with `Sec-WebSocket-Protocol` and validates the
-peer's exact echo, and the `websocket-std` and `websocket-leanin` packages expose `connect`,
-`sendText`, `receive?`, and `close`, with subprotocol negotiation (`Config.subprotocol`),
-message and fragment bounds, automatic pong replies to WebSocket control pings, and a bounded,
-idempotent close handshake. The JSON message codec and the protocol state machine live in the pure
-`GraphQL.Protocol.Ws` core, and `packages/transport-ws-std` drives them over the `websocket-std`
-client and `packages/transport-ws-leanin` over the `websocket-leanin` client, each on a
-caller-owned loop; the queue-backed pull handle is landed over both (`GraphQL.Protocol.Ws.Pull`,
+peer's exact echo, and the direct `WebSocketStd.Client` and `WebSocketLeanin.Client` APIs expose
+`connect`, `sendText`, `receive?`, and `close`, with subprotocol negotiation
+(`Config.subprotocol`), message and fragment bounds, automatic pong replies to WebSocket control
+pings, and a bounded, idempotent close handshake, under the `Http.Client` policy with
+`TransportStd.Client` or `TransportLeanin.Client`. The JSON message codec and the protocol state
+machine live in the pure `GraphQL.Protocol.Ws` core, and `packages/transport-ws-std` drives them
+over `WebSocketStd.Client` and `packages/transport-ws-leanin` over `WebSocketLeanin.Client`, each
+on a caller-owned loop; the queue-backed pull handle is landed over both (`GraphQL.Protocol.Ws.Pull`,
 driven by `TransportWsStd.PullHandle` and `TransportWsLeanin.PullHandle`).
 
 Control-frame pings are answered inside the client and are not surfaced: the application-visible
@@ -379,8 +385,9 @@ and no blocking and no eviction of earlier results.
 
 Incremental delivery is the same shape: a stream of JSON payloads, each merged into the prior
 response tree. The merge is pure and testable; the read loop belongs to the adapter. Both cores are built as items T2 (WebSocket) and T2b (SSE/incremental) over that pure-merge shape;
-the WebSocket adapters over `websocket-std` (T3a) and `websocket-leanin` (T3b) landed, and the
-SSE/incremental adapter over the LeanIn carrier landed as item T5.
+the WebSocket adapters over `WebSocketStd.Client` (T3a) and `WebSocketLeanin.Client` (T3b) landed,
+and the SSE/incremental adapter landed as item T5 over the `TransportLeanin.Client.openStream`
+`.streaming` seam and `Http.Sse.Parser`.
 
 ### 5.2.1 The transport choice is not an HTTP/2 question
 
@@ -407,11 +414,13 @@ server it is cheaper than WebSocket: an ordinary streaming HTTP response, so it 
 handover and can be built on `Http.Server.Handler` before a WebSocket server exists. It is not
 standardised for GraphQL subscriptions; like `graphql-transport-ws` it is a community convention,
 so it stays behind the same transport seam. The HTTP primitive now exists in sc-http-lean
-(`Http.Sse`: the event-stream parser, serializer, and reconnection state, with
-`Carrier.exchangeStream` providing incremental response pieces on `transport-std` and
-`transport-leanin`, not `transport-curl`). The GraphQL SSE and incremental-delivery core
-landed as item T2b over that seam, and the adapter landed as item T5 over the LeanIn carrier
-(`transport-leanin`), whose pooled stream closes promptly on the caller's close.
+(`Http.Sse.Parser`: the event-stream parser with its reconnection state). The streaming exchange
+is the `TransportLeanin.Client.openStream` `.streaming` seam under the `Http.Client` policy; the
+GraphQL SSE and incremental-delivery core landed as item T2b over that seam, and the adapter
+landed as item T5 in `packages/transport-sse`, where a caller close of an open stream is observed
+promptly by the loopback peer before the exchange deadline and a fresh reconnect carries
+`Last-Event-ID`. The incremental check drives the same stream seam directly, and the integration
+check drives `Http.Client` with `TransportStd.Client`.
 
 ### 5.2.2 Capability differences are contract-visible
 
@@ -544,18 +553,18 @@ does not preclude it.
 
 ## 6. Integration facts from `sc-http-lean`
 
-These are the constraints the new package must respect, verified in the `v0.13.0` tree:
+These are the constraints the new package must respect, verified in the `v0.33.0` tree:
 
 | fact | consequence |
 | --- | --- |
 | Library sources are ordinary files, not `module` files | New files that import `Http` must also be ordinary. Ordinary files may import `module` files, so a LeanIn adapter written as ordinary is fine. |
 | The library target imports no `LeanIn` and no `Std.Async` | Keep the GraphQL core dependency-free the same way. A LeanIn adapter is its own package. |
 | `Http.Session.Transport` is the single-exchange seam | The GraphQL transport mirrors it. |
-| `Pool.sendStream` exists, but only `transport-std` and `transport-leanin` implement `Carrier.exchangeStream`; `transport-curl` does not | Incremental delivery or SSE would work over std/LeanIn carriers, not curl. |
-| `websocket-std` and `websocket-leanin` expose `connect` / `sendText` / `receive?` / `close`, with `Config.subprotocol` and an exact-echo handshake check | The `graphql-transport-ws` adapter is a JSON codec plus a state machine, not new transport work. |
+| The `Http.Client` policy carries the `TransportLeanin.Client.openStream` `.streaming` seam (`Http.Sse.Parser`) and the `TransportStd.Client` request/response seam; `transport-curl` is not used | Incremental delivery and SSE use the LeanIn `.streaming` seam; request/response uses `TransportStd.Client` or `TransportLeanin.Client`. |
+| `WebSocketStd.Client` and `WebSocketLeanin.Client` expose `connect` / `sendText` / `receive?` / `close`, with `Config.subprotocol` and an exact-echo handshake check, under the `Http.Client` policy | The `graphql-transport-ws` adapter is a JSON codec plus a state machine, not new transport work. |
 | JSON is `Lean.Json` (`Json.parse`, `Json.compress`, `ToJson`/`FromJson`) | No new JSON dependency. It is a whole-document parser; incremental or multipart parsing needs a byte-level reader. |
 | `ScCrypto.sha256` and `base64` exist | A persisted-operation hash or an `@defer` multipart boundary helper can reuse them. |
-| Lean `v4.35.0`, `transport-leanin` pins LeanIn `v0.18.0` (measured at the current release; the `v0.13.0` tree pinned `v0.9.1`) | The new repo must pin the same toolchain; do not track `main` of a sibling. |
+| Lean `v4.35.0`, `transport-leanin` pins LeanIn `v0.34.1` (`8fd028e`) and `sc_tls` `v0.9.0` (`d6496a8`) (measured at the current release; the `v0.13.0` tree pinned LeanIn `v0.9.1`) | The new repo must pin the same toolchain; do not track `main` of a sibling. |
 
 The last row matters because the local checkouts are ahead of their release tags in places. Every
 dependency should be a tag, and the generated code should record which schema snapshot produced
@@ -735,7 +744,8 @@ Before any of this, one spike proves the two risky seams end to end. Use a small
 service-neutral schema and a generated operation, not a hand-written happy-path decoder:
 
 1. Generate the operation's types and decoder; round-trip it through `sc-http-lean`'s
-   `transport-std` (or LeanIn) to a loopback peer over one bounded exchange.
+   `TransportStd.Client` or `TransportLeanin.Client.Standalone` to a loopback peer over one
+   bounded exchange.
 2. Include an alias merged through a fragment, a variable-controlled nullable field, an omittable
    input with a default, and partial data whose error path contains a list index.
 3. Include a modern-media-type 4xx request-error envelope and a redirect that is observed but not
@@ -756,7 +766,7 @@ Then, in order:
 | L5 | GraphQL-over-HTTP request/response mapping | L1, L4, `sc-http-lean` |
 | L6 | Code generation for operation types and decoders | L2, L3, L4 |
 | L7 | Pagination helper and connection types | L4 |
-| L8 | Streaming: `graphql-transport-ws` state machine, handle, and queue-backed subscription pull handle, landed over the `websocket-std` and `websocket-leanin` adapters | L1, L4, WebSocket transport |
+| L8 | Streaming: `graphql-transport-ws` state machine, handle, and queue-backed subscription pull handle, landed over the direct `WebSocketStd.Client` and `WebSocketLeanin.Client` adapters | L1, L4, WebSocket transport |
 | L9 | Incremental delivery merge (landed) and `multipart/mixed` reader (landed) | L4, streaming transport |
 
 L1–L7 are the library. A protocol-specific client is a separate repository on top of it, not a
