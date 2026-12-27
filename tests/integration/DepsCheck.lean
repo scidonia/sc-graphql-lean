@@ -4,37 +4,36 @@ import Lean.Data.Json
 Dependency pin check.
 
 A maintainer or CI job runs this check from the checkout root. It reads the tracked require
-lines in the four lakefiles and the seven tracked lake-manifest.json files, prints one result
-per case, and exits 0 only when every expected pin is present and no stale pin remains.
+clauses in the 16 `lakefile.lean` files and parses the 16 tracked `lake-manifest.json` files,
+prints one result per case, and exits 0 only when every expected pin is present with the right
+direct or inherited status and no stale pin remains in any of the 32 tracked files.
 -/
 
 open Lean
 
 namespace DepsCheck
 
-def httpTag : String := "v0.21.0"
-def leaninTag : String := "v0.18.0"
-def httpTagToken : String := "@\"v0.21.0\""
-def leaninTagToken : String := "@\"v0.18.0\""
-def staleLeaninTagToken : String := "@\"v0.12.0\""
+def httpTag : String := "v0.33.0"
+def leaninTag : String := "v0.34.1"
+def tlsTag : String := "v0.9.0"
 
-def newHttpRev : String := "200560a858ea4deb0c24fd12185b05c1a7bdcd4b"
-def newTlsRev : String := "bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472"
-def newLeaninRev : String := "2af42345fa5937a4d38a03994a4ae2be4d27c8e2"
+def httpRev : String := "55ecb905da71ba356c24df17735f8a45f51f22c6"
+def leaninRev : String := "8fd028ee28d00368e40c2fcfad1c31258f4ef099"
+def tlsRev : String := "d6496a88f9a08288b9fb418a40144095175deb86"
+
+def httpNeedle : String := "github.com/scidonia/sc-http-lean"
+def leaninNeedle : String := "github.com/scidonia/leanin"
+def tlsNeedle : String := "github.com/scidonia/sc-tls-lean"
+
+def staleTags : List String := ["v0.21.0", "v0.18.0", "v0.7.0"]
 
 def staleRevs : List String :=
-  [ "2039905168e237992ff6ffc3ce7d7e66c977ed90"
+  [ "200560a858ea4deb0c24fd12185b05c1a7bdcd4b"
+  , "2af42345fa5937a4d38a03994a4ae2be4d27c8e2"
+  , "bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472"
+  , "2039905168e237992ff6ffc3ce7d7e66c977ed90"
   , "de0adf131e4ee262e2ec9777b2f5fe9084857970"
   , "db79d5b3d9401683cdb972e3ded2539c550648d3" ]
-
-def manifestPaths : List String :=
-  [ "lake-manifest.json"
-  , "codegen/lake-manifest.json"
-  , "packages/transport-ws-std/lake-manifest.json"
-  , "packages/transport-ws-leanin/lake-manifest.json"
-  , "tests/integration/lake-manifest.json"
-  , "tests/transport/ws/lake-manifest.json"
-  , "tests/transport/ws-leanin/lake-manifest.json" ]
 
 structure Outcome where
   ok : Bool
@@ -46,70 +45,216 @@ def outcomeOf (failures : List String) : Outcome :=
 
 def fail (msg : String) : Outcome := { ok := false, failures := [msg] }
 
-def has (line needle : String) : Bool := line.contains needle
+/-- Expected direct git requirement in a lakefile. -/
+structure ReqSpec where
+  label : String
+  urlNeedle : String
+  subdir : Option String
+  tag : String
+  requireHead : String
 
-def readLines (path : String) : IO (Except String (List String)) := do
+/-- Expected manifest entry: a git pin when `gitUrl` is present, or a path entry otherwise. -/
+structure ManifestSpec where
+  name : String
+  gitUrl : Option String
+  subdir : Option String
+  rev : String
+  inputRev : String
+  inherited : Bool
+
+def httpRootReq : ReqSpec :=
+  { label := "http", urlNeedle := httpNeedle, subdir := none, tag := httpTag
+  , requireHead := "require http from" }
+
+def httpSubReq (pkg : String) : ReqSpec :=
+  { label := pkg, urlNeedle := httpNeedle, subdir := some s!"packages/{pkg}", tag := httpTag
+  , requireHead := s!"require «{pkg}» from" }
+
+def leaninReq : ReqSpec :=
+  { label := "leanin", urlNeedle := leaninNeedle, subdir := none, tag := leaninTag
+  , requireHead := "require leanin from" }
+
+def tlsReq : ReqSpec :=
+  { label := "sc_tls", urlNeedle := tlsNeedle, subdir := none, tag := tlsTag
+  , requireHead := "require sc_tls from" }
+
+def mHttp (inherited : Bool) : ManifestSpec :=
+  { name := "http", gitUrl := some httpNeedle, subdir := none, rev := httpRev
+  , inputRev := httpTag, inherited := inherited }
+
+def mHttpSub (pkg : String) (inherited : Bool) : ManifestSpec :=
+  { name := s!"«{pkg}»", gitUrl := some httpNeedle, subdir := some s!"packages/{pkg}"
+  , rev := httpRev, inputRev := httpTag, inherited := inherited }
+
+def mLeanin (inherited : Bool) : ManifestSpec :=
+  { name := "leanin", gitUrl := some leaninNeedle, subdir := none, rev := leaninRev
+  , inputRev := leaninTag, inherited := inherited }
+
+def mTls (inherited : Bool) : ManifestSpec :=
+  { name := "sc_tls", gitUrl := some tlsNeedle, subdir := none, rev := tlsRev
+  , inputRev := tlsTag, inherited := inherited }
+
+def mLeaninCore : ManifestSpec :=
+  { name := "«leanin-core»", gitUrl := none, subdir := none, rev := "", inputRev := ""
+  , inherited := true }
+
+structure PackageSpec where
+  dir : String
+  label : String
+  reqs : List ReqSpec
+  manifestReqs : List ManifestSpec
+
+def manifestReqsLeanin (inherited : Bool) : List ManifestSpec :=
+  [ mLeanin inherited, mHttpSub "transport-leanin" inherited, mHttp inherited
+  , mHttpSub "websocket-leanin" inherited, mTls true, mLeaninCore ]
+
+def packageSpecs : List PackageSpec :=
+  [ { dir := "", label := "root", reqs := [httpRootReq], manifestReqs := [mHttp false] }
+  , { dir := "codegen", label := "codegen", reqs := []
+    , manifestReqs := [mHttp true] }
+  , { dir := "meta", label := "meta", reqs := []
+    , manifestReqs := [mHttp true] }
+  , { dir := "packages/client-service-leanin", label := "client-service-leanin"
+    , reqs := [ httpRootReq, httpSubReq "transport-leanin", httpSubReq "websocket-leanin"
+              , leaninReq, tlsReq ]
+    , manifestReqs :=
+        [ mLeanin false, mHttpSub "transport-leanin" false, mHttp false
+        , mHttpSub "websocket-leanin" false, mTls false, mLeaninCore ] }
+  , { dir := "packages/transport-sse", label := "transport-sse"
+    , reqs := [httpRootReq, httpSubReq "transport-leanin", leaninReq]
+    , manifestReqs :=
+        [ mLeanin false, mHttpSub "transport-leanin" false, mHttp false, mTls true
+        , mLeaninCore ] }
+  , { dir := "packages/transport-ws-leanin", label := "transport-ws-leanin"
+    , reqs := [ httpRootReq, httpSubReq "transport-leanin"
+              , httpSubReq "websocket-leanin", leaninReq ]
+    , manifestReqs :=
+        [ mLeanin false, mHttpSub "websocket-leanin" false
+        , mHttpSub "transport-leanin" false, mHttp false, mTls true, mLeaninCore ] }
+  , { dir := "packages/transport-ws-std", label := "transport-ws-std"
+    , reqs := [httpRootReq, httpSubReq "transport-std", httpSubReq "websocket-std"]
+    , manifestReqs :=
+        [ mHttpSub "websocket-std" false, mHttpSub "transport-std" false, mHttp false
+        , mTls true ] }
+  , { dir := "tests/codegen-corpus", label := "codegen-corpus", reqs := []
+    , manifestReqs := [mHttp true] }
+  , { dir := "tests/integration", label := "integration"
+    , reqs := [httpRootReq, httpSubReq "transport-std"]
+    , manifestReqs :=
+        [ mHttpSub "transport-std" false, mHttp false, mTls true ] }
+  , { dir := "tests/macro", label := "macro", reqs := []
+    , manifestReqs := [mHttp true] }
+  , { dir := "tests/schema-module", label := "schema-module", reqs := []
+    , manifestReqs := [mHttp true] }
+  , { dir := "tests/service", label := "service", reqs := []
+    , manifestReqs := manifestReqsLeanin true }
+  , { dir := "tests/transport/incremental", label := "transport-incremental"
+    , reqs := [httpRootReq, httpSubReq "transport-leanin", leaninReq]
+    , manifestReqs :=
+        [ mLeanin false, mHttpSub "transport-leanin" false, mHttp false, mTls true
+        , mLeaninCore ] }
+  , { dir := "tests/transport/sse", label := "transport-sse-check"
+    , reqs := [httpRootReq, httpSubReq "transport-leanin", leaninReq]
+    , manifestReqs :=
+        [ mLeanin false, mHttpSub "transport-leanin" false, mHttp false, mTls true
+        , mLeaninCore ] }
+  , { dir := "tests/transport/ws-leanin", label := "transport-ws-leanin-check"
+    , reqs := [leaninReq]
+    , manifestReqs :=
+        [ mLeanin false, mHttpSub "websocket-leanin" true
+        , mHttpSub "transport-leanin" true, mHttp true, mTls true, mLeaninCore ] }
+  , { dir := "tests/transport/ws", label := "transport-ws-check", reqs := []
+    , manifestReqs :=
+        [ mHttpSub "websocket-std" true, mHttpSub "transport-std" true, mHttp true
+        , mTls true ] } ]
+
+def lakefilePath (pkg : PackageSpec) : String :=
+  if pkg.dir.isEmpty then "lakefile.lean" else s!"{pkg.dir}/lakefile.lean"
+
+def manifestPath (pkg : PackageSpec) : String :=
+  if pkg.dir.isEmpty then "lake-manifest.json" else s!"{pkg.dir}/lake-manifest.json"
+
+structure ParsedReq where
+  url : String
+  tag : String
+  subdir : Option String
+  head : String
+
+/-- Parse the direct repository URL lines of a lakefile. A requirement's URL and tag share a
+line; a package subdirectory follows as `/ "packages/..."` on that line or its continuation,
+and the `require` head is on the same line or the line above it. -/
+def parseReqs (lines : List String) : List ParsedReq := Id.run do
+  let mut reqs : List ParsedReq := []
+  let mut prev : String := ""
+  for line in lines do
+    if line.contains "github.com/scidonia/" then
+      let arr := (line.splitOn "\"").toArray
+      let mut idx? : Option Nat := none
+      for i in List.range arr.size do
+        if arr[i]!.contains "github.com/scidonia/" then
+          idx? := some i
+      match idx? with
+      | some i =>
+        let url := arr[i]!
+        let tag := if i + 2 < arr.size then arr[i+2]! else ""
+        let mut subdir : Option String := none
+        for j in List.range arr.size do
+          if j > i + 2 then
+            let p := arr[j]!
+            if p.startsWith "packages/" then
+              subdir := some p
+        let head := if line.contains "require " then line else prev
+        reqs := reqs ++ [{ url := url, tag := tag, subdir := subdir, head := head }]
+      | none => pure ()
+    prev := line
+  return reqs
+
+def reqMatches (s : ReqSpec) (r : ParsedReq) : Bool :=
+  r.url.contains s.urlNeedle && r.subdir == s.subdir && r.head.contains s.requireHead
+
+def checkLakefile (pkg : PackageSpec) : IO Outcome := do
+  let path := lakefilePath pkg
   try
     let text ← IO.FS.readFile path
-    pure (.ok (text.splitOn "\n"))
+    let actual := parseReqs (text.splitOn "\n")
+    let mut failures : List String := []
+    for spec in pkg.reqs do
+      let found := actual.filter (reqMatches spec)
+      if found.length != 1 then
+        failures := failures ++
+          [s!"{path}: expected exactly 1 direct require for {spec.label} ({spec.urlNeedle}, subdir {spec.subdir}), observed {found.length}"]
+      for r in found do
+        if r.tag != spec.tag then
+          failures := failures ++
+            [s!"{path}: {spec.label} expected tag @\"{spec.tag}\", observed @\"{r.tag}\": {r.head}"]
+    for r in actual do
+      if !pkg.reqs.any (fun s => reqMatches s r) then
+        failures := failures ++
+          [s!"{path}: unexpected direct require URL line: {r.head} ({r.url} @\"{r.tag}\")"]
+    pure (outcomeOf failures)
   catch e =>
-    pure (.error s!"cannot read {path}: {e}")
-
-/-- Require-line cases A1, A2 and A4: a fixed number of require lines carry the host URL and
-the tag on the same line, and no line carries the stale tag. -/
-def checkRequireLines (path needle : String) (expectedCount : Nat)
-    (requiredToken : String) (forbiddenToken : String) : IO Outcome := do
-  match ← readLines path with
-  | .error e => pure (fail e)
-  | .ok lines =>
-    let mut failures : List String := []
-    let selected := lines.filter (fun l => has l needle)
-    if selected.length != expectedCount then
-      failures := failures ++
-        [s!"expected {expectedCount} line(s) containing \"{needle}\", observed {selected.length}"]
-    for l in selected do
-      if !has l requiredToken then
-        failures := failures ++ [s!"line missing {requiredToken}: {l}"]
-    for l in lines.filter (fun l => has l forbiddenToken) do
-      failures := failures ++ [s!"stale token {forbiddenToken} at line: {l}"]
-    pure (outcomeOf failures)
-
-/-- A3: the leanin lakefile carries three sc-http-lean requires at the http tag, one leanin
-require at the leanin tag, and no stale tag. -/
-def checkLeaninRequires : IO Outcome := do
-  match ← readLines "packages/transport-ws-leanin/lakefile.lean" with
-  | .error e => pure (fail e)
-  | .ok lines =>
-    let mut failures : List String := []
-    let httpLines := lines.filter (fun l => has l "scidonia/sc-http-lean.git")
-    if httpLines.length != 3 then
-      failures := failures ++
-        [s!"expected 3 line(s) containing \"scidonia/sc-http-lean.git\", observed {httpLines.length}"]
-    for l in httpLines do
-      if !has l httpTagToken then
-        failures := failures ++ [s!"http require line missing {httpTagToken}: {l}"]
-      if has l leaninTagToken then
-        failures := failures ++ [s!"stale http tag {leaninTagToken}: {l}"]
-    let leaninLines := lines.filter (fun l => has l "scidonia/leanin")
-    if leaninLines.length != 1 then
-      failures := failures ++
-        [s!"expected 1 line containing \"scidonia/leanin\", observed {leaninLines.length}"]
-    for l in leaninLines do
-      if !has l leaninTagToken then
-        failures := failures ++ [s!"leanin require line missing {leaninTagToken}: {l}"]
-    for l in lines.filter (fun l => has l staleLeaninTagToken) do
-      failures := failures ++ [s!"stale token {staleLeaninTagToken} at line: {l}"]
-    pure (outcomeOf failures)
+    pure (fail s!"cannot read {path}: {e}")
 
 def jsonStr? (j : Json) (k : String) : Option String :=
   match j.getObjVal? k with
   | .ok (.str s) => some s
   | _ => none
 
+def jsonBool? (j : Json) (k : String) : Option Bool :=
+  match j.getObjVal? k with
+  | .ok (.bool b) => some b
+  | _ => none
+
 def entryUrl (e : Json) : String := (jsonStr? e "url").getD ""
 def entryName (e : Json) : String := (jsonStr? e "name").getD ""
 def entryRev (e : Json) : String := (jsonStr? e "rev").getD ""
 def entryInputRev (e : Json) : String := (jsonStr? e "inputRev").getD ""
+def entrySubdir (e : Json) : Option String := jsonStr? e "subDir"
+
+def observedInherited (e : Json) : String :=
+  match jsonBool? e "inherited" with
+  | some b => toString b
+  | none => "missing"
 
 def readPackages (path : String) : IO (Except String (List Json)) := do
   try
@@ -126,59 +271,89 @@ def readPackages (path : String) : IO (Except String (List Json)) := do
   catch e =>
     pure (.error s!"cannot read {path}: {e}")
 
-/-- Select one parsed package entry by predicate, bind its parsed rev and inputRev fields to
-the expected pins. -/
-def checkEntry (entries : List Json) (label : String) (selector : Json → Bool)
-    (expectedRev : String) (expectedInputRev : Option String) : List String := Id.run do
-  let found := entries.filter selector
+def relevantEntry (e : Json) : Bool :=
+  let url := entryUrl e
+  let name := entryName e
+  url.contains httpNeedle || url.contains leaninNeedle || url.contains tlsNeedle ||
+    name == "«leanin-core»"
+
+def checkManifestEntry (path : String) (spec : ManifestSpec) (e : Json) : List String := Id.run do
   let mut failures : List String := []
-  if found.length != 1 then
-    let observed :=
-      if found.isEmpty then "none"
-      else String.intercalate ", " (found.map fun e => s!"{entryName e} rev={entryRev e}")
-    failures := failures ++
-      [s!"{label}: expected exactly 1 entry, observed {found.length} ({observed})"]
-  for e in found do
-    let rev := entryRev e
-    if rev != expectedRev then
+  let name := entryName e
+  match jsonBool? e "inherited" with
+  | some b =>
+    if b != spec.inherited then
       failures := failures ++
-        [s!"{label}: rev expected {expectedRev}, observed {rev} (entry {entryName e})"]
-    match expectedInputRev with
-    | some ir =>
-      let got := entryInputRev e
-      if got != ir then
-        failures := failures ++
-          [s!"{label}: inputRev expected {ir}, observed {got} (entry {entryName e})"]
-    | none => pure ()
+        [s!"{path}: {name} inherited expected {spec.inherited}, observed {b}"]
+  | none =>
+    failures := failures ++ [s!"{path}: {name} inherited field missing or not boolean"]
+  match spec.gitUrl with
+  | some needle =>
+    if match jsonStr? e "type" with | some "git" => true | _ => false then
+      pure ()
+    else
+      failures := failures ++ [s!"{path}: {name} expected type git"]
+    let url := entryUrl e
+    if !url.contains needle then
+      failures := failures ++
+        [s!"{path}: {name} url expected to contain {needle}, observed {url}"]
+    if entrySubdir e != spec.subdir then
+      failures := failures ++
+        [s!"{path}: {name} subDir expected {spec.subdir}, observed {entrySubdir e}"]
+    let rev := entryRev e
+    if rev != spec.rev then
+      failures := failures ++
+        [s!"{path}: {name} rev expected {spec.rev}, observed {rev}"]
+    let ir := entryInputRev e
+    if ir != spec.inputRev then
+      failures := failures ++
+        [s!"{path}: {name} inputRev expected {spec.inputRev}, observed {ir}"]
+  | none =>
+    if jsonStr? e "url" != none then
+      failures := failures ++
+        [s!"{path}: {name} expected a path entry without url, observed {entryUrl e}"]
   return failures
 
-def checkManifest (path : String) (withTls withLeanin : Bool) : IO Outcome := do
+def checkManifest (pkg : PackageSpec) : IO Outcome := do
+  let path := manifestPath pkg
   match ← readPackages path with
   | .error e => pure (fail e)
   | .ok entries =>
     let mut failures : List String := []
-    let httpSelector := fun (e : Json) =>
-      entryName e == "http" && (entryUrl e).contains "sc-http-lean"
-    failures := failures ++ checkEntry entries "http entry" httpSelector newHttpRev (some httpTag)
-    if withTls then
-      let tlsSelector := fun (e : Json) => (entryUrl e).contains "sc-tls-lean"
-      failures := failures ++ checkEntry entries "sc-tls entry" tlsSelector newTlsRev none
-    if withLeanin then
-      let leaninSelector := fun (e : Json) => (entryUrl e).contains "scidonia/leanin"
-      failures := failures ++ checkEntry entries "leanin entry" leaninSelector newLeaninRev none
+    for spec in pkg.manifestReqs do
+      let found := entries.filter (fun e => entryName e == spec.name)
+      if found.length != 1 then
+        let observed :=
+          if found.isEmpty then "none"
+          else String.intercalate ", " (found.map fun e => s!"{entryName e} rev={entryRev e}")
+        failures := failures ++
+          [s!"{path}: expected exactly 1 entry named {spec.name}, observed {found.length} ({observed})"]
+      for e in found do
+        failures := failures ++ checkManifestEntry path spec e
+    for e in entries do
+      if relevantEntry e && !pkg.manifestReqs.any (fun s => s.name == entryName e) then
+        failures := failures ++
+          [s!"{path}: unexpected pin entry {entryName e} url={entryUrl e} rev={entryRev e}"]
     pure (outcomeOf failures)
 
-/-- A12: no manifest entry carries any stale revision. -/
+/-- S1: no tracked lakefile or manifest carries a stale tag or old revision. -/
 def checkNoStale : IO Outcome := do
   let mut failures : List String := []
-  for path in manifestPaths do
-    match ← readPackages path with
-    | .error e => failures := failures ++ [e]
-    | .ok entries =>
-      for e in entries do
-        let rev := entryRev e
-        if staleRevs.contains rev then
-          failures := failures ++ [s!"{path}: stale rev {rev} (entry {entryName e})"]
+  for pkg in packageSpecs do
+    for path in [lakefilePath pkg, manifestPath pkg] do
+      try
+        let text ← IO.FS.readFile path
+        let lines := (text.splitOn "\n").toArray
+        for i in List.range lines.size do
+          let line := lines[i]!
+          for tag in staleTags do
+            if line.contains tag then
+              failures := failures ++ [s!"{path}:{i+1}: stale tag token {tag}"]
+          for rev in staleRevs do
+            if line.contains rev then
+              failures := failures ++ [s!"{path}:{i+1}: stale rev {rev}"]
+      catch e =>
+        failures := failures ++ [s!"cannot read {path}: {e}"]
   pure (outcomeOf failures)
 
 def emit (id name : String) (o : Outcome) : IO Bool := do
@@ -193,31 +368,16 @@ end DepsCheck
 open DepsCheck
 
 def main : IO Unit := do
-  let o1 ← checkRequireLines "lakefile.lean" "scidonia/sc-http-lean" 1 httpTagToken leaninTagToken
-  let ok1 ← emit "A1" "root-require" o1
-  let o2 ← checkRequireLines "packages/transport-ws-std/lakefile.lean"
-    "scidonia/sc-http-lean.git" 3 httpTagToken leaninTagToken
-  let ok2 ← emit "A2" "std-require" o2
-  let o3 ← checkLeaninRequires
-  let ok3 ← emit "A3" "leanin-require" o3
-  let o4 ← checkRequireLines "tests/integration/lakefile.lean"
-    "scidonia/sc-http-lean.git" 2 httpTagToken leaninTagToken
-  let ok4 ← emit "A4" "integration-require" o4
-  let o5 ← checkManifest "lake-manifest.json" false false
-  let ok5 ← emit "A5" "root-manifest" o5
-  let o6 ← checkManifest "codegen/lake-manifest.json" false false
-  let ok6 ← emit "A6" "codegen-manifest" o6
-  let o7 ← checkManifest "packages/transport-ws-std/lake-manifest.json" true false
-  let ok7 ← emit "A7" "std-manifest" o7
-  let o8 ← checkManifest "packages/transport-ws-leanin/lake-manifest.json" true true
-  let ok8 ← emit "A8" "leanin-manifest" o8
-  let o9 ← checkManifest "tests/integration/lake-manifest.json" true false
-  let ok9 ← emit "A9" "integration-manifest" o9
-  let o10 ← checkManifest "tests/transport/ws/lake-manifest.json" true false
-  let ok10 ← emit "A10" "ws-manifest" o10
-  let o11 ← checkManifest "tests/transport/ws-leanin/lake-manifest.json" true true
-  let ok11 ← emit "A11" "ws-leanin-manifest" o11
-  let o12 ← checkNoStale
-  let ok12 ← emit "A12" "no-stale" o12
-  let allOk := ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11 && ok12
+  let mut allOk := true
+  let mut n := 0
+  for pkg in packageSpecs do
+    n := n + 1
+    let id := if n < 10 then s!"L0{n}" else s!"L{n}"
+    allOk := (← emit id s!"{pkg.label}-lakefile" (← checkLakefile pkg)) && allOk
+  let mut m := 0
+  for pkg in packageSpecs do
+    m := m + 1
+    let id := if m < 10 then s!"M0{m}" else s!"M{m}"
+    allOk := (← emit id s!"{pkg.label}-manifest" (← checkManifest pkg)) && allOk
+  allOk := (← emit "S1" "no-stale-tokens" (← checkNoStale)) && allOk
   IO.Process.exit (if allOk then 0 else 1)
