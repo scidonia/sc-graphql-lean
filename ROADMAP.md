@@ -2330,6 +2330,198 @@ for an item's own plan, ledger, or journal; those stay outside the repository.
         "the gql-macro check (existing cases unchanged, new cases documented) and the schema-module check remain green"
       ],
       "commit": "meta: infer the gql% operation name for a sole named operation"
+    },
+    {
+      "id": "N1",
+      "title": "Adopt sc-http-lean v0.33.0 at the root and pure packages",
+      "outcome": "The root `graphql` package requires sc-http-lean v0.33.0, and the pure packages that inherit it (`codegen`, `meta`, `tests/codegen-corpus`, `tests/macro`, `tests/schema-module`) have manifests resolving http v0.33.0 (with the inherited LeanIn v0.34.1 and sc_tls v0.9.0 where present). The pure core and protocol mappings build against the v0.33.0 `http` package (`Http.Value` and friends) with any required compatibility adjustment contained in `GraphQL/Protocol/`, and the root build, pure protocol check, codegen/meta builds, and the macro/schema-module/codegen-corpus checks are green on the new pin.",
+      "dependsOn": [
+        "L5"
+      ],
+      "consumes": [
+        "HTTP"
+      ],
+      "ownedPaths": [
+        "lakefile.lean",
+        "lake-manifest.json",
+        "GraphQL/Protocol/",
+        "codegen/lake-manifest.json",
+        "meta/lake-manifest.json",
+        "tests/codegen-corpus/lake-manifest.json",
+        "tests/macro/lake-manifest.json",
+        "tests/schema-module/lake-manifest.json"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "the root `lake build`, `lake -d codegen build`, and `lake -d meta build` pass with every manifest in the source package set above resolving sc-http-lean v0.33.0 (and inherited LeanIn v0.34.1 / sc_tls v0.9.0 where listed)",
+        "the pure protocol check (`tests/protocol/Check.lean`) passes on the v0.33.0 `http` package; any compatibility change under `GraphQL/Protocol/` is minimal and recorded",
+        "`tests/macro` and `tests/schema-module` builds and their checks (`macro-check`, `schema-module-check`) remain green, and the codegen corpus check + its contracts remain green",
+        "no v0.21.0 pin remains in the root lakefile/manifest or the manifests owned by this item"
+      ],
+      "commit": "deps: adopt sc-http-lean v0.33.0 at the root and pure packages"
+    },
+    {
+      "id": "N2",
+      "title": "Port transport-ws-leanin to sc-http-lean v0.33.0",
+      "outcome": "The LeanIn WebSocket adapter (`packages/transport-ws-leanin`) is ported off the removed v0.21 `TransportLeanin`/`WebSocketLeanin` Session/PullHandle surface onto the v0.33.0 `Http.Client` policy plus `TransportLeanin.Client`/`Standalone` and the direct `WebSocketLeanin` API; the `graphql-transport-ws` protocol behavior, queue-backed pull handle (bounded per-subscription queue, single receive owner, cancel, caller-triggered reconnect with fresh resubscriptions) and loopback evidence are preserved, the package and its check pin sc-http-lean v0.33.0 and LeanIn v0.34.1, and no legacy v0.21 API name remains.",
+      "dependsOn": [
+        "N1"
+      ],
+      "consumes": [
+        "HTTP",
+        "LANG",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "packages/transport-ws-leanin/",
+        "tests/transport/ws-leanin/",
+        "fixtures/transport/ws-leanin/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "`tests/transport/ws-leanin` builds and its check passes on the v0.33.0 pins, covering the existing protocol and pull-handle/reconnect cases over the loopback peer",
+        "the adapter keeps the same protocol behavior without the old `TransportLeanin`/`WebSocketLeanin (Session, PullHandle)` names; `packages/transport-ws-leanin` and `tests/transport/ws-leanin` lakefiles and manifests resolve sc-http-lean v0.33.0 and LeanIn v0.34.1",
+        "the check's loopback evidence (including prompt close and caller-triggered reconnect) is observed on the new client seam"
+      ],
+      "commit": "transport-ws-leanin: port to the sc-http-lean v0.33.0 client and WebSocketLeanin surface"
+    },
+    {
+      "id": "N3",
+      "title": "Port transport-sse to the sc-http-lean v0.33.0 client stream seam",
+      "outcome": "The SSE adapter (`packages/transport-sse`) is ported off `Http.Sse.Client`/`Http.Session.Pool.sendStream` onto the v0.33.0 `Http.Client` policy and `TransportLeanin.Client.openStream` `.streaming` with `Http.Sse.Parser`; SSE next/complete, ordered defer/stream merge, multi-line framing, caller close observed by the loopback peer before the exchange deadline, and reconnect carrying `Last-Event-ID` are preserved on a fresh open; the package and check pin sc-http-lean v0.33.0, LeanIn v0.34.1, and sc_tls v0.9.0.",
+      "dependsOn": [
+        "N1"
+      ],
+      "consumes": [
+        "HTTP",
+        "LANG",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "packages/transport-sse/",
+        "tests/transport/sse/",
+        "fixtures/transport/sse/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "`tests/transport/sse` builds and the check passes on the v0.33.0 pins (next/complete, ordered merge, multi-line framing, prompt close observed by the peer before the deadline, `Last-Event-ID` reconnect, non-200/wrong-media-type/NUL-resume controls)",
+        "the adapter code uses the `TransportLeanin.Client` stream seam and `Http.Sse.Parser` (no `Http.Sse.Client` or `Http.Session.Pool.sendStream` route), and the package/check manifests resolve sc-http-lean v0.33.0"
+      ],
+      "commit": "transport-sse: port to the sc-http-lean v0.33.0 client stream seam"
+    },
+    {
+      "id": "N4",
+      "title": "Port transport-ws-std to sc-http-lean v0.33.0",
+      "outcome": "The Std.Async WebSocket adapter (`packages/transport-ws-std`) is ported off the v0.21 `TransportStd`/`WebSocketStd` records onto the v0.33.0 `Http.Client` policy, `TransportStd.Client`, and `WebSocketStd.Client`; its `graphql-transport-ws` behavior, pull handle and loopback checks are preserved; the package and its check pin sc-http-lean v0.33.0 and no legacy v0.21 API name remains.",
+      "dependsOn": [
+        "N1"
+      ],
+      "consumes": [
+        "HTTP",
+        "LANG",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "packages/transport-ws-std/",
+        "tests/transport/ws/",
+        "fixtures/transport/ws/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "`tests/transport/ws` builds and its check passes on the v0.33.0 pins, preserving the existing protocol/pull-handle/reconnect cases over the loopback C peer",
+        "the adapter's lakefile and manifest and the check's pin sc-http-lean v0.33.0; no v0.21 transport-std/websocket-std API name remains"
+      ],
+      "commit": "transport-ws-std: port to the sc-http-lean v0.33.0 client and WebSocketStd surface"
+    },
+    {
+      "id": "N5",
+      "title": "Port client-service-leanin to sc-http-lean v0.33.0",
+      "outcome": "The LeanIn service-model client (`packages/client-service-leanin`) is ported off the v0.21 `TransportLeanin.Config.clientKind`, pool and `TransportWsLeanin` surface onto the v0.33.0 `Http.Client` policy, the `TransportLeanin.Client`/`Standalone`/`OriginPool` seam, and `WebSocketLeanin`; its service API (`new`/`accept`/`cancel`/`drain`/`outstanding`, request handler seam, subscription service handles) and the loopback check cases are preserved, and the package and check pin sc-http-lean v0.33.0 and LeanIn v0.34.1.",
+      "dependsOn": [
+        "N1"
+      ],
+      "consumes": [
+        "HTTP",
+        "LANG",
+        "RESP"
+      ],
+      "ownedPaths": [
+        "packages/client-service-leanin/",
+        "tests/service/",
+        "fixtures/service/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "`tests/service` builds and the service check passes on the v0.33.0/LeanIn v0.34.1 pins, covering queries, mutations, selected-subscription refusal, cancellation, drain, subscription service handles, and typed carrier/adapter failures",
+        "the package and check lakefiles/manifests resolve sc-http-lean v0.33.0 and LeanIn v0.34.1; no v0.21 `clientKind`/old pool/`TransportWsLeanin` API remains",
+        "any limitation or helper boundary (e.g. shared-Executor embedding arriving in v0.34.0 #257) is recorded rather than silently worked around"
+      ],
+      "commit": "client-service-leanin: port to the sc-http-lean v0.33.0 client and WebSocketLeanin surface"
+    },
+    {
+      "id": "N6",
+      "title": "Port the incremental and integration checks to sc-http-lean v0.33.0",
+      "outcome": "The multipart incremental check (`tests/transport/incremental`) and the end-to-end integration check (`tests/integration`) are ported onto the v0.33.0 seam: the incremental check uses `TransportLeanin.Client.openStream` `.streaming` (no legacy `TransportLeanin.Pool.sendStream`), the integration check uses `Http.Client` values with `TransportStd.Client` (no legacy `TransportStd.Pool` one-shot/pool records); both packages and their manifests pin sc-http-lean v0.33.0 (LeanIn v0.34.1 where used) and their checks pass.",
+      "dependsOn": [
+        "N1",
+        "L6"
+      ],
+      "consumes": [
+        "HTTP",
+        "LANG",
+        "RESP",
+        "GEN"
+      ],
+      "ownedPaths": [
+        "tests/integration/",
+        "tests/transport/incremental/",
+        "fixtures/transport/incremental/",
+        "fixtures/integration/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "`tests/transport/incremental` builds and `transport-incremental-check` passes on the v0.33.0 pins over its loopback peer",
+        "`tests/integration` builds and `integration-check` passes (9 rows) on the v0.33.0 pins over its loopback peer, using the generated fixture operation and the v0.33.0 TransportStd.Client/Http.Client surface",
+        "the lakefiles and manifests for both packages resolve sc-http-lean v0.33.0 and no legacy Pool API name remains; `DepsCheck` is updated by the follow-up adoption-completion item"
+      ],
+      "commit": "tests: port the incremental and integration checks to sc-http-lean v0.33.0"
+    },
+    {
+      "id": "N7",
+      "title": "Adoption completion: DepsCheck, measured pins, and full gate",
+      "outcome": "`tests/integration/DepsCheck.lean` asserts the sc-http-lean v0.33.0 / LeanIn v0.34.1 / sc_tls v0.9.0 pins across every lakefile and tracked manifest in the repository (including the packages and checks added since the earlier subset), `ROADMAP.md`'s measured pins and transport status reflect the ported surfaces, and the merged tree passes the full gate: root/codegen/meta builds; pure protocol and codegen checks, macro/schema-module checks, corpus check + contracts; transport-ws, transport-ws-leanin, transport-sse, transport-incremental, service, and integration checks; and DepsCheck.",
+      "dependsOn": [
+        "N1",
+        "N2",
+        "N3",
+        "N4",
+        "N5",
+        "N6"
+      ],
+      "consumes": [
+        "HTTP",
+        "LANG",
+        "RESP",
+        "GEN"
+      ],
+      "ownedPaths": [
+        "tests/integration/DepsCheck.lean",
+        "ROADMAP.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "`DepsCheck.lean` runs from the repository root and passes over the full lakefile/manifest set at the new pins (no v0.21/v0.18/v0.7 token left in tracked lakefiles or manifests)",
+        "the full gate passes on the merged tree: root build, codegen build + checks, meta build, schema-module and macro checks, codegen-corpus check + contracts, protocol check, transport-ws, transport-ws-leanin, transport-sse, transport-incremental, service and integration checks, and DepsCheck",
+        "the measured pins in ROADMAP.md name sc-http-lean v0.33.0 and LeanIn v0.34.1 (and the transport status reflects the ported surfaces)"
+      ],
+      "commit": "deps: reconcile the sc-http-lean v0.33.0 pin contracts and measured pins"
     }
   ]
 }
