@@ -6,7 +6,7 @@ The `client-service-leanin` package: a GraphQL client that runs as a LeanIn serv
 
 Operations are accepted as service requests, one handler performs each HTTP exchange, and the
 exchange result is published through the service's publication computation. The HTTP mapping is
-the pure `GraphQL.Protocol.Http` one; the carrier is sc-http-lean v0.33.0's
+the pure `GraphQL.Protocol.Http` one; the carrier is sc-http-lean v0.34.0's
 `TransportLeanin.Client`/`Standalone` over the `Http.Client` policy, and the subscription session
 is a local wrapper over `WebSocketLeanin` and `GraphQL.Protocol.Ws`. The service shell is LeanIn's
 `LeanIn.Async.Service`, so the package adds no scheduler, loop, or dispatch machinery of its own.
@@ -26,15 +26,15 @@ package «client-service-leanin» where
 require graphql from "../.."
 
 /-- The shared HTTP values, policy, and engine the transport adapter builds on. -/
-require http from git "https://github.com/scidonia/sc-http-lean"@"v0.33.0"
+require http from git "https://github.com/scidonia/sc-http-lean"@"v0.34.0"
 
 /-- The HTTP client/standalone carrier this service exchanges over. -/
 require «transport-leanin» from
-  git "https://github.com/scidonia/sc-http-lean"@"v0.33.0" / "packages/transport-leanin"
+  git "https://github.com/scidonia/sc-http-lean"@"v0.34.0" / "packages/transport-leanin"
 
 /-- The WebSocket client the local graphql-transport-ws subscription session runs over. -/
 require «websocket-leanin» from
-  git "https://github.com/scidonia/sc-http-lean"@"v0.33.0" / "packages/websocket-leanin"
+  git "https://github.com/scidonia/sc-http-lean"@"v0.34.0" / "packages/websocket-leanin"
 
 /-- The concurrency runtime whose service shell accepts and dispatches the operations. -/
 require leanin from git "https://github.com/scidonia/leanin"@"v0.34.1"

@@ -28,12 +28,12 @@ require «transport-sse» from "../../../packages/transport-sse"
 
 /-- The shared HTTP package whose client stream seam the adapter uses and the check's client
 speaks, pinned by the root package's tag. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git"@"v0.33.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git"@"v0.34.0"
 
 /-- The LeanIn HTTP client the check builds its owner-lane client from, pinned by the shared HTTP
 package's tag. -/
 require «transport-leanin» from
-  git "https://github.com/scidonia/sc-http-lean.git"@"v0.33.0" / "packages/transport-leanin"
+  git "https://github.com/scidonia/sc-http-lean.git"@"v0.34.0" / "packages/transport-leanin"
 
 /-- The LeanIn runtime the client's operations run on, pinned to its release tag. -/
 require leanin from git "https://github.com/scidonia/leanin"@"v0.34.1"

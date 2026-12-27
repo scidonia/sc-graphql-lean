@@ -33,12 +33,12 @@ require graphql from "../.."
 
 /-- The HTTP package whose event-stream parser the adapter feeds, pinned to the release the root
 package uses. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git"@"v0.33.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git"@"v0.34.0"
 
 /-- The LeanIn HTTP client the adapter opens its response stream on, from the same repository
 and tag as `http`. -/
 require «transport-leanin» from
-  git "https://github.com/scidonia/sc-http-lean.git"@"v0.33.0" / "packages/transport-leanin"
+  git "https://github.com/scidonia/sc-http-lean.git"@"v0.34.0" / "packages/transport-leanin"
 
 /-- The LeanIn runtime the client's stream operations run on, pinned to its release tag. -/
 require leanin from git "https://github.com/scidonia/leanin"@"v0.34.1"

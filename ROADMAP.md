@@ -15,7 +15,7 @@ should be proved.
 
 Revisions this note was measured against:
 
-- `sc-http-lean` `v0.33.0` (`55ecb905da71ba356c24df17735f8a45f51f22c6`), Lean `v4.35.0`. The
+- `sc-http-lean` `v0.34.0` (`cff057467fd38cd71c49d1e35ba64775f06e69f1`), Lean `v4.35.0`. The
   checkout has newer work on `dag/*` and `wi/*` branches, so the release tag is the boundary
   used here.
 - `transport-leanin` pins LeanIn `v0.34.1` (`8fd028ee28d00368e40c2fcfad1c31258f4ef099`) and
@@ -553,7 +553,7 @@ does not preclude it.
 
 ## 6. Integration facts from `sc-http-lean`
 
-These are the constraints the new package must respect, verified in the `v0.33.0` tree:
+These are the constraints the new package must respect, verified in the `v0.34.0` tree:
 
 | fact | consequence |
 | --- | --- |

@@ -7,7 +7,7 @@
   `wss`, keeping the endpoint's host, port, path, and query; another scheme is passed through for
   the carrier's typed refusal.
 
-  The carrier is sc-http-lean v0.33.0's client facade: one HTTP destination is built from the
+  The carrier is sc-http-lean v0.34.0's client facade: one HTTP destination is built from the
   endpoint as an `Http.Client.DestinationConfig` with the caller's protocol preference, the
   transport limits/TLS/read geometry/resolver inputs, and the response-body bound, and each
   exchange runs over one `TransportLeanin.Client.Standalone`. The subscription session composes

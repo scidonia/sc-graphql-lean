@@ -23,11 +23,11 @@ package «transport-incremental-check» where
 require graphql from "../../.."
 
 /-- The shared HTTP package whose request, session, and stream types the check speaks. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git"@"v0.33.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git"@"v0.34.0"
 
 /-- The LeanIn HTTP carrier client the check drives directly. -/
 require «transport-leanin» from
-  git "https://github.com/scidonia/sc-http-lean.git"@"v0.33.0" / "packages/transport-leanin"
+  git "https://github.com/scidonia/sc-http-lean.git"@"v0.34.0" / "packages/transport-leanin"
 
 /-- The LeanIn runtime the carrier's operations run on, pinned to its release tag. -/
 require leanin from git "https://github.com/scidonia/leanin"@"v0.34.1"

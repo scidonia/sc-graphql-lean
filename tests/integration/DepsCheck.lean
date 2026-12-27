@@ -13,11 +13,11 @@ open Lean
 
 namespace DepsCheck
 
-def httpTag : String := "v0.33.0"
+def httpTag : String := "v0.34.0"
 def leaninTag : String := "v0.34.1"
 def tlsTag : String := "v0.9.0"
 
-def httpRev : String := "55ecb905da71ba356c24df17735f8a45f51f22c6"
+def httpRev : String := "cff057467fd38cd71c49d1e35ba64775f06e69f1"
 def leaninRev : String := "8fd028ee28d00368e40c2fcfad1c31258f4ef099"
 def tlsRev : String := "d6496a88f9a08288b9fb418a40144095175deb86"
 
@@ -25,10 +25,11 @@ def httpNeedle : String := "github.com/scidonia/sc-http-lean"
 def leaninNeedle : String := "github.com/scidonia/leanin"
 def tlsNeedle : String := "github.com/scidonia/sc-tls-lean"
 
-def staleTags : List String := ["v0.21.0", "v0.18.0", "v0.7.0"]
+def staleTags : List String := ["v0.33.0", "v0.21.0", "v0.18.0", "v0.7.0"]
 
 def staleRevs : List String :=
-  [ "200560a858ea4deb0c24fd12185b05c1a7bdcd4b"
+  [ "55ecb905da71ba356c24df17735f8a45f51f22c6"
+  , "200560a858ea4deb0c24fd12185b05c1a7bdcd4b"
   , "2af42345fa5937a4d38a03994a4ae2be4d27c8e2"
   , "bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472"
   , "2039905168e237992ff6ffc3ce7d7e66c977ed90"

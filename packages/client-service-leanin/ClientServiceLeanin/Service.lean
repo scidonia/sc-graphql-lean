@@ -35,8 +35,8 @@ The handler runner spawns its whole entry body on the caller's executor owner la
 private `onServiceOwner` helper (`LeanIn.Runtime.Spawn.spawn e .normal` then awaiting the task
 handle) and awaits that computation through `LeanIn.Async.awaitOp` with `Local.onOwner`, so the
 handler's continuation is delivered to the entry's carrier when the operation completes. That
-helper is the recorded boundary for sc-http-lean v0.33.0, which has no v0.34.0 #257 async
-shared-Executor embedding: the v0.33 `TransportLeanin.Client`/`Standalone` and default pinned
+helper is the package-local owner-lane adapter for the generic owner-bound WebSocket and handler
+work this package drives: the `TransportLeanin.Client`/`Standalone` and default pinned
 `WebSocketLeanin` carrier operations observe the current owner lane, while the service handler
 runner would otherwise await from an ownerless context. The helper uses only public runtime APIs,
 with no blocking bridge and no `Runtime.runOn`. There is no receive thread, timer, or queue here —

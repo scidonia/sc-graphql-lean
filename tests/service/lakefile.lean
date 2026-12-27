@@ -8,10 +8,10 @@ publishes the results through the `client-service-leanin` public surface.
 The package is separate from the library so a plain build of either does not build a check
 driver. It requires the root package for the pure GraphQL-over-HTTP request and response mapping
 and the service package under test; the service package's own requirements pin `http`,
-`transport-leanin`, `websocket-leanin`, `leanin`, and `sc_tls` to sc-http-lean v0.33.0 and
-LeanIn v0.34.1, and the subscription session runs over `WebSocketLeanin`. `-luv` is the
-libuv library LeanIn's socket shim wraps; `-lssl -lcrypto` are the OpenSSL libraries the pinned
-TLS bridge wrapped by that carrier needs at link time.
+`transport-leanin`, `websocket-leanin`, `leanin`, and `sc_tls` to sc-http-lean v0.34.0,
+LeanIn v0.34.1, and `sc_tls` v0.9.0, and the subscription session runs over
+`WebSocketLeanin`. `-luv` is the libuv library LeanIn's socket shim wraps; `-lssl -lcrypto` are
+the OpenSSL libraries the pinned TLS bridge wrapped by that carrier needs at link time.
 -/
 
 package service where

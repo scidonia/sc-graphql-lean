@@ -14,7 +14,7 @@
   A result is either the protocol mapping's classification of the response — a GraphQL envelope
   with its status and media type, an HTTP or intermediary failure, or a malformed body — the typed
   refusal of a request that selects a subscription, which this HTTP exchange does not carry, the
-  typed `Http.Session.Failure TransportLeanin.Client.Error` of the v0.33 client exchange, the live
+  typed `Http.Session.Failure TransportLeanin.Client.Error` of the v0.34.0 client exchange, the live
   subscription handle published by a subscribe request, or the typed `SubscriptionError` of the
   local WebSocket session. Keeping these apart means a caller cannot mistake a failed exchange for
   an HTTP failure the peer sent, and each failure keeps its carrier's own constructors instead of
@@ -35,11 +35,12 @@
   `WebSocketLeanin.Client`, the pure `Protocol.Ws.Connection` and `SubscriptionHandle`, the service
   executor, and exposes only `next`, `cancel`, and `close`. Its operations run their carrier work on
   the service owner lane through the private `onServiceOwner` helper (a spawn on the caller's
-  executor's owner lane plus an await of its task handle). That helper is the recorded boundary for
-  sc-http-lean v0.33.0, which lacks v0.34.0 #257 async shared-Executor embedding: its owner-bound
-  client operations observe `Task.Async.currentOwnerLane?`, while the service handler runner and
-  `Subscription` methods are driven from a carrier context that may be ownerless. The helper uses
-  only public runtime APIs, with no blocking bridge and no `Runtime.runOn`.
+  executor's owner lane plus an await of its task handle). That helper is the package-local
+  owner-lane adapter for the generic owner-bound WebSocket and handler work this package drives:
+  its owner-bound client operations observe `Task.Async.currentOwnerLane?`, while the service
+  handler runner and `Subscription` methods are driven from a carrier context that may be
+  ownerless. The helper uses only public runtime APIs, with no blocking bridge and no
+  `Runtime.runOn`.
 
   The request handler composes both paths: the HTTP exchange path keeps the selected-subscription
   refusal before any transport work, maps the operation with `GraphQL.Protocol.Http.postRequest`,
@@ -148,14 +149,13 @@ private def liftClient {α : Type} (wrap : WebSocketLeanin.Error → Subscriptio
   | .ok value => pure value
   | .error cause => throw (wrap cause)
 
-/-- **The v0.34.0 #257 owner-lane helper boundary.** Spawn `op` on the caller-supplied executor's
+/-- **The package-local owner-lane helper.** Spawn `op` on the caller-supplied executor's
 owner lane (`Runtime.Spawn.spawn e .normal`, a public root task on worker 0 carrying the runtime's
-owner-lane context and owner-stop capability) and await the resulting task handle. This is the one
-private bridge the package uses so sc-http-lean v0.33.0's owner-bound client operations observe an
-owner lane while the service runner and `Subscription` callers drive their bodies from a carrier
-context that may be ownerless; it is not a general embedding API, uses no blocking bridge and no
-`Runtime.runOn`, and can be replaced by sc-http-lean v0.34.0 #257 async shared-Executor embedding
-when that lands. -/
+owner-lane context and owner-stop capability) and await the resulting task handle. This is the
+one private bridge the package uses as the owner-lane adapter for generic owner-bound WebSocket
+and handler work: its owner-bound client operations observe an owner lane while the service
+runner and `Subscription` callers drive their bodies from a carrier context that may be
+ownerless; it is not a general embedding API, uses no blocking bridge and no `Runtime.runOn`. -/
 private def onServiceOwner {cap : Nat} {α : Type}
     (e : LeanIn.Runtime.Executor cap) (op : LeanIn.Task.Async α) :
     LeanIn.Task.Async α := do
@@ -212,7 +212,8 @@ inductive Result where
   /-- The request selects a subscription, which this HTTP exchange does not carry; no exchange was
   attempted and no carrier was contacted. -/
   | unsupportedSubscription
-  /-- The exchange did not carry a response; the v0.33 client failure's typed cause is retained. -/
+  /-- The exchange did not carry a response; the sc-http-lean client failure's typed cause is
+  retained. -/
   | transportError (error : _root_.Http.Session.Failure TransportLeanin.Client.Error)
   /-- The subscribe path established a live subscription; the consumer drives and closes it. -/
   | subscription (handle : Subscription)
@@ -555,8 +556,8 @@ classifies the response; a selected HTTP subscription keeps its typed refusal; a
 connects the local session and publishes its opaque handle. `Service.new` composes this one
 handler, so one dispatcher, stop-handle wiring, drain count, and cancellation lifecycle cover both
 unit kinds. The whole entry body is spawned on the caller's executor owner lane through
-`onServiceOwner` (the v0.34.0 #257 helper boundary), and its result is awaited through the entry's
-`Local` capability so the continuation returns to the entry's carrier. -/
+`onServiceOwner` (the package-local owner-lane helper), and its result is awaited through the
+entry's `Local` capability so the continuation returns to the entry's carrier. -/
 def requestHandler {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Config) :
     LeanIn.Async.Service.LocalHandler Request Result :=
   LeanIn.Async.Service.Handler.machineLocal fun owner push accepted completion =>

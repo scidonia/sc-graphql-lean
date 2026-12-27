@@ -35,15 +35,16 @@ a published live subscription handle is caller-driven and caller-closed.
 
 ## Owner-lane helper boundary
 
-sc-http-lean v0.33.0's `TransportLeanin.Client`/`Standalone` and default pinned
+sc-http-lean v0.34.0's `TransportLeanin.Client`/`Standalone` and default pinned
 `WebSocketLeanin` carrier operations are owner-lane operations that observe
 `Task.Async.currentOwnerLane?`. The service handler runner is a LeanIn `LocalHandler` body awaited
 through `LeanIn.Async.awaitOp`, whose context is ownerless, and a `Subscription` consumer drives
-its handle from its own lane. Because sc-http-lean v0.34.0 #257 async shared-Executor embedding is
-not available at v0.33.0, the package records one private helper boundary in `Result.lean`:
+its handle from its own lane. The package records one private helper boundary in `Result.lean`:
 `onServiceOwner` spawns the entry or handle carrier computation on the caller's executor's owner
-lane via `LeanIn.Runtime.Spawn.spawn e .normal` and awaits its task handle. It uses only public
-runtime APIs, with no blocking bridge and no `Runtime.runOn`, and is not a general embedding API.
+lane via `LeanIn.Runtime.Spawn.spawn e .normal` and awaits its task handle. It is the
+package-local owner-lane adapter for generic owner-bound WebSocket and handler work, uses only
+public runtime APIs, with no blocking bridge and no `Runtime.runOn`, and is not a general
+embedding API.
 -/
 import ClientServiceLeanin.Config
 import ClientServiceLeanin.Result
