@@ -11,22 +11,24 @@ import LeanIn.Runtime.Io
 import LeanIn.Sched.Executor
 import TransportSse
 import TransportLeanin
-import TransportLeanin.Pool
+import TransportLeanin.Client
 
 /-!
 # GraphQL SSE adapter checks
 
-Actor: a Lean package consumer holding the adapter's public handles — `openSubscription` returns a
-`SubscriptionStream`, `openIncremental` an `IncrementalStream` — and the pure cores those handles
-deliver.
+Actor: a Lean package consumer holding a configured `TransportLeanin.Client.Client` — constructed
+with `Client.new` on the owner executor and `connection.protocol := .http1` for the HTTP/1.1
+loopback peer — and the adapter's public handles: `openSubscription` returns a
+`SubscriptionStream`, `openIncremental` an `IncrementalStream`, and the pure cores they deliver.
 
 Boundary: the adapter's public open operations and the handle operations (`next?`, `state`,
-`close`), over a caller-supplied pooled HTTP carrier built with `TransportLeanin.pooledPool` over
-a caller-owned LeanIn carrier loop, driven against a loopback HTTP/SSE peer this check starts on
-`127.0.0.1`. The peer is transport-only: it parses each request structurally, reports the method,
-target, headers, and body it read, and serves a scripted event-stream response. This check parses
-those rows and binds its assertions to the parsed request, never to text it merely observes
-passing, and it decodes the delivered events with the pure protocol core.
+`close`), run on the client's owner lane through `LeanIn.Runtime.runOn` over a caller-owned LeanIn
+carrier loop, with the client's own `run` and `close` entry points used for the SSE8 control/probe
+requests and teardown, driven against a loopback HTTP/SSE peer this check starts on `127.0.0.1`.
+The peer is transport-only: it parses each request structurally, reports the method, target,
+headers, and body it read, and serves a scripted event-stream response. This check parses those
+rows and binds its assertions to the parsed request, never to text it merely observes passing, and
+it decodes the delivered events with the pure protocol core.
 
 Each case prints one result and the run exits nonzero when any case does not hold. The clock is
 read for the local monotonic watchdog, by the transport's own exchange bounds, and — for SSE5 —
@@ -35,10 +37,12 @@ than SSE5's promptness bound depends on elapsed time: SSE5's peer prints
 `CLOSED <conn> <elapsed-ms>`, and the case asserts that parsed elapsed is under 2500 ms, strictly
 under half the 5000 ms exchange deadline this case configures, so a drain-to-deadline close fails
 the assertion instead of passing by a hair. The bounds are hang guards: a correct exchange
-finishes well inside them. The carrier connects with a 5000 ms connect timeout, and each pool
+finishes well inside them. The carrier connects with a 5000 ms connect timeout, and each client
 exchange receives fresh controls with a 10000 ms absolute deadline and per-read bound (5000 ms
 for the prompt-close case, 2000 ms for the request-count case), so a stalled exchange returns its
-typed failure rather than holding the case. The peer-row watchdog covers the compiled peer's port
+typed failure rather than holding the case. The client's connection configuration carries a 5000 ms
+connect timeout as well. Each SSE1-SSE8 case also runs on a fresh client and closes it through the
+client's unpinned `Client.close` entry before the peer is stopped. The peer-row watchdog covers the compiled peer's port
 row and every later reported row of the case for 60000 ms, while compilation has its own 60000 ms
 bound. When the watchdog expires it stops and reaps whatever that case has started and gives the
 case a bounded window to settle; a stop, reap, or temporary removal it cannot confirm is
@@ -294,7 +298,7 @@ private def boundedReadLine (label : String) (millis : Nat) (deadline : Nat)
 /-- Compile the tracked peer into a temporary directory, start it in `mode`, and run `body`. The
 peer binds only `127.0.0.1`. Compilation has its own 60000 ms bound; the case's `millis` deadline
 spans the `PORT` row and every later peer row the body reads. The body runs on the calling thread,
-which is the thread that owns the carrier loop the pool operations are driven on. A peer-output
+which is the thread that owns the carrier loop the client operations are driven on. A peer-output
 timeout stops and reaps the peer, settles the blocked read task within `settleBound`, and raises
 the distinct setup timeout; a stop, reap, or removal that could not be confirmed aborts the run
 instead of racing a later case. -/
@@ -508,10 +512,10 @@ private def graphqlRequest (source : String) (operationName : Option String := n
       throw (IO.userError s!"the check's GraphQL document does not parse: {repr error}")
   | .ok document => pure { document, operationName, variables }
 
-/-- The fresh controls each pool exchange receives: a caller-owned clock and hooks, no stop token,
-and the per-exchange absolute deadline and per-read bound the case states. The deadline is an
-instant on the same live clock, computed afresh for every exchange, so a resumed exchange gets its
-own full window. -/
+/-- The fresh controls each client exchange receives: a caller-owned clock and hooks, no stop
+token, and the per-exchange absolute deadline and per-read bound the case states. The deadline is
+an instant on the same live clock, computed afresh for every exchange, so a resumed exchange gets
+its own full window. -/
 private def exchangeControls (deadlineMs : Nat) : IO TransportLeanin.Controls := do
   let hooks ← LeanIn.Runtime.Hooks.new
   let clock := LeanIn.Runtime.Clock.live hooks
@@ -521,16 +525,80 @@ private def exchangeControls (deadlineMs : Nat) : IO TransportLeanin.Controls :=
     readDeadline := some (Std.Time.Millisecond.Offset.ofNat deadlineMs)
     deadlineAt := some (now + deadlineMs * 1_000_000) }
 
-/-- The pooled LeanIn carrier the caller supplies to every open: no idle carrier is retained, so
-each exchange owns a fresh connection and a resume is a new exchange. The pool controls factory
-gives every exchange its own controls and bounds. -/
-private def openPool (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
-    (deadlineMs : Nat) :
-    IO (Http.Session.Pool TransportLeanin.Connection TransportLeanin.Error) :=
-  TransportLeanin.pooledPool { maxIdlePerOrigin := 0 }
-    { connectTimeout := Std.Time.Millisecond.Offset.ofNat 5000
-      clientKind := .pinned }
-    e lp (exchangeControls deadlineMs)
+/-- The client configuration the check supplies to every case: the loopback peer serves HTTP/1.1
+only, so cleartext `.negotiate` is not appropriate, and each connect is bounded at 5000 ms. -/
+private def clientConfig : TransportLeanin.Client.Config :=
+  { connection :=
+      { protocol := .http1
+        connectTimeout := Std.Time.Millisecond.Offset.ofNat 5000 } }
+
+/-- Join a one-shot cell into an `Async` computation. -/
+private def awaitJoinCell {α : Type} (cell : LeanIn.Task.Join α) : LeanIn.Task.Async α :=
+  ⟨fun k ctx => LeanIn.Task.Join.onReady cell ctx k⟩
+
+/-- Run one unpinned IO action — one that must not be one of the client executor's worker lanes —
+while the owner lane keeps driving the client's executor. -/
+private def runUnpinnedIO {α : Type} (push : LeanIn.Task.Item → BaseIO Unit)
+    (action : IO α) : LeanIn.Task.Async (Except IO.Error α) := do
+  let cell ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.new (α := Except IO.Error α))
+  let _ ← LeanIn.Task.Async.ofIO (IO.asTask (do
+    try
+      let value ← action
+      LeanIn.Task.Join.resolveFirst cell push (.ok value)
+    catch error =>
+      LeanIn.Task.Join.resolveFirst cell push (.error error)))
+  awaitJoinCell cell
+
+/-- Run one adapter or client operation on the client's owner lane against the calling thread's
+registered carrier loop. -/
+private def onOwner (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) {α : Type}
+    (program : LeanIn.Task.Async α) : IO α :=
+  LeanIn.Runtime.runOn lp e program
+
+/-- Run a case body with a fresh client configured for the loopback peer, closing the client from
+an unpinned task after the body finishes or fails. -/
+private def withClient (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (deadlineMs : Nat) (body : TransportLeanin.Client.Client → IO α) : IO α := do
+  let controls : IO TransportLeanin.Controls := exchangeControls deadlineMs
+  match ← TransportLeanin.Client.Client.new e clientConfig controls with
+  | .error error =>
+      throw (IO.userError s!"the client could not be constructed: {reprStr error}")
+  | .ok client => do
+      let mut bodyOutcome : Except IO.Error α :=
+        .error (IO.userError "the case body did not run")
+      try
+        bodyOutcome := .ok (← body client)
+      catch error =>
+        bodyOutcome := .error error
+      let closeOutcome ←
+        try
+          onOwner lp e (runUnpinnedIO (LeanIn.Runtime.sharedPush e)
+            (TransportLeanin.Client.Client.close client))
+        catch error => pure (.error error)
+      match bodyOutcome with
+      | .error error => throw error
+      | .ok value =>
+          match closeOutcome with
+          | .error error =>
+              throw (IO.userError s!"closing the client threw: {error}")
+          | .ok none => pure value
+          | .ok (some error) =>
+              throw (IO.userError s!"the client did not close cleanly: {reprStr error}")
+
+/-- Close one adapter handle on the owner lane, reporting a close failure as a case error. -/
+private def closeHandle (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (close : LeanIn.Task.Async (Except TransportSse.Error Unit)) (detail : String) : IO Unit := do
+  match ← onOwner lp e close with
+  | .ok () => pure ()
+  | .error error => throw (IO.userError s!"{detail}: the close failed: {error}")
+
+/-- Send one buffered request through the client on its owner lane and report a typed failure. -/
+private def runBufferedRequest (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (client : TransportLeanin.Client.Client) (request : Http.Request) (detail : String) : IO Unit := do
+  match ← onOwner lp e (TransportLeanin.Client.Client.run client request) with
+  | .ok _ => pure ()
+  | .error failure =>
+      throw (IO.userError s!"{detail}: the exchange failed: {reprStr failure}")
 
 /-! ## The cases -/
 
@@ -542,47 +610,39 @@ private def describeEvent : GraphQL.Protocol.Sse.SubscriptionEvent → String
   | .complete => "complete"
   | .error _ => "error"
 
-private def pullEvent (handle : TransportSse.SubscriptionStream TransportLeanin.Error)
+private def pullEvent (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (handle : TransportSse.SubscriptionStream)
     (detail : String) : IO GraphQL.Protocol.Sse.SubscriptionEvent := do
-  match ← handle.next? with
+  match ← onOwner lp e handle.next? with
   | .error error => throw (IO.userError s!"{detail}: the stream failed: {error}")
   | .ok none => throw (IO.userError s!"{detail}: the stream ended before the expected event")
   | .ok (some event) => pure event
 
-private def pullEnd (handle : TransportSse.SubscriptionStream TransportLeanin.Error)
+private def pullEnd (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (handle : TransportSse.SubscriptionStream)
     (detail : String) : IO Unit := do
-  match ← handle.next? with
+  match ← onOwner lp e handle.next? with
   | .error error => throw (IO.userError s!"{detail}: the stream failed: {error}")
   | .ok none => pure ()
   | .ok (some event) =>
       throw (IO.userError s!"{detail}: the stream delivered {describeEvent event}")
 
-private def pullState (handle : TransportSse.IncrementalStream TransportLeanin.Error)
+private def pullState (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (handle : TransportSse.IncrementalStream)
     (detail : String) : IO GraphQL.Incremental.MergeState := do
-  match ← handle.next? with
+  match ← onOwner lp e handle.next? with
   | .error error => throw (IO.userError s!"{detail}: the stream failed: {error}")
   | .ok none => throw (IO.userError s!"{detail}: the stream ended before the expected state")
   | .ok (some state) => pure state
 
-private def pullEndState (handle : TransportSse.IncrementalStream TransportLeanin.Error)
+private def pullEndState (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (handle : TransportSse.IncrementalStream)
     (detail : String) : IO Unit := do
-  match ← handle.next? with
+  match ← onOwner lp e handle.next? with
   | .error error => throw (IO.userError s!"{detail}: the stream failed: {error}")
   | .ok none => pure ()
   | .ok (some _) =>
       throw (IO.userError s!"{detail}: the stream delivered another merge state")
-
-/-- Drain one pooled exchange to completion without interpreting its body, reporting a typed read
-failure. -/
-private def drainStream (stream : Http.Session.Pool.Stream TransportLeanin.Error)
-    (detail : String) : IO Unit := do
-  let mut done := false
-  while !done do
-    match ← stream.read? with
-    | .error error => throw (IO.userError s!"{detail}: the exchange failed: {error}")
-    | .ok none => done := true
-    | .ok (some (.trailers _)) => pure ()
-    | .ok (some (.data _)) => pure ()
 
 /-- Assert that the peer's parsed request is the POST the adapter mapped from `request`: the
 chosen method and path, exactly the event-stream `Accept` field, and the mapped GraphQL body. -/
@@ -605,16 +665,15 @@ private def assertMappedRequest (peer : Peer) (request : GraphQL.Protocol.Http.R
 request and answers with a `next` event holding partial data and an error, then `complete`. The
 handle returns that typed event, then completion, then no event. -/
 private def caseSse1 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Unit :=
-  withPeer "SSE1" "sse1" fun peer => do
-    let pool ← openPool lp e 10000
+  withPeer "SSE1" "sse1" fun peer => withClient lp e 10000 fun client => do
     let request ← graphqlRequest subscriptionDocument (some "WatchHero")
       (some (Json.mkObj [("episode", Json.str "JEDI")]))
     let handle ←
-      match ← TransportSse.openSubscription pool (endpoint peer) request with
+      match ← onOwner lp e (TransportSse.openSubscription client (endpoint peer) request) with
       | .error error =>
           throw (IO.userError s!"the adapter opens the subscription stream: {error}")
       | .ok handle => pure handle
-    match ← pullEvent handle "the first subscription pull" with
+    match ← pullEvent lp e handle "the first subscription pull" with
     | .next response => do
         let expectedData ← parseJsonIO "the peer's partial data"
           "{\"heroUpdated\":{\"id\":\"1\",\"name\":\"R2-D2\"}}"
@@ -628,25 +687,24 @@ private def caseSse1 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : 
     | other =>
         throw (IO.userError
           s!"the first subscription pull is {describeEvent other}, not next")
-    match ← pullEvent handle "the completion pull" with
+    match ← pullEvent lp e handle "the completion pull" with
     | .complete => pure ()
     | other =>
         throw (IO.userError
           s!"the second subscription pull is {describeEvent other}, not complete")
-    pullEnd handle "the pull after completion"
-    handle.close
+    pullEnd lp e handle "the pull after completion"
+    closeHandle lp e handle.close "the SSE1 subscription close"
     assertMappedRequest peer request
 
 /-- SSE2: the consumer opens an incremental response; the peer sends the initial payload and two
 successive defer/stream payloads, the last carrying an indexed error path. Each pull is the
 document with that payload applied in delivery order. -/
 private def caseSse2 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Unit :=
-  withPeer "SSE2" "sse2" fun peer => do
-    let pool ← openPool lp e 10000
+  withPeer "SSE2" "sse2" fun peer => withClient lp e 10000 fun client => do
     let request ← graphqlRequest
       "query Hero { hero { id name friends } }" (some "Hero")
     let handle ←
-      match ← TransportSse.openIncremental pool (endpoint peer) request with
+      match ← onOwner lp e (TransportSse.openIncremental client (endpoint peer) request) with
       | .error error =>
           throw (IO.userError s!"the adapter opens the incremental stream: {error}")
       | .ok handle => pure handle
@@ -685,12 +743,12 @@ private def caseSse2 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : 
           | .error error =>
               throw (IO.userError s!"the check's second subsequent payload does not merge: {repr error}")
     expectState "the first pull is the initial document"
-      expected1 (← pullState handle "the first incremental pull")
+      expected1 (← pullState lp e handle "the first incremental pull")
     expectState "the second pull applies the deferred fragment in delivery order"
-      expected2 (← pullState handle "the second incremental pull")
-    let final ← pullState handle "the third incremental pull"
+      expected2 (← pullState lp e handle "the second incremental pull")
+    let final ← pullState lp e handle "the third incremental pull"
     expectState "the third pull applies the streamed items in delivery order" expected3 final
-    pullEndState handle "the pull after the final payload"
+    pullEndState lp e handle "the pull after the final payload"
     expectEq "the merged state keeps the peer's indexed error paths in delivery order"
       (#[#[.field "hero", .field "home"],
           #[.field "hero", .field "friends", .index 1]] : Array GraphQL.Response.Path)
@@ -700,36 +758,35 @@ private def caseSse2 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : 
         \"friends\":[\"f1\",\"f2\"]}}"
     expectData "the merged document carries the initial data with the deferred and streamed additions"
       (GraphQL.Response.Data.value expectedData) final.data
-    handle.close
+    closeHandle lp e handle.close "the SSE2 incremental close"
     assertMappedRequest peer request
 
 /-- SSE3: the peer writes one event whose JSON payload spans several `data:` lines; the consumer
 observes the decoded response the joined lines spell. -/
 private def caseSse3 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Unit :=
-  withPeer "SSE3" "sse3" fun peer => do
-    let pool ← openPool lp e 10000
+  withPeer "SSE3" "sse3" fun peer => withClient lp e 10000 fun client => do
     let request ← graphqlRequest subscriptionDocument (some "WatchHero")
     let handle ←
-      match ← TransportSse.openSubscription pool (endpoint peer) request with
+      match ← onOwner lp e (TransportSse.openSubscription client (endpoint peer) request) with
       | .error error =>
           throw (IO.userError s!"the adapter opens the subscription stream: {error}")
       | .ok handle => pure handle
     let expectedData ← parseJsonIO "the multiline event's data"
       "{\"heroUpdated\":{\"id\":\"1\",\"name\":\"R2-D2\"}}"
-    match ← pullEvent handle "the multiline event pull" with
+    match ← pullEvent lp e handle "the multiline event pull" with
     | .next response =>
         expectData "the multiline event decodes to the peer's response"
           (GraphQL.Response.Data.value expectedData) response.data
     | other =>
         throw (IO.userError
           s!"the multiline subscription pull is {describeEvent other}, not next")
-    match ← pullEvent handle "the completion pull" with
+    match ← pullEvent lp e handle "the completion pull" with
     | .complete => pure ()
     | other =>
         throw (IO.userError
           s!"the pull after the multiline event is {describeEvent other}, not complete")
-    pullEnd handle "the pull after completion"
-    handle.close
+    pullEnd lp e handle "the pull after completion"
+    closeHandle lp e handle.close "the SSE3 subscription close"
     -- Consume the peer's request report so its rows do not outlive the case's assertions.
     let _ ← readRequest peer 1
 
@@ -737,21 +794,20 @@ private def caseSse3 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : 
 The consumer reads that reconnection state, closes, and explicitly opens a fresh exchange with
 the state's last event ID; the peer parses the second request and reports the resumed field. -/
 private def caseSse4 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Unit :=
-  withPeer "SSE4" "sse4" fun peer => do
-    let pool ← openPool lp e 10000
+  withPeer "SSE4" "sse4" fun peer => withClient lp e 10000 fun client => do
     let request ← graphqlRequest "subscription WatchEvents { event }" (some "WatchEvents")
     let first ←
-      match ← TransportSse.openSubscription pool (endpoint peer) request with
+      match ← onOwner lp e (TransportSse.openSubscription client (endpoint peer) request) with
       | .error error =>
           throw (IO.userError s!"the adapter opens the first subscription: {error}")
       | .ok handle => pure handle
     let expectedFirst ← parseJsonIO "the first event's data" "{\"event\":\"first\"}"
-    match ← pullEvent first "the first pull of the first exchange" with
+    match ← pullEvent lp e first "the first pull of the first exchange" with
     | .next response =>
         expectData "the first exchange delivers its event" (.value expectedFirst) response.data
     | other =>
         throw (IO.userError s!"the first pull is {describeEvent other}, not next")
-    match ← pullEvent first "the completion of the first exchange" with
+    match ← pullEvent lp e first "the completion of the first exchange" with
     | .complete => pure ()
     | other =>
         throw (IO.userError
@@ -759,14 +815,14 @@ private def caseSse4 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : 
     let firstRequest ← readRequest peer 1
     expectEq "the first exchange is a POST to the chosen path" ("POST", "/graphql")
       (firstRequest.method, firstRequest.target)
-    let state ← first.state
+    let state ← onOwner lp e first.state
     expectEq "the first exchange commits the peer's event ID and retry value"
       ({ lastEventId := "first-event", retry := some 1500 } : GraphQL.Protocol.Sse.State)
       state
-    first.close
+    closeHandle lp e first.close "the SSE4 first subscription close"
     let resumed ←
-      match ← TransportSse.openSubscription pool (endpoint peer) request
-          (some state.lastEventId) with
+      match ← onOwner lp e (TransportSse.openSubscription client (endpoint peer) request
+          (some state.lastEventId)) with
       | .error error =>
           throw (IO.userError s!"the adapter opens the resumed subscription: {error}")
       | .ok handle => pure handle
@@ -776,20 +832,20 @@ private def caseSse4 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : 
     expectEq "the resumed request carries the state's last event ID"
       (some state.lastEventId) (observed.header? "last-event-id")
     let expectedSecond ← parseJsonIO "the resumed event's data" "{\"event\":\"second\"}"
-    match ← pullEvent resumed "the first pull of the resumed exchange" with
+    match ← pullEvent lp e resumed "the first pull of the resumed exchange" with
     | .next response =>
         expectData "the resumed exchange delivers its event"
           (.value expectedSecond) response.data
     | other =>
         throw (IO.userError
           s!"the first pull of the resumed exchange is {describeEvent other}, not next")
-    match ← pullEvent resumed "the completion of the resumed exchange" with
+    match ← pullEvent lp e resumed "the completion of the resumed exchange" with
     | .complete => pure ()
     | other =>
         throw (IO.userError
           s!"the second pull of the resumed exchange is {describeEvent other}, not complete")
-    pullEnd resumed "the pull after the resumed exchange's completion"
-    resumed.close
+    pullEnd lp e resumed "the pull after the resumed exchange's completion"
+    closeHandle lp e resumed.close "the SSE4 resumed subscription close"
 
 /-- SSE5: an explicit caller close of an OPEN close-delimited stream is observed promptly by the
 loopback peer. The peer writes the event-stream head and one `next` event carrying an event ID,
@@ -801,18 +857,17 @@ drain-to-deadline close fails the assertion rather than passing by a hair. The 2
 an assertion input measured by the peer's monotonic clock; no watchdog timeout substitutes for
 it. -/
 private def caseSse5 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Unit :=
-  withPeer "SSE5" "sse5" fun peer => do
-    let pool ← openPool lp e 5000
+  withPeer "SSE5" "sse5" fun peer => withClient lp e 5000 fun client => do
     let request ← graphqlRequest subscriptionDocument (some "WatchHero")
     let handle ←
-      match ← TransportSse.openSubscription pool (endpoint peer) request with
+      match ← onOwner lp e (TransportSse.openSubscription client (endpoint peer) request) with
       | .error error =>
           throw (IO.userError s!"the adapter opens the subscription stream: {error}")
       | .ok handle => pure handle
     assertMappedRequest peer request
     let expectedData ← parseJsonIO "the peer's open-stream event"
       "{\"event\":\"open\"}"
-    match ← pullEvent handle "the open-stream event pull" with
+    match ← pullEvent lp e handle "the open-stream event pull" with
     | .next response =>
         expectData "the open stream delivers the peer's next event"
           (GraphQL.Response.Data.value expectedData) response.data
@@ -820,7 +875,7 @@ private def caseSse5 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : 
         throw (IO.userError
           s!"the open-stream pull is {describeEvent other}, not next")
     -- The stream is still open: the peer holds it close-delimited with no terminal event.
-    handle.close
+    closeHandle lp e handle.close "the SSE5 open-stream close"
     let closedRow ← peer.nextLine
     let (closedConn, elapsedMs) ←
       match closedRow.splitOn " " with
@@ -841,10 +896,9 @@ private def caseSse5 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : 
 
 /-- SSE6: a non-200 response is refused with its status before any event is pulled. -/
 private def caseSse6 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Unit :=
-  withPeer "SSE6" "sse6" fun peer => do
-    let pool ← openPool lp e 10000
+  withPeer "SSE6" "sse6" fun peer => withClient lp e 10000 fun client => do
     let request ← graphqlRequest subscriptionDocument (some "WatchHero")
-    match ← TransportSse.openSubscription pool (endpoint peer) request with
+    match ← onOwner lp e (TransportSse.openSubscription client (endpoint peer) request) with
     | .error (.unexpectedStatus status) =>
         expectEq "the adapter reports the peer's non-200 status" 503 status.code
     | .error error =>
@@ -856,10 +910,9 @@ private def caseSse6 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : 
 /-- SSE7: a response whose media type is not an event stream is refused with the received
 value. -/
 private def caseSse7 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Unit :=
-  withPeer "SSE7" "sse7" fun peer => do
-    let pool ← openPool lp e 10000
+  withPeer "SSE7" "sse7" fun peer => withClient lp e 10000 fun client => do
     let request ← graphqlRequest subscriptionDocument (some "WatchHero")
-    match ← TransportSse.openSubscription pool (endpoint peer) request with
+    match ← onOwner lp e (TransportSse.openSubscription client (endpoint peer) request) with
     | .error (.unexpectedContentType value) =>
         expectEq "the adapter reports the received media type"
           (some "application/json") value
@@ -886,35 +939,27 @@ assertion compares the requested refusal together with the unchanged count of on
 detector and the no-added-request outcome are observed in the same run rather than a time-window
 absence. -/
 private def caseSse8 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Unit :=
-  withPeer "SSE8" "sse8" fun peer => do
-    let pool ← openPool lp e 2000
+  withPeer "SSE8" "sse8" fun peer => withClient lp e 2000 fun client => do
     let request ← graphqlRequest subscriptionDocument (some "WatchHero")
     let control : Http.Request :=
       { method := .post
         url := endpoint peer
         body := "control".toUTF8 }
-    let controlStream ←
-      match ← Http.Session.Pool.sendStream pool control with
-      | .error cause => throw (IO.userError s!"the control request opens: {cause}")
-      | .ok stream => pure stream
-    drainStream controlStream "the control exchange"
+    runBufferedRequest lp e client control "the control exchange"
     let captured ← readRequest peer 1
     expectEq "the peer captures the manual control request" ("POST", "/graphql")
       (captured.method, captured.target)
     let resumeId := "resume" ++ String.singleton (Char.ofNat 0x00) ++ "id"
     let resumeResult : ResumeResult ←
-      match ← TransportSse.openSubscription pool (endpoint peer) request (some resumeId) with
+      match ← onOwner lp e
+          (TransportSse.openSubscription client (endpoint peer) request (some resumeId)) with
       | .error (.requestHeader error) => pure (.refused error)
       | .error error => pure (.other (toString error))
       | .ok _ => pure (.other "opened a stream")
     let report : Http.Request :=
       { method := .get
         url := probeEndpoint peer "/count" }
-    let reportStream ←
-      match ← Http.Session.Pool.sendStream pool report with
-      | .error cause => throw (IO.userError s!"the count probe opens: {cause}")
-      | .ok stream => pure stream
-    drainStream reportStream "the count probe"
+    runBufferedRequest lp e client report "the count probe"
     expectEq "the public resume contract refuses the identifier without adding a request beyond the manual control"
       (ResumeResult.refused (Http.HeaderError.controlInValue "Last-Event-ID"), "COUNT 1")
       (resumeResult, ← peer.nextLine)
@@ -924,8 +969,8 @@ private def caseSse8 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : 
 private def caseNames : List String :=
   ["SSE1", "SSE2", "SSE3", "SSE4", "SSE5", "SSE6", "SSE7", "SSE8"]
 
-/-- Each case action owns a carrier loop for its whole body, so every pool operation and every use
-of a carrier the pool hands out runs on the loop's owner thread inside this continuation. -/
+/-- Each case action owns a carrier loop for its whole body, so every client and adapter operation
+runs on the loop's owner thread inside this continuation. -/
 private def caseActions (e : CheckExecutor) : List (String × IO Bool) :=
   [ ("SSE1", LeanIn.Runtime.withCarrierLoop fun lp => runCase "SSE1" (caseSse1 lp e))
   , ("SSE2", LeanIn.Runtime.withCarrierLoop fun lp => runCase "SSE2" (caseSse2 lp e))
