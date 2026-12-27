@@ -3,12 +3,15 @@ import GraphQL.Protocol.Http
 import GraphQL.Response
 import Generated
 import GeneratedSchema
+import Http.Client.Config
+import Http.Client.Signer
+import Http.Policy.Redirect
 import Http.Session
-import Http.Session.Pool
 import Http.Wire
+import Std.Async
 import Std.Sync.Mutex
 import TransportStd
-import TransportStd.Pool
+import TransportStd.Client
 
 /-!
 # GraphQL-over-HTTP end-to-end checks
@@ -17,12 +20,13 @@ Actor: a package consumer holding a generated `GetUser` operation, and the gener
 publishes.
 
 Boundary: the public protocol mapping `GraphQL.Protocol.Http.postRequest`, the generated variable
-encoder and decoder in `Generated_GetUser`, the pooled bounded transport route
-`TransportStd.pooledPool` → `Http.Session.Pool.toTransport` →
-`Http.Session.Session.runWithBodyLimit`, `Http.Session.Config.trace` and
-`Http.Session.Session.redirectLimits`, and `GraphQL.Protocol.Http.classifyResponse`. Every exchange
-runs over loopback TCP against a peer this check starts on `127.0.0.1`; no public network, DNS, or
-external service is involved, and every fixture read is tracked.
+encoder and decoder in `Generated_GetUser`, the standalone client route
+`TransportStd.Client.Client.new` → `TransportStd.Client.Client.run` over
+`Http.Client.DestinationConfig` with its HTTP/1.1 protocol preference, single-attempt retry
+budget, zero-hop redirect limit, and whole-response body bound, and
+`GraphQL.Protocol.Http.classifyResponse`. Every exchange runs over loopback TCP against a peer this
+check starts on `127.0.0.1`; no public network, DNS, or external service is involved, and every
+fixture read is tracked.
 
 Each case prints one line and the run exits nonzero when any case does not hold.
 -/
@@ -375,45 +379,73 @@ private def nicknameHandler (withNicknameBody omittedBody : ByteArray) :
       pure (responseBytes "400 Bad Request" #[("Content-Type", "text/plain")]
         "the peer expected a parsed variables.withNickname boolean".toUTF8)
 
-/-! ## Transport session -/
+/-! ## Standalone client -/
 
-private abbrev Pool := Http.Session.Pool TransportStd.Connection TransportStd.Error
+private abbrev Client := TransportStd.Client.Client
 
-private abbrev TraceEvent := Http.Session.TraceEvent TransportStd.Error
+private abbrev ClientFailure := Http.Session.Failure TransportStd.Client.Error
 
-private def newPool : IO Pool :=
-  TransportStd.pooledPool
-    ({ maxIdlePerOrigin := 0, now := pure 0 } : Http.Session.Pool.Config TransportStd.Error)
-    { deadline := some (Std.Time.Millisecond.Offset.ofNat 10000) }
+/-- The destination for the loopback peer: HTTP/1.1, a single attempt, the zero-hop redirect
+limit, and the selected whole-response body bound. -/
+private def destinationFor (peer : Peer) (maxBodyBytes : Nat := 65536) :
+    IO Http.Client.DestinationConfig := do
+  let url : _root_.Http.Url :=
+    { scheme := "http", host := "127.0.0.1", port := some peer.port, path := "/graphql" }
+  match Http.Client.DestinationConfig.ofUrl? url with
+  | some destination =>
+      pure { destination with
+        protocol := .http1
+        retry := { maxAttempts := 1 }
+        redirectLimits := { maxRedirects := 0 }
+        maxBodyBytes := maxBodyBytes }
+  | none =>
+      throw (IO.userError s!"the loopback URL {url.render} has no canonical destination")
 
-private def newSession (pool : Pool) (trace? : Option (IO.Ref (Array TraceEvent)))
-    (maxAttempts maxRedirects : Nat) : Http.Session.Session TransportStd.Error :=
-  { config :=
-      { classify := fun _ => .permanent
-        policy := { maxAttempts := maxAttempts }
-        trace := fun event =>
-          match trace? with
-          | some sink => sink.modify fun recorded => recorded.push event
-          | none => pure () }
-    transport := Http.Session.Pool.toTransport pool
-    redirectLimits := { maxRedirects := maxRedirects } }
+private def newClientAt (destination : Http.Client.DestinationConfig) : IO Client := do
+  let config : TransportStd.Client.Config :=
+    { destination := destination
+      deadline := some (Std.Time.Millisecond.Offset.ofNat 10000)
+      connectTimeout := some (Std.Time.Millisecond.Offset.ofNat 5000) }
+  match ← TransportStd.Client.Client.new config with
+  | .ok client => pure client
+  | .error error =>
+      throw (IO.userError s!"the standalone client refused the loopback destination: {error}")
 
-private def describeBoundedFailure
-    (failure : Http.Session.BoundedFailure (Http.Session.Failure TransportStd.Error)) : String :=
+/-- Run `body` against one standalone client for `destination`, then close it. A close failure is
+recorded as a case failure instead of being discarded. -/
+private def withClientAt {α : Type} (failures : Failures)
+    (destination : Http.Client.DestinationConfig) (body : Client → IO α) : IO α := do
+  let client ← newClientAt destination
+  let result ←
+    try
+      body client
+    catch error => do
+      let _ ← TransportStd.Client.Client.close client
+      throw error
+  match ← TransportStd.Client.Client.close client with
+  | none => pure result
+  | some error => do
+    fail failures "the standalone client closes cleanly" (toString error)
+    pure result
+
+private def withClient {α : Type} (failures : Failures) (peer : Peer)
+    (maxBodyBytes : Nat) (body : Client → IO α) : IO α := do
+  withClientAt failures (← destinationFor peer maxBodyBytes) body
+
+private def describeFailure (failure : ClientFailure) : String :=
   match failure with
-  | .cannotEnforceBodyBound => "the transport could not enforce a response-body bound"
-  | .error (.transport error) => s!"transport failure: {error}"
-  | .error (.unsupportedLocation location) => s!"unsupported Location: {location}"
-  | .error .invalidRetryBudget => "the retry budget forbids the first attempt"
+  | .transport error => s!"transport failure: {error}"
+  | .unsupportedLocation location => s!"unsupported Location: {location}"
+  | .invalidRetryBudget => "the retry budget forbids the first attempt"
+  | .signer error => s!"the signer refused: {Http.Client.SignerFailure.describe error}"
 
 private def describeDecision (decision : Http.Policy.Redirect.Decision) : String :=
   match decision with
-  | .follow next => s!"follow {next.request.url.render}"
-  | .notFollowed reason =>
-    match reason with
-    | .notRedirect code => s!"notRedirect {code}"
-    | .unsupportedRedirectStatus code => s!"unsupportedRedirectStatus {code}"
-    | .hopLimit limit => s!"hopLimit {limit}"
+  | .follow _ => "follow"
+  | .notFollowed (.notRedirect code) => s!"notFollowed notRedirect {code}"
+  | .notFollowed (.unsupportedRedirectStatus code) =>
+      s!"notFollowed unsupportedRedirectStatus {code}"
+  | .notFollowed (.hopLimit limit) => s!"notFollowed hopLimit {limit}"
 
 private def describeClassification
     (classification : GraphQL.Protocol.Http.ResponseClassification) : String :=
@@ -494,15 +526,13 @@ private def runFixedExchange (failures : Failures) (recorded : ByteArray)
     (body : Peer → _root_.Http.Request → _root_.Http.Response → IO Bool) : IO Bool :=
   withPeer (fixedHandler "200 OK" #[("Content-Type", "application/json")] recorded) fun peer => do
     let request ← getUserRequest peer.port
-    let pool ← newPool
-    let session := newSession pool none 1 0
-    let outcome ← Http.Session.Session.runWithBodyLimit session request 65536
-    match outcome with
-    | .error failure => do
-      fail failures "the bounded exchange returns the recorded response"
-        (describeBoundedFailure failure)
-      pure false
-    | .ok response => body peer request response
+    withClient failures peer 65536 fun client => do
+      match ← TransportStd.Client.Client.run client request with
+      | .error failure => do
+        fail failures "the bounded exchange returns the recorded response"
+          (describeFailure failure)
+        pure false
+      | .ok response => body peer request response
 
 /-- The public request mapping and the generated encoder bind the request the peer receives. -/
 def checkRequestConstruction : IO Bool :=
@@ -667,65 +697,64 @@ def checkPartialDataIndexedError : IO Bool :=
         verifyPartialData
       pure (countOk && decodeOk)
 
-/-- `conditional_nullable_presence`: two independent bounded calls to the same peer, whose
-handler parses the transmitted `variables.withNickname`. -/
+/-- `conditional_nullable_presence`: two sequential bounded calls to the same peer through one
+client, whose handler parses the transmitted `variables.withNickname`. -/
 def checkConditionalNullablePresence : IO Bool :=
   runCase "conditional_nullable_presence" fun failures => do
     let recorded ← IO.FS.readFile responseFile
     let omitted ← responseWithoutNickname
     withPeer (nicknameHandler recorded.toUTF8 omitted) fun peer => do
-      let pool ← newPool
-      let session := newSession pool none 1 0
-      let trueRequest ← getUserRequestWith peer.port true .omitted
-      let trueOutcome ← Http.Session.Session.runWithBodyLimit session trueRequest 65536
-      let afterTrue ← peer.records
-      let trueCountOk ← expectEq failures "the withNickname=true call sends exactly one request"
-        1 afterTrue.size
-      let trueWireOk ←
-        match afterTrue[0]? with
-        | some sent => do
-          let nicknameOk ← expectVariablesMember failures sent.body "withNickname" (Json.bool true)
-          let limitOk ← expectVariablesAbsent failures sent.body "limit"
-          pure (nicknameOk && limitOk)
-        | none => do
-          fail failures "the withNickname=true call transmits its typed variables"
-            "no request was recorded"
-          pure false
-      match trueOutcome with
-      | .error failure => do
-        fail failures "the withNickname=true bounded call returns the tracked response"
-          (describeBoundedFailure failure)
-        pure false
-      | .ok trueResponse => do
-        let trueDecodeOk ← expectDecoded failures
-          "the generated decoder reads the present null nickname" trueResponse.body
-          verifyPresentNull
-        let falseRequest ← getUserRequestWith peer.port false .omitted
-        let falseOutcome ← Http.Session.Session.runWithBodyLimit session falseRequest 65536
-        let afterFalse ← peer.records
-        let falseDeltaOk ← expectEq failures
-          "the withNickname=false call adds exactly one request" 2 afterFalse.size
-        let falseWireOk ←
-          match afterFalse[1]? with
+      withClient failures peer 65536 fun client => do
+        let trueRequest ← getUserRequestWith peer.port true .omitted
+        let trueOutcome ← TransportStd.Client.Client.run client trueRequest
+        let afterTrue ← peer.records
+        let trueCountOk ← expectEq failures "the withNickname=true call sends exactly one request"
+          1 afterTrue.size
+        let trueWireOk ←
+          match afterTrue[0]? with
           | some sent => do
-            let nicknameOk ← expectVariablesMember failures sent.body "withNickname" (Json.bool false)
+            let nicknameOk ← expectVariablesMember failures sent.body "withNickname" (Json.bool true)
             let limitOk ← expectVariablesAbsent failures sent.body "limit"
             pure (nicknameOk && limitOk)
           | none => do
-            fail failures "the withNickname=false call transmits its typed variables"
-              "no second request was recorded"
+            fail failures "the withNickname=true call transmits its typed variables"
+              "no request was recorded"
             pure false
-        match falseOutcome with
+        match trueOutcome with
         | .error failure => do
-          fail failures "the withNickname=false bounded call returns the nickname-omitted copy"
-            (describeBoundedFailure failure)
+          fail failures "the withNickname=true bounded call returns the tracked response"
+            (describeFailure failure)
           pure false
-        | .ok falseResponse => do
-          let falseDecodeOk ← expectDecoded failures
-            "the generated decoder reads the omitted nickname" falseResponse.body
-            verifyOmitted
-          pure (trueCountOk && trueWireOk && trueDecodeOk && falseDeltaOk && falseWireOk
-            && falseDecodeOk)
+        | .ok trueResponse => do
+          let trueDecodeOk ← expectDecoded failures
+            "the generated decoder reads the present null nickname" trueResponse.body
+            verifyPresentNull
+          let falseRequest ← getUserRequestWith peer.port false .omitted
+          let falseOutcome ← TransportStd.Client.Client.run client falseRequest
+          let afterFalse ← peer.records
+          let falseDeltaOk ← expectEq failures
+            "the withNickname=false call adds exactly one request" 2 afterFalse.size
+          let falseWireOk ←
+            match afterFalse[1]? with
+            | some sent => do
+              let nicknameOk ← expectVariablesMember failures sent.body "withNickname" (Json.bool false)
+              let limitOk ← expectVariablesAbsent failures sent.body "limit"
+              pure (nicknameOk && limitOk)
+            | none => do
+              fail failures "the withNickname=false call transmits its typed variables"
+                "no second request was recorded"
+              pure false
+          match falseOutcome with
+          | .error failure => do
+            fail failures "the withNickname=false bounded call returns the nickname-omitted copy"
+              (describeFailure failure)
+            pure false
+          | .ok falseResponse => do
+            let falseDecodeOk ← expectDecoded failures
+              "the generated decoder reads the omitted nickname" falseResponse.body
+              verifyOmitted
+            pure (trueCountOk && trueWireOk && trueDecodeOk && falseDeltaOk && falseWireOk
+              && falseDecodeOk)
 
 /-- The modern media type keeps a 4xx request-error envelope as a GraphQL result, and the
 generated decoder reads its absent data and error. -/
@@ -738,43 +767,41 @@ def checkGraphqlRequestError : IO Bool :=
           #[("Content-Type", GraphQL.Protocol.Http.graphqlResponseMediaType)] fixture.toUTF8)
         fun peer => do
           let request ← getUserRequest peer.port
-          let pool ← newPool
-          let session := newSession pool none 1 0
-          let outcome ← Http.Session.Session.runWithBodyLimit session request 65536
-          match outcome with
-          | .error failure => do
-            fail failures "the 4xx response is returned as a GraphQL result"
-              (describeBoundedFailure failure)
-            pure false
-          | .ok response => do
-            let statusOk ← expectEq failures "the returned status is 400" 400 response.status.code
-            match GraphQL.Protocol.Http.classifyResponse response with
-            | .graphql status mediaType envelope => do
-              let classifiedStatusOk ← expectEq failures "the classified status is 400" 400
-                status.code
-              let mediaTypeOk ← expectEq failures "the classified media type is modern GraphQL"
-                GraphQL.Protocol.Http.ResponseMediaType.graphqlResponse mediaType
-              let dataOk ← expectDataAbsent failures "the classified envelope has absent data"
-                envelope.data
-              let expectedErrors := envelope.errors[0]?.map fun error => error.message
-              let messageOk ← expectEq failures "the classified envelope carries the error"
-                (some expectedMessage) expectedErrors
-              match decodeResponseBytes response.body with
-              | .error message => do
-                fail failures "the generated decoder accepts the 4xx envelope" message
-                pure false
-              | .ok decoded => do
-                let decodedDataOk ← expectDataAbsent failures
-                  "the generated decoder reports absent data" decoded.data
-                let decodedErrors := decoded.errors[0]?.map fun error => error.message
-                let decodedMessageOk ← expectEq failures
-                  "the generated decoder reports the error" (some expectedMessage) decodedErrors
-                pure (statusOk && classifiedStatusOk && mediaTypeOk && dataOk && messageOk
-                  && decodedDataOk && decodedMessageOk)
-            | classification => do
-              fail failures "the 4xx is a GraphQL classification, not an HTTP failure"
-                (describeClassification classification)
+          withClient failures peer 65536 fun client => do
+            match ← TransportStd.Client.Client.run client request with
+            | .error failure => do
+              fail failures "the 4xx response is returned as a GraphQL result"
+                (describeFailure failure)
               pure false
+            | .ok response => do
+              let statusOk ← expectEq failures "the returned status is 400" 400 response.status.code
+              match GraphQL.Protocol.Http.classifyResponse response with
+              | .graphql status mediaType envelope => do
+                let classifiedStatusOk ← expectEq failures "the classified status is 400" 400
+                  status.code
+                let mediaTypeOk ← expectEq failures "the classified media type is modern GraphQL"
+                  GraphQL.Protocol.Http.ResponseMediaType.graphqlResponse mediaType
+                let dataOk ← expectDataAbsent failures "the classified envelope has absent data"
+                  envelope.data
+                let expectedErrors := envelope.errors[0]?.map fun error => error.message
+                let messageOk ← expectEq failures "the classified envelope carries the error"
+                  (some expectedMessage) expectedErrors
+                match decodeResponseBytes response.body with
+                | .error message => do
+                  fail failures "the generated decoder accepts the 4xx envelope" message
+                  pure false
+                | .ok decoded => do
+                  let decodedDataOk ← expectDataAbsent failures
+                    "the generated decoder reports absent data" decoded.data
+                  let decodedErrors := decoded.errors[0]?.map fun error => error.message
+                  let decodedMessageOk ← expectEq failures
+                    "the generated decoder reports the error" (some expectedMessage) decodedErrors
+                  pure (statusOk && classifiedStatusOk && mediaTypeOk && dataOk && messageOk
+                    && decodedDataOk && decodedMessageOk)
+              | classification => do
+                fail failures "the 4xx is a GraphQL classification, not an HTTP failure"
+                  (describeClassification classification)
+                pure false
 
 private def targetUrl (port : Nat) : _root_.Http.Url :=
   { scheme := "http", host := "127.0.0.1", port := some port, path := "/target" }
@@ -789,87 +816,62 @@ private def redirectScenarioHandler : Nat → ReceivedRequest → IO ByteArray :
       pure (responseBytes "302 Found"
         #[("Location", s!"http://127.0.0.1:{port}/target")] ByteArray.empty)
 
-/-- A 302 is reported with its resolved destination and the zero-hop decision, and the session
-sends exactly one request: the target is never contacted. -/
+/-- The peer's zero-hop destination denies the redirect: the returned response is the peer's 302
+with its raw `Location`, the peer records exactly one POST to `/graphql` and no `/target`
+request, the destination configures `redirectLimits := { maxRedirects := 0 }`, and the pure
+`Http.Policy.Redirect.decide` on the actual request, status, and target destination reports
+`.notFollowed (.hopLimit 0)`. -/
 def checkRedirectNotFollowed : IO Bool :=
-  runCase "redirectLimits/Config.trace: a 302 is not followed at the zero hop limit"
+  runCase "redirectLimits: a 302 is not followed at the zero hop limit"
     fun failures => do
       withPeer redirectScenarioHandler fun peer => do
         let request ← getUserRequest peer.port
-        let trace ← IO.mkRef (#[] : Array TraceEvent)
-        let pool ← newPool
-        let session := newSession pool (some trace) 1 0
-        let outcome ← Http.Session.Session.runWithBodyLimit session request 65536
-        let events ← trace.get
-        let received ← peer.records
-        let attemptCount := events.foldl (fun count event =>
-          match event with
-          | .attempt _ _ _ => count + 1
-          | .redirect _ _ _ _ => count) 0
-        let redirectCount := events.foldl (fun count event =>
-          match event with
-          | .redirect _ _ _ _ => count + 1
-          | .attempt _ _ _ => count) 0
-        match outcome with
-        | .error failure => do
-          fail failures "the redirect response is returned" (describeBoundedFailure failure)
-          pure false
-        | .ok response => do
-          let statusOk ← expectEq failures "the returned status is 302" 302 response.status.code
-          let expectedLocation := s!"http://127.0.0.1:{peer.port}/target"
-          let locationOk ←
-            match response.header? "Location" with
-            | some actual =>
-              expectEq failures "the returned Location is the peer's value" expectedLocation actual
-            | none => do
-              fail failures "the returned response carries a Location" "the header was absent"
-              pure false
-          let attemptOk ← expectEq failures "the session made exactly one attempt" 1 attemptCount
-          let redirectOk ← expectEq failures "the session traced exactly one redirect" 1
-            redirectCount
-          let countOk ← expectEq failures "the peer received exactly one request" 1 received.size
-          let targetFreeOk ← expectTrue failures "the redirect target was not contacted"
-            (!received.any fun request => request.target == "/target")
-          let redirectTraceOk ←
-            match events.findSome? (fun event =>
-                match event with
-                | .redirect sent redirectResponse location result =>
-                  some (sent, redirectResponse, location, result)
-                | _ => none) with
-            | none => do
-              fail failures "the redirect event is traced" "no redirect event was recorded"
-              pure false
-            | some (sent, redirectResponse, location, result) => do
-              let sentOk ← expectEq failures "the traced request is the GetUser POST"
-                request.url sent.url
-              let responseOk ← expectEq failures "the traced redirect response is the 302"
-                302 redirectResponse.status.code
-              let expectedTracedLocation := s!"http://127.0.0.1:{peer.port}/target"
-              let locationTextOk ← expectEq failures
-                "the traced Location is the raw peer value" expectedTracedLocation location
-              match result with
-              | .resolved destination decision => do
-                let destinationOk ← expectEq failures "the resolved destination is the target"
-                  (targetUrl peer.port) destination
-                let decisionOk ←
-                  match decision with
-                  | .notFollowed (.hopLimit limit) =>
-                    expectEq failures "the redirect is not followed at the zero hop limit" 0 limit
-                  | _ => do
-                    fail failures "the redirect is not followed at the zero hop limit"
-                      s!"the policy decided {describeDecision decision}"
-                    pure false
-                pure (sentOk && responseOk && locationTextOk && destinationOk && decisionOk)
-              | .unsupported => do
-                fail failures "the Location resolves to the target"
-                  "the Location was reported unsupported"
+        let destination ← destinationFor peer
+        let limitOk ← expectEq failures
+          "the destination configures the zero-hop redirect limit"
+          ({ maxRedirects := 0 } : Http.Policy.Redirect.Limits) destination.redirectLimits
+        withClientAt failures destination fun client => do
+          let outcome ← TransportStd.Client.Client.run client request
+          let received ← peer.records
+          match outcome with
+          | .error failure => do
+            fail failures "the redirect response is returned" (describeFailure failure)
+            pure false
+          | .ok response => do
+            let statusOk ← expectEq failures "the returned status is 302" 302 response.status.code
+            let expectedLocation := s!"http://127.0.0.1:{peer.port}/target"
+            let locationOk ←
+              match response.header? "Location" with
+              | some actual =>
+                expectEq failures "the returned Location is the peer's value" expectedLocation actual
+              | none => do
+                fail failures "the returned response carries a Location" "the header was absent"
                 pure false
-              | .blocked destination => do
-                fail failures "the Location resolves to the target"
-                  s!"the Location was reported blocked at {destination.render}"
+            let countOk ← expectEq failures "the peer received exactly one request" 1
+              received.size
+            let postOk ←
+              match received[0]? with
+              | some sent =>
+                expectEq failures "the one peer request is the GetUser POST"
+                  ("POST", "/graphql") (sent.method, sent.target)
+              | none => do
+                fail failures "the one peer request is the GetUser POST"
+                  "no request was recorded"
                 pure false
-          pure (statusOk && locationOk && attemptOk && redirectOk && countOk && targetFreeOk
-            && redirectTraceOk)
+            let targetFreeOk ← expectTrue failures "the redirect target was not contacted"
+              (!received.any fun request => request.target == "/target")
+            let decision := Http.Policy.Redirect.decide
+              { maxRedirects := 0 } 0 request response.status (targetUrl peer.port)
+            let decisionOk ←
+              match decision with
+              | .notFollowed (.hopLimit limit) =>
+                expectEq failures "the redirect is not followed at the zero hop limit" 0 limit
+              | other => do
+                fail failures "the redirect is not followed at the zero hop limit"
+                  s!"the policy decided {describeDecision other}"
+                pure false
+            pure (statusOk && locationOk && countOk && postOk && targetFreeOk && decisionOk
+              && limitOk)
 
 /-- The positive control for the redirect case's target detector: the same peer handler and
 request log record a direct request to `/target` as a real hit. -/
@@ -877,29 +879,30 @@ def checkRedirectTargetDetectorControl : IO Bool :=
   runCase "redirect target detector positive control" fun failures => do
     withPeer redirectScenarioHandler fun peer => do
       let request : _root_.Http.Request := { method := .get, url := targetUrl peer.port }
-      let pool ← newPool
-      let session := newSession pool none 1 0
-      let outcome ← Http.Session.Session.runWithBodyLimit session request 65536
-      let received ← peer.records
-      let countOk ← expectEq failures "the positive control sends exactly one request" 1
-        received.size
-      let targetOk ←
-        match received[0]? with
-        | some sent =>
-          expectEq failures "the detector records the control request's target" "/target" sent.target
-        | none => do
-          fail failures "the detector records the control request's target"
-            "no request was recorded"
+      withClient failures peer 65536 fun client => do
+        let outcome ← TransportStd.Client.Client.run client request
+        let received ← peer.records
+        let countOk ← expectEq failures "the positive control sends exactly one request" 1
+          received.size
+        let targetOk ←
+          match received[0]? with
+          | some sent =>
+            expectEq failures "the detector records the control request's target" "/target"
+              sent.target
+          | none => do
+            fail failures "the detector records the control request's target"
+              "no request was recorded"
+            pure false
+        match outcome with
+        | .error failure => do
+          fail failures "the positive control reaches the target" (describeFailure failure)
           pure false
-      match outcome with
-      | .error failure => do
-        fail failures "the positive control reaches the target" (describeBoundedFailure failure)
-        pure false
-      | .ok response => do
-        let statusOk ← expectEq failures "the positive control returns 200" 200 response.status.code
-        let bodyOk ← expectBytes failures "the positive control returns the target body"
-          "target-hit".toUTF8 response.body
-        pure (countOk && targetOk && statusOk && bodyOk)
+        | .ok response => do
+          let statusOk ← expectEq failures "the positive control returns 200" 200
+            response.status.code
+          let bodyOk ← expectBytes failures "the positive control returns the target body"
+            "target-hit".toUTF8 response.body
+          pure (countOk && targetOk && statusOk && bodyOk)
 
 /-- The over-limit control: a body one octet above the selected bound is refused with the typed
 bound failure naming that bound, so the same route that returned the recorded response above
@@ -912,20 +915,19 @@ def checkOverLimitBody : IO Bool :=
       withPeer (fixedHandler "200 OK" #[("Content-Type", "application/json")] oversized)
         fun peer => do
           let request ← getUserRequest peer.port
-          let pool ← newPool
-          let session := newSession pool none 1 0
-          let outcome ← Http.Session.Session.runWithBodyLimit session request limit
-          match outcome with
-          | .error (.error (.transport (.protocolFailed (.wire (.bodyTooLarge carried))))) =>
-            expectEq failures "the refusal names the selected body bound" limit carried
-          | .error failure => do
-            fail failures "the over-limit response is refused with the typed body bound"
-              (describeBoundedFailure failure)
-            pure false
-          | .ok response => do
-            fail failures "the over-limit response is refused with the typed body bound"
-              s!"the body was accepted with {response.body.size} octets"
-            pure false
+          withClient failures peer limit fun client => do
+            let outcome ← TransportStd.Client.Client.run client request
+            match outcome with
+            | .error (.transport (.transport (.protocolFailed (.wire (.bodyTooLarge carried))))) =>
+              expectEq failures "the refusal names the selected body bound" limit carried
+            | .error failure => do
+              fail failures "the over-limit response is refused with the typed body bound"
+                (describeFailure failure)
+              pure false
+            | .ok response => do
+              fail failures "the over-limit response is refused with the typed body bound"
+                s!"the body was accepted with {response.body.size} octets"
+              pure false
 
 end IntegrationCheck
 

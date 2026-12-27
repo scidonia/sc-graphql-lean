@@ -22,15 +22,15 @@ package «transport-incremental-check» where
 /-- The root package: the pure incremental, multipart, and protocol cores the check asserts on. -/
 require graphql from "../../.."
 
-/-- The shared HTTP package whose carrier route the check speaks, pinned by the root package's tag. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git"@"v0.21.0"
+/-- The shared HTTP package whose request, session, and stream types the check speaks. -/
+require http from git "https://github.com/scidonia/sc-http-lean.git"@"v0.33.0"
 
-/-- The LeanIn HTTP carrier the check drives directly, pinned by the shared HTTP package's tag. -/
+/-- The LeanIn HTTP carrier client the check drives directly. -/
 require «transport-leanin» from
-  git "https://github.com/scidonia/sc-http-lean.git"@"v0.21.0" / "packages/transport-leanin"
+  git "https://github.com/scidonia/sc-http-lean.git"@"v0.33.0" / "packages/transport-leanin"
 
 /-- The LeanIn runtime the carrier's operations run on, pinned to its release tag. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.18.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.34.1"
 
 /-- The check executable. Its root module `Main` lives beside this file; compiling does not run
 it. -/
